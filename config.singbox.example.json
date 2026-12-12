@@ -1,0 +1,158 @@
+{
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen": "127.0.0.1",
+      "listen_port": 7890
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-reality",
+      "server": "example.com",
+      "server_port": 443,
+      "uuid": "a3482e88-686a-4a58-8126-99c9df64b7bf",
+      "flow": "xtls-rprx-vision",
+      "packet_encoding": "xudp",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "short_id": "a1b2"
+        }
+      }
+    },
+    {
+      "type": "vmess",
+      "tag": "vmess-aead",
+      "server": "127.0.0.1",
+      "server_port": 10086,
+      "uuid": "a3482e88-686a-4a58-8126-99c9df64b7bf",
+      "security": "auto",
+      "alter_id": 0
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "shadowsocks",
+      "server": "example.com",
+      "server_port": 8388,
+      "method": "aes-128-gcm",
+      "password": "secret"
+    },
+    {
+      "type": "trojan",
+      "tag": "trojan",
+      "server": "example.com",
+      "server_port": 443,
+      "password": "secret",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com"
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2",
+      "server": "example.com",
+      "server_port": 443,
+      "password": "secret",
+      "down_mbps": 100,
+      "obfs": {
+        "type": "salamander",
+        "password": "obfs-secret"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "alpn": ["h3"]
+      }
+    },
+    {
+      "type": "anytls",
+      "tag": "anytls",
+      "server": "example.com",
+      "server_port": 443,
+      "password": "secret",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com"
+      }
+    },
+    {
+      "type": "mieru",
+      "tag": "mieru-tcp",
+      "server": "example.com",
+      "server_port": 8964,
+      "username": "default",
+      "password": "secret",
+      "transport": "tcp"
+    },
+    {
+      "type": "naive",
+      "tag": "naive-h2",
+      "server": "example.com",
+      "server_port": 443,
+      "username": "user",
+      "password": "secret",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com"
+      },
+      "extra_headers": {
+        "X-Aerion": "example"
+      }
+    },
+    {
+      "type": "http",
+      "tag": "http-proxy",
+      "server": "example.com",
+      "server_port": 8080,
+      "username": "user",
+      "password": "secret",
+      "headers": {
+        "X-Aerion": "example"
+      }
+    },
+    {
+      "type": "socks",
+      "tag": "socks-proxy",
+      "server": "example.com",
+      "server_port": 1080,
+      "username": "user",
+      "password": "secret",
+      "network": "tcp+udp"
+    },
+    {
+      "type": "direct",
+      "tag": "direct-out"
+    },
+    {
+      "type": "block",
+      "tag": "block-out"
+    },
+    {
+      "type": "tuic",
+      "tag": "tuic-v5",
+      "server": "example.com",
+      "server_port": 443,
+      "uuid": "a3482e88-686a-4a58-8126-99c9df64b7bf",
+      "password": "secret",
+      "congestion_control": "cubic",
+      "udp_relay_mode": "native",
+      "heartbeat": "10s",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "alpn": ["h3"]
+      }
+    }
+  ]
+}

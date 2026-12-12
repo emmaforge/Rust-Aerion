@@ -1,0 +1,215 @@
+{
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 1080
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "vless-reality",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "example.com",
+            "port": 443,
+            "users": [
+              {
+                "id": "a3482e88-686a-4a58-8126-99c9df64b7bf",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+                "packetEncoding": "xudp"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "www.example.com",
+          "fingerprint": "chrome",
+          "publicKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+          "shortId": "a1b2"
+        }
+      }
+    },
+    {
+      "tag": "vmess-aead",
+      "protocol": "vmess",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 10086,
+            "users": [
+              {
+                "id": "a3482e88-686a-4a58-8126-99c9df64b7bf",
+                "alterId": 0,
+                "security": "auto"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "tag": "shadowsocks",
+      "protocol": "shadowsocks",
+      "settings": {
+        "servers": [
+          {
+            "address": "example.com",
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "secret"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "tag": "trojan",
+      "protocol": "trojan",
+      "settings": {
+        "servers": [
+          {
+            "address": "example.com",
+            "port": 443,
+            "password": "secret"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com",
+          "allowInsecure": false
+        }
+      }
+    },
+    {
+      "tag": "hysteria2",
+      "protocol": "hysteria2",
+      "settings": {
+        "servers": [
+          {
+            "address": "example.com",
+            "port": 443,
+            "password": "secret"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com",
+          "allowInsecure": false
+        }
+      }
+    },
+    {
+      "tag": "anytls",
+      "protocol": "anytls",
+      "settings": {
+        "address": "example.com",
+        "port": 443,
+        "password": "secret"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com",
+          "allowInsecure": false
+        }
+      }
+    },
+    {
+      "tag": "mieru-tcp",
+      "protocol": "mieru",
+      "settings": {
+        "address": "example.com",
+        "port": 8964,
+        "user": "default",
+        "password": "secret",
+        "network": "tcp"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "tag": "http-proxy",
+      "protocol": "http",
+      "settings": {
+        "address": "example.com",
+        "port": 8080,
+        "user": "user",
+        "pass": "secret",
+        "headers": {
+          "X-Aerion": "example"
+        }
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "tag": "socks-proxy",
+      "protocol": "socks",
+      "settings": {
+        "servers": [
+          {
+            "address": "example.com",
+            "port": 1080,
+            "users": [
+              {
+                "user": "user",
+                "pass": "secret"
+              }
+            ]
+          }
+        ],
+        "network": "tcp+udp"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "tag": "direct-out",
+      "protocol": "freedom",
+      "settings": {},
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "tag": "blackhole-out",
+      "protocol": "blackhole",
+      "settings": {},
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    }
+  ]
+}

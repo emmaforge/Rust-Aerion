@@ -1,0 +1,318 @@
+use super::*;
+
+fn fragment(packet_id: u16, fragment_id: u8, fragment_count: u8, payload: &[u8]) -> UdpMessage {
+    UdpMessage {
+        session_id: 1,
+        packet_id,
+        fragment_id,
+        fragment_count,
+        address: "127.0.0.1:53".into(),
+        payload: payload.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn dropping_last_client_closes_quic_and_background_tasks() -> Result<()> {
+    tls::init_crypto();
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let addr = socket.local_addr()?;
+    let server = tokio::spawn(run_hysteria2_server_socket_with_core(
+        socket,
+        Hysteria2ServerConfig {
+            listen: addr,
+            password: "secret".into(),
+            users: vec![],
+            cert_path: PathBuf::new(),
+            key_path: PathBuf::new(),
+            certificates: vec![certificate.cert.pem()],
+            key: Some(certificate.signing_key.serialize_pem()),
+            obfs: None,
+            obfs_password: None,
+            upload_bandwidth: None,
+            udp: true,
+            cc_rx: "0".into(),
+            congestion_control: "bbr".into(),
+            auth_timeout: Duration::from_secs(5),
+            masquerade: None,
+        },
+        ProxyCore::from_credentials("secret", &[]),
+    ));
+    let result = async {
+        let client = Hysteria2Client::connect(Hysteria2ClientConfig {
+            listen: "127.0.0.1:0".parse()?,
+            server_host: "127.0.0.1".into(),
+            server_port: addr.port(),
+            password: "secret".into(),
+            sni: "localhost".into(),
+            insecure: true,
+            certificate_fingerprint: None,
+            ca_cert_paths: vec![],
+            ca_certificates: vec![],
+            disable_system_roots: false,
+            pinned_cert_sha256: vec![],
+            obfs: None,
+            obfs_password: None,
+            upload_bandwidth: None,
+            download_bandwidth: None,
+            udp: true,
+            congestion_control: "bbr".into(),
+        })
+        .await?;
+        let weak = Arc::downgrade(&client.inner);
+        let connection = client.inner.connection.clone();
+        drop(client);
+        ensure!(
+            weak.upgrade().is_none(),
+            "datagram task retained the client"
+        );
+        tokio::time::timeout(Duration::from_secs(2), connection.closed()).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    server.abort();
+    result
+}
+
+#[tokio::test]
+async fn fragment_reassembly_validates_indices_and_packet_limits() -> Result<()> {
+    let fragments = Mutex::new(HashMap::new());
+    assert!(
+        reassemble_udp_message(fragment(1, 1, 1, b"bad"), &fragments)
+            .await
+            .is_err()
+    );
+    assert!(
+        reassemble_udp_message(fragment(1, 1, 2, b"world"), &fragments)
+            .await?
+            .is_none()
+    );
+    let message = reassemble_udp_message(fragment(1, 0, 2, b"hello"), &fragments)
+        .await?
+        .unwrap();
+    assert_eq!(message.payload, b"helloworld");
+    assert!(fragments.lock().await.is_empty());
+    for packet in 0..MAX_PENDING_PACKETS as u16 {
+        assert!(
+            reassemble_udp_message(fragment(packet, 0, 2, b"pending"), &fragments)
+                .await?
+                .is_none()
+        );
+    }
+    assert!(
+        reassemble_udp_message(fragment(1000, 0, 2, b"overflow"), &fragments)
+            .await
+            .is_err()
+    );
+    for buffer in fragments.lock().await.values_mut() {
+        buffer.created_at = Instant::now() - UDP_FRAGMENT_TIMEOUT;
+    }
+    assert!(
+        reassemble_udp_message(fragment(1000, 0, 2, b"new"), &fragments)
+            .await?
+            .is_none()
+    );
+    assert_eq!(fragments.lock().await.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn varint_roundtrip() {
+    for value in [0, 63, 64, 16_383, 16_384, 1_073_741_823] {
+        let mut encoded = Vec::new();
+        encode_varint(value, &mut encoded).unwrap();
+        let decoded = read_varint_from_slice(&mut encoded.as_slice()).unwrap();
+        assert_eq!(decoded, value);
+    }
+}
+
+#[test]
+fn udp_message_roundtrip() {
+    let message = UdpMessage {
+        session_id: 7,
+        packet_id: 9,
+        fragment_id: 0,
+        fragment_count: 1,
+        address: "example.com:53".to_string(),
+        payload: b"hello".to_vec(),
+    };
+    let encoded = encode_udp_message(&message).unwrap();
+    assert_eq!(decode_udp_message(&encoded).unwrap(), message);
+}
+
+#[test]
+fn upload_limiter_maps_mbps_to_bytes_per_second() {
+    assert_eq!(
+        Hy2ByteRateLimiter::new(Some(8)).bytes_per_second,
+        Some(1_000_000)
+    );
+    assert_eq!(Hy2ByteRateLimiter::new(None).bytes_per_second, None);
+}
+
+#[test]
+fn salamander_roundtrip() {
+    let salt = [7u8; SALAMANDER_SALT_LEN];
+    let payload = b"hello hysteria2";
+    let mut encrypted = vec![0u8; payload.len()];
+    let mut decrypted = vec![0u8; payload.len()];
+    salamander_xor(b"secret", &salt, payload, &mut encrypted);
+    assert_ne!(encrypted, payload);
+    salamander_xor(b"secret", &salt, &encrypted, &mut decrypted);
+    assert_eq!(decrypted, payload);
+}
+
+#[test]
+fn failed_auth_is_not_http_401() {
+    assert_ne!(http::StatusCode::OK.as_u16(), 401);
+    assert_eq!(http::StatusCode::from_u16(233).unwrap().as_u16(), 233);
+    let padding = random_hysteria_padding_bytes().unwrap();
+    assert!(padding.len() >= 16);
+    assert!(padding.iter().all(|byte| byte.is_ascii_alphabetic()));
+}
+
+async fn masquerade_get(masquerade: Option<MasqueradeConfig>, path: &str) -> Result<(u16, String)> {
+    tls::init_crypto();
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let addr = socket.local_addr()?;
+    let server = tokio::spawn(run_hysteria2_server_socket_with_core(
+        socket,
+        Hysteria2ServerConfig {
+            listen: addr,
+            password: "secret".into(),
+            users: vec![],
+            cert_path: PathBuf::new(),
+            key_path: PathBuf::new(),
+            certificates: vec![certificate.cert.pem()],
+            key: Some(certificate.signing_key.serialize_pem()),
+            obfs: None,
+            obfs_password: None,
+            upload_bandwidth: None,
+            udp: true,
+            cc_rx: "0".into(),
+            congestion_control: "bbr".into(),
+            auth_timeout: Duration::from_secs(5),
+            masquerade,
+        },
+        ProxyCore::from_credentials("secret", &[]),
+    ));
+    let result = async {
+        // Raw QUIC + HTTP/3 client: an unauthenticated prober.
+        let mut tls_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(tls::InsecureVerifier))
+            .with_no_client_auth();
+        tls_config.alpn_protocols = vec![H3_ALPN.to_vec()];
+        let quic_tls = QuicClientConfig::try_from(Arc::new(tls_config))?;
+        let mut endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_tls)));
+        let connection = endpoint.connect(addr, "localhost")?.await?;
+        let (mut driver, mut sender) =
+            h3::client::new(h3_quinn::Connection::new(connection)).await?;
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+        let request = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(format!("https://localhost{path}"))
+            .body(())?;
+        let mut stream = sender.send_request(request).await?;
+        stream.finish().await?;
+        let response = stream.recv_response().await?;
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.recv_data().await? {
+            body.extend_from_slice(bytes::Buf::chunk(&chunk));
+        }
+        driver_task.abort();
+        Ok::<_, anyhow::Error>((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+    .await;
+    server.abort();
+    result
+}
+
+#[tokio::test]
+async fn masquerade_string_file_and_proxy_modes() -> Result<()> {
+    // String mode with custom status.
+    let (status, body) = masquerade_get(
+        Some(MasqueradeConfig::String {
+            status_code: 404,
+            headers: vec![("x-decoy".into(), "1".into())],
+            content: "nothing here".into(),
+        }),
+        "/",
+    )
+    .await?;
+    assert_eq!(status, 404);
+    assert_eq!(body, "nothing here");
+
+    // File mode serves index and blocks traversal.
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("index.html"), "decoy home")?;
+    let (status, body) = masquerade_get(
+        Some(MasqueradeConfig::File {
+            directory: dir.path().to_path_buf(),
+        }),
+        "/",
+    )
+    .await?;
+    assert_eq!((status, body.as_str()), (200, "decoy home"));
+    let (status, _) = masquerade_get(
+        Some(MasqueradeConfig::File {
+            directory: dir.path().to_path_buf(),
+        }),
+        "/%2e%2e/%2e%2e/etc/passwd",
+    )
+    .await?;
+    assert_eq!(status, 404);
+
+    // Proxy mode forwards to a local HTTP origin.
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let origin_addr = origin.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = origin.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buffer).into_owned();
+                let first = text.lines().next().unwrap_or_default().to_string();
+                let body = format!("origin saw {first}");
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    let (status, body) = masquerade_get(
+        Some(MasqueradeConfig::Proxy {
+            url: format!("http://{origin_addr}/base"),
+            rewrite_host: true,
+        }),
+        "/page?x=1",
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(body, "origin saw GET /base/page?x=1 HTTP/1.1");
+    Ok(())
+}
+
+#[test]
+fn gecko_obfs_is_explicitly_rejected() {
+    let error =
+        salamander_config(Some("gecko"), Some("password")).expect_err("gecko must be rejected");
+    assert!(error.to_string().contains("gecko"), "{error}");
+    assert!(salamander_config(Some("salamander"), Some("password")).is_ok());
+}

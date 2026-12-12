@@ -1,0 +1,121 @@
+mixed-port: 7890
+allow-lan: false
+
+proxies:
+  - name: vless-reality
+    type: vless
+    server: example.com
+    port: 443
+    uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+    udp: true
+    tls: true
+    network: tcp
+    flow: xtls-rprx-vision
+    servername: www.example.com
+    client-fingerprint: chrome
+    packet-encoding: xudp
+    reality-opts:
+      public-key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8
+      short-id: a1b2
+
+  - name: vmess-aead
+    type: vmess
+    server: 127.0.0.1
+    port: 10086
+    uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+    alterId: 0
+    cipher: auto
+    network: tcp
+    tls: false
+
+  - name: shadowsocks
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    udp: true
+
+  - name: trojan
+    type: trojan
+    server: example.com
+    port: 443
+    password: secret
+    sni: example.com
+    network: tcp
+    tls: true
+    skip-cert-verify: false
+
+  - name: hysteria2
+    type: hysteria2
+    server: example.com
+    port: 443
+    password: secret
+    sni: example.com
+    obfs: salamander
+    obfs-password: obfs-secret
+    down: 100
+    udp: true
+
+  - name: mieru-tcp
+    type: mieru
+    server: example.com
+    port: 2999
+    username: user
+    password: secret
+    transport: tcp
+
+  - name: anytls
+    type: anytls
+    server: example.com
+    port: 443
+    password: secret
+    sni: example.com
+    skip-cert-verify: false
+
+  - name: naive-h2
+    type: naive
+    server: example.com
+    port: 443
+    username: user
+    password: secret
+    servername: example.com
+    extra-headers:
+      X-Aerion: example
+
+  - name: http-proxy
+    type: http
+    server: example.com
+    port: 8080
+    username: user
+    password: secret
+    tls: false
+    headers:
+      X-Aerion: example
+
+  - name: socks-proxy
+    type: socks5
+    server: example.com
+    port: 1080
+    username: user
+    password: secret
+    udp: true
+
+  - name: tuic-v5
+    type: tuic
+    server: example.com
+    port: 443
+    uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+    password: secret
+    sni: example.com
+    alpn:
+      - h3
+    congestion-controller: cubic
+    udp-relay-mode: native
+    udp: true
+
+  - name: direct-out
+    type: direct
+
+  - name: reject-out
+    type: reject
