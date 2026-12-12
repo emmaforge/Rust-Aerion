@@ -1643,11 +1643,15 @@ fn alpn_protocols(values: &[String]) -> Vec<Vec<u8>> {
         .filter(|value| !value.is_empty())
         .map(|value| value.as_bytes().to_vec())
         .collect::<Vec<_>>();
-    if values.is_empty() {
-        vec![TUIC_H3_ALPN.to_vec()]
-    } else {
-        values
+    // Always accept h3 plus panel values (same no_application_protocol
+    // trap as Hysteria2 when panel ALPN replaces the standard one).
+    let mut alpn = vec![TUIC_H3_ALPN.to_vec()];
+    for value in values {
+        if !alpn.contains(&value) {
+            alpn.push(value);
+        }
     }
+    alpn
 }
 
 fn heartbeat_interval(seconds: u64) -> Option<Duration> {

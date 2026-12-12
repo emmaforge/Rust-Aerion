@@ -470,7 +470,7 @@ impl XhttpOptions {
                                 parse_range(v, "xmux.hKeepAlivePeriod")?;
                             }
                             other => {
-                                bail!("unsupported XHTTP extra.xmux field {other:?}")
+                                tracing::warn!("ignoring unsupported XHTTP extra.xmux field {other:?}")
                             }
                         }
                     }
@@ -487,7 +487,10 @@ impl XhttpOptions {
                     );
                 }
                 other => {
-                    bail!("unsupported XHTTP extra field {other:?}")
+                    // Xray's JSON decoder ignores unknown extra
+                    // fields; killing the node for a panel field
+                    // we don't know yet is worse than ignoring it.
+                    tracing::warn!("ignoring unsupported XHTTP extra field {other:?}");
                 }
             }
         }

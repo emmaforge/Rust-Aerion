@@ -310,6 +310,7 @@ fn extra_validation_matrix() {
         serde_json::json!({"noSSEHeader": true}),
         serde_json::json!({"noSSEHeader": false, "noGRPCHeader": true}),
         serde_json::json!({"noSSEHeader": null}),
+        serde_json::json!({"futureField": {"x": 1}, "xmux": {"future": 1}}),
         serde_json::json!({"xPaddingObfsMode": true, "xPaddingPlacement": "cookie", "xPaddingKey": "pad", "xPaddingBytes": "10-20", "xPaddingMethod": "tokenish"}),
         serde_json::json!({"sessionIDPlacement": "query", "sessionIDKey": "sid", "seqPlacement": "header", "seqKey": "X-Seq"}),
         serde_json::json!({"sessionIDLength": "8-12", "sessionIDTable": "abcXYZ012"}),
@@ -330,7 +331,7 @@ fn extra_validation_matrix() {
         serde_json::json!({"xPaddingBytes": "bogus"}),
         serde_json::json!({"noGRPCHeader": "yes"}),
         serde_json::json!({"noSSEHeader": "yes"}),
-        serde_json::json!({"xmux": {"bogus": 1}}),
+        
     ] {
         assert!(
             XhttpOptions::parse("packet-up", Some(&extra)).is_err(),
