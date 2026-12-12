@@ -93,17 +93,16 @@ fn xhttp_server_alpn_offers_h2_after_http11() -> Result<()> {
 }
 
 #[test]
-fn xhttp_extra_rejects_unknown_and_misplaced_fields() {
+fn xhttp_extra_ignores_unknown_and_rejects_misplaced_fields() {
     let extra = serde_json::json!({"unknownFieldXYZ": 1});
-    let error = VlessTransportConfig::xhttp_with_extra(
+    VlessTransportConfig::xhttp_with_extra(
         None,
         None,
         vec![],
         Some("packet-up".to_string()),
         Some(&extra),
     )
-    .expect_err("unknown extra field must not be silently ignored");
-    assert!(error.to_string().contains("unknownFieldXYZ"));
+    .expect("unknown extra field warn-ignored like Xray, must not kill node");
 
     // uplinkDataPlacement header is packet-up only (Xray rule).
     let extra = serde_json::json!({"uplinkDataPlacement": "header"});

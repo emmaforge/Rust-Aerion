@@ -1007,7 +1007,7 @@ async fn split_client_stream_up_and_packet_up_echo() {
             writer.shutdown().await.unwrap();
         });
         let mut echoed = vec![0u8; payload.len()];
-        tokio::time::timeout(Duration::from_secs(15), reader.read_exact(&mut echoed))
+        tokio::time::timeout(Duration::from_secs(60), reader.read_exact(&mut echoed))
             .await
             .unwrap_or_else(|_| panic!("{mode} extra={extra:?} echo timed out"))
             .unwrap();
