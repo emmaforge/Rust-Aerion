@@ -1335,7 +1335,14 @@ async fn accept_packet(session: &Session, seq: u64, data: Vec<u8>) -> Result<()>
                 bail!("XHTTP duplicate packet seq {seq}");
             }
             let gap = seq - state.next_seq;
-            if gap as usize > session.options.max_buffered_posts {
+            // A gap beyond the buffered-post limit is normal for a
+            // concurrent client: posts are acked on accept, so it
+            // keeps sending while an early post is still in flight
+            // and later seqs arrive first. Wait for next_seq to
+            // advance (backpressure, bounded by the deadline below)
+            // instead of killing the session; only an absurd gap
+            // is desync/abuse.
+            if gap as usize > session.options.max_buffered_posts + 256 {
                 let next_seq = state.next_seq;
                 drop(state);
                 session.close();
@@ -1344,7 +1351,8 @@ async fn accept_packet(session: &Session, seq: u64, data: Vec<u8>) -> Result<()>
                     session.options.max_buffered_posts
                 );
             }
-            let full = state.buffered.len() >= session.options.max_buffered_posts.max(1)
+            let full = gap as usize > session.options.max_buffered_posts
+                || state.buffered.len() >= session.options.max_buffered_posts.max(1)
                 || (!state.buffered.is_empty()
                     && state.buffered_bytes + data.len() > MAX_BUFFERED_PACKET_BYTES);
             if !full {

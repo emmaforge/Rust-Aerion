@@ -321,13 +321,23 @@ fn gecko_obfs_is_explicitly_rejected() {
 
 #[test]
 fn server_alpn_always_includes_h3_plus_panel_values() {
-    assert_eq!(server_alpn_protocols(&[]), vec![b"h3".to_vec()]);
+    let defaults = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
+    assert_eq!(server_alpn_protocols(&[]), defaults);
     assert_eq!(
         server_alpn_protocols(&["h2".into(), "http/1.1".into()]),
-        vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()]
+        defaults
     );
     assert_eq!(
         server_alpn_protocols(&["h3".into(), " h3 ".into(), "".into()]),
-        vec![b"h3".to_vec()]
+        defaults
+    );
+    assert_eq!(
+        server_alpn_protocols(&["custom".into()]),
+        vec![
+            b"h3".to_vec(),
+            b"h2".to_vec(),
+            b"http/1.1".to_vec(),
+            b"custom".to_vec()
+        ]
     );
 }

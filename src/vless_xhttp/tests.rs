@@ -1010,7 +1010,7 @@ async fn split_client_stream_up_and_packet_up_echo() {
         tokio::time::timeout(Duration::from_secs(60), reader.read_exact(&mut echoed))
             .await
             .unwrap_or_else(|_| panic!("{mode} extra={extra:?} echo timed out"))
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{mode} extra={extra:?} echo read failed: {e}"));
         assert_eq!(echoed, payload, "{mode} extra={extra:?}");
         write_task.await.unwrap();
         // Reassemble to drop both halves (session teardown).

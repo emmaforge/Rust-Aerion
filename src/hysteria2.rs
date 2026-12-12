@@ -1436,10 +1436,16 @@ fn build_client_endpoint(config: &Hysteria2ClientConfig, bind_ipv6: bool) -> Res
     Ok(endpoint)
 }
 
-/// Server ALPN: always h3 plus any panel/configured values, so
-/// clients offering panel ALPN (or h3) both handshake.
+/// Server ALPN: h3 plus h2/http/1.1 plus any panel/configured
+/// values. Panel subscriptions often carry the node's generic TLS
+/// ALPN (h2,http/1.1) into Hy2 clients, which then offer only
+/// those; rustls rejects a ClientHello with no overlap
+/// (no_application_protocol), unlike Go/sing-box deployments
+/// where the panel ALPN reaches the inbound. Accepting the
+/// common values keeps such clients working; Hy2 auth still
+/// gates the session.
 fn server_alpn_protocols(configured: &[String]) -> Vec<Vec<u8>> {
-    let mut alpn = vec![H3_ALPN.to_vec()];
+    let mut alpn = vec![H3_ALPN.to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
     for value in configured {
         let value = value.trim();
         if !value.is_empty() && !alpn.iter().any(|v| v == value.as_bytes()) {

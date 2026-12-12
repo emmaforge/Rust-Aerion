@@ -1643,9 +1643,14 @@ fn alpn_protocols(values: &[String]) -> Vec<Vec<u8>> {
         .filter(|value| !value.is_empty())
         .map(|value| value.as_bytes().to_vec())
         .collect::<Vec<_>>();
-    // Always accept h3 plus panel values (same no_application_protocol
-    // trap as Hysteria2 when panel ALPN replaces the standard one).
-    let mut alpn = vec![TUIC_H3_ALPN.to_vec()];
+    // Always accept h3/h2/http/1.1 plus panel values (same
+    // no_application_protocol trap as Hysteria2 when panel ALPN
+    // replaces the standard one in client subscriptions).
+    let mut alpn = vec![
+        TUIC_H3_ALPN.to_vec(),
+        b"h2".to_vec(),
+        b"http/1.1".to_vec(),
+    ];
     for value in values {
         if !alpn.contains(&value) {
             alpn.push(value);
