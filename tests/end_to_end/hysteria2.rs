@@ -43,6 +43,7 @@ async fn socks_client_reaches_tcp_target_through_hysteria2_server() -> Result<()
         congestion_control: "bbr".to_string(),
         auth_timeout: std::time::Duration::from_secs(10),
         masquerade: None,
+                alpn_protocols: Vec::new(),
     }));
 
     let client_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -142,6 +143,7 @@ async fn hysteria2_server_finishes_when_tcp_target_fins() -> Result<()> {
         congestion_control: "bbr".to_string(),
         auth_timeout: std::time::Duration::from_secs(10),
         masquerade: None,
+                alpn_protocols: Vec::new(),
     }));
 
     let client_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -240,6 +242,7 @@ async fn socks_udp_associate_reaches_udp_target_through_hysteria2_datagrams() ->
         congestion_control: "bbr".to_string(),
         auth_timeout: std::time::Duration::from_secs(10),
         masquerade: None,
+                alpn_protocols: Vec::new(),
     }));
 
     let client_listener = TcpListener::bind("127.0.0.1:0").await?;

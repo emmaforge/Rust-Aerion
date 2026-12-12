@@ -468,6 +468,7 @@ impl XrayInbound {
             congestion_control,
             auth_timeout: crate::hysteria2::DEFAULT_AUTH_TIMEOUT,
             masquerade,
+            alpn_protocols: Vec::new(),
         })
     }
 

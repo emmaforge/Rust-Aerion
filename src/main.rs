@@ -462,6 +462,7 @@ async fn main() -> Result<()> {
                 congestion_control,
                 auth_timeout: std::time::Duration::from_secs(auth_timeout),
                 masquerade: None,
+                alpn_protocols: Vec::new(),
             })
             .await
         }
@@ -1316,6 +1317,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
                 }
                 None => None,
             },
+            alpn_protocols: Vec::new(),
         })
         .await;
     }

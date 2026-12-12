@@ -91,6 +91,10 @@ pub struct Hysteria2ServerConfig {
     /// HTTP/3 masquerade for unauthenticated requests; `None`
     /// serves the fixed OK page.
     pub masquerade: Option<MasqueradeConfig>,
+    /// Extra ALPN values from panel/config; server always also
+    /// accepts h3 (clients configured with panel ALPN must not
+    /// fail handshake with no_application_protocol).
+    pub alpn_protocols: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1432,6 +1436,19 @@ fn build_client_endpoint(config: &Hysteria2ClientConfig, bind_ipv6: bool) -> Res
     Ok(endpoint)
 }
 
+/// Server ALPN: always h3 plus any panel/configured values, so
+/// clients offering panel ALPN (or h3) both handshake.
+fn server_alpn_protocols(configured: &[String]) -> Vec<Vec<u8>> {
+    let mut alpn = vec![H3_ALPN.to_vec()];
+    for value in configured {
+        let value = value.trim();
+        if !value.is_empty() && !alpn.iter().any(|v| v == value.as_bytes()) {
+            alpn.push(value.as_bytes().to_vec());
+        }
+    }
+    alpn
+}
+
 fn build_server_endpoint(
     socket: std::net::UdpSocket,
     config: &Hysteria2ServerConfig,
@@ -1453,7 +1470,7 @@ fn build_server_endpoint(
                 config.key_path.display()
             )
         })?;
-    tls_config.alpn_protocols = vec![H3_ALPN.to_vec()];
+    tls_config.alpn_protocols = server_alpn_protocols(&config.alpn_protocols);
     let crypto =
         QuicServerConfig::try_from(tls_config).context("build Hysteria2 QUIC TLS server config")?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));

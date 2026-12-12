@@ -83,6 +83,7 @@ enum PaddingMethod {
 pub struct XhttpOptions {
     pub headers: Vec<(String, String)>,
     no_grpc_header: bool,
+    no_sse_header: bool,
     padding_bytes: (u32, u32),
     padding_obfs: bool,
     padding_key: String,
@@ -110,6 +111,7 @@ impl std::fmt::Debug for XhttpOptions {
         f.debug_struct("XhttpOptions")
             .field("headers", &self.headers)
             .field("no_grpc_header", &self.no_grpc_header)
+            .field("no_sse_header", &self.no_sse_header)
             .field("padding_bytes", &self.padding_bytes)
             .field("padding_obfs", &self.padding_obfs)
             .field("uplink_method", &self.uplink_method)
@@ -124,6 +126,7 @@ impl PartialEq for XhttpOptions {
         // The session table is runtime state, not configuration.
         self.headers == other.headers
             && self.no_grpc_header == other.no_grpc_header
+            && self.no_sse_header == other.no_sse_header
             && self.padding_bytes == other.padding_bytes
             && self.padding_obfs == other.padding_obfs
             && self.padding_key == other.padding_key
@@ -152,6 +155,7 @@ impl Default for XhttpOptions {
         Self {
             headers: Vec::new(),
             no_grpc_header: false,
+            no_sse_header: false,
             padding_bytes: (100, 1000),
             padding_obfs: false,
             padding_key: "x_padding".to_string(),
@@ -272,6 +276,7 @@ impl XhttpOptions {
             }
             match key.as_str() {
                 "noGRPCHeader" => options.no_grpc_header = extra_bool(map, key)?.unwrap_or(false),
+                "noSSEHeader" => options.no_sse_header = extra_bool(map, key)?.unwrap_or(false),
                 "xPaddingBytes" => {
                     let range = range_u32(value, key, 65536)?;
                     // Xray treats 0-0 as "use the default range",
@@ -2438,9 +2443,11 @@ fn response_head(options: &XhttpOptions, chunked: bool) -> String {
         // against Xray 26.11.9 stream-up + cookie padding).
         head.push_str("Access-Control-Allow-Credentials: true\r\n");
     }
-    head.push_str(
-        "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\n",
-    );
+    head.push_str("Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n");
+    if !options.no_sse_header {
+        head.push_str("Content-Type: text/event-stream\r\n");
+    }
+    head.push_str("X-Accel-Buffering: no\r\n");
     for (key, value) in options.response_padding_headers() {
         head.push_str(&format!("{key}: {value}\r\n"));
     }
@@ -3141,9 +3148,11 @@ fn h2_response(options: &XhttpOptions, status: u16) -> http::Response<()> {
     }
     let mut builder = builder
         .header("access-control-allow-origin", "*")
-        .header("cache-control", "no-store")
-        .header("content-type", "text/event-stream")
-        .header("x-accel-buffering", "no");
+        .header("cache-control", "no-store");
+    if !options.no_sse_header {
+        builder = builder.header("content-type", "text/event-stream");
+    }
+    let mut builder = builder.header("x-accel-buffering", "no");
     for (key, value) in options.response_padding_headers() {
         builder = builder.header(key, value);
     }

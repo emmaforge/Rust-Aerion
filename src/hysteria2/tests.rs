@@ -35,6 +35,7 @@ async fn dropping_last_client_closes_quic_and_background_tasks() -> Result<()> {
             congestion_control: "bbr".into(),
             auth_timeout: Duration::from_secs(5),
             masquerade: None,
+                alpn_protocols: Vec::new(),
         },
         ProxyCore::from_credentials("secret", &[]),
     ));
@@ -193,6 +194,7 @@ async fn masquerade_get(masquerade: Option<MasqueradeConfig>, path: &str) -> Res
             congestion_control: "bbr".into(),
             auth_timeout: Duration::from_secs(5),
             masquerade,
+            alpn_protocols: Vec::new(),
         },
         ProxyCore::from_credentials("secret", &[]),
     ));
@@ -315,4 +317,17 @@ fn gecko_obfs_is_explicitly_rejected() {
         salamander_config(Some("gecko"), Some("password")).expect_err("gecko must be rejected");
     assert!(error.to_string().contains("gecko"), "{error}");
     assert!(salamander_config(Some("salamander"), Some("password")).is_ok());
+}
+
+#[test]
+fn server_alpn_always_includes_h3_plus_panel_values() {
+    assert_eq!(server_alpn_protocols(&[]), vec![b"h3".to_vec()]);
+    assert_eq!(
+        server_alpn_protocols(&["h2".into(), "http/1.1".into()]),
+        vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+    assert_eq!(
+        server_alpn_protocols(&["h3".into(), " h3 ".into(), "".into()]),
+        vec![b"h3".to_vec()]
+    );
 }

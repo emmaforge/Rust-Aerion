@@ -497,6 +497,7 @@ impl SingBoxHysteria2Inbound {
             congestion_control: "bbr".to_string(),
             auth_timeout: crate::hysteria2::DEFAULT_AUTH_TIMEOUT,
             masquerade,
+            alpn_protocols: Vec::new(),
         })
     }
 }
