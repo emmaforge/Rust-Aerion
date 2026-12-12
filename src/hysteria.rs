@@ -334,15 +334,14 @@ async fn authenticate(
             .iter()
             .any(|password| constant_time_eq(hello.auth.as_bytes(), password.as_bytes()));
     if !authorized {
-        write_server_hello(
+        reject_hello(
+            connection,
             &mut send,
-            false,
+            config,
             server_send_bps,
             server_recv_bps,
-            "authentication failed",
         )
         .await?;
-        let _ = send.finish();
         bail!("Hysteria authentication failed");
     }
     let session = match core
@@ -351,21 +350,55 @@ async fn authenticate(
     {
         Ok(session) => session,
         Err(error) => {
-            write_server_hello(
+            reject_hello(
+                connection,
                 &mut send,
-                false,
+                config,
                 server_send_bps,
                 server_recv_bps,
-                "authentication failed",
             )
             .await?;
-            let _ = send.finish();
             return Err(error);
         }
     };
     write_server_hello(&mut send, true, server_send_bps, server_recv_bps, "").await?;
     let _ = send.finish();
     Ok(session)
+}
+
+/// Send the OK=0 server hello, then give the client a bounded
+/// grace period to read it and disconnect before this task drops
+/// the connection. Dropping the last `Connection` handle makes
+/// quinn emit CONNECTION_CLOSE immediately; on a fast loopback
+/// that close can be processed by the peer before it reads the
+/// buffered hello, surfacing as "connection lost" instead of the
+/// spec-mandated auth-failure hello. A client that never reads or
+/// never disconnects only holds the task for the grace period.
+async fn reject_hello(
+    connection: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    config: &HysteriaServerConfig,
+    server_send_bps: u64,
+    server_recv_bps: u64,
+) -> Result<()> {
+    write_server_hello(
+        send,
+        false,
+        server_send_bps,
+        server_recv_bps,
+        "authentication failed",
+    )
+    .await?;
+    let _ = send.finish();
+    let grace = config.auth_timeout.min(Duration::from_secs(2));
+    let _ = tokio::time::timeout(grace, async {
+        // FIN acknowledged (hello bytes received by the peer),
+        // then the peer's own disconnect after seeing OK=0.
+        let _ = send.stopped().await;
+        let _ = connection.closed().await;
+    })
+    .await;
+    Ok(())
 }
 
 fn negotiate_bps(configured_mbps: Option<u64>, client_bps: u64) -> u64 {
