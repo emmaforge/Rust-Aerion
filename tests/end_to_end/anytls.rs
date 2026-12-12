@@ -144,16 +144,21 @@ async fn fin_and_connection_close_interrupt_rate_limited_streams() -> Result<()>
                 aerion::protocol::CMD_SYNACK
             );
             let (mut target, _) = target_listener.accept().await?;
+            // The limiter admits a minimum 64 KiB burst instantly
+            // (xbnode parity), so the payload must exceed the burst
+            // for forwarding to actually queue in the limiter.
+            let payload = vec![0x5a; 128 * 1024];
+            let (mut target_read, target_write) = target.into_split();
             if download {
-                target.write_all(b"delayed payload").await?;
+                let download_payload = payload.clone();
+                tokio::spawn(async move {
+                    let mut target_write = target_write;
+                    let _ = target_write.write_all(&download_payload).await;
+                });
             } else {
-                write_frame(
-                    &mut stream,
-                    aerion::protocol::CMD_PSH,
-                    1,
-                    b"delayed payload",
-                )
-                .await?;
+                for chunk in payload.chunks(16 * 1024) {
+                    write_frame(&mut stream, aerion::protocol::CMD_PSH, 1, chunk).await?;
+                }
                 write_frame(&mut stream, aerion::protocol::CMD_HEART_REQUEST, 0, &[]).await?;
                 assert_eq!(
                     read_frame(&mut stream).await?.cmd,
@@ -166,17 +171,40 @@ async fn fin_and_connection_close_interrupt_rate_limited_streams() -> Result<()>
             } else {
                 write_frame(&mut stream, aerion::protocol::CMD_FIN, 1, &[]).await?;
             }
-            assert_eq!(
-                timeout(Duration::from_secs(2), target.read(&mut [0; 1])).await??,
-                0,
-                "cancelled stream retained its target writer while waiting for the limiter"
-            );
+            // The burst portion may already be delivered; what must
+            // not happen is the writer staying open (or the queued
+            // remainder trickling through) after cancellation.
+            let mut received = 0usize;
+            let mut buffer = [0u8; 8192];
+            loop {
+                let read = timeout(Duration::from_secs(2), target_read.read(&mut buffer))
+                    .await
+                    .context(
+                        "cancelled stream retained its target writer while waiting for the limiter",
+                    )??;
+                if read == 0 {
+                    break;
+                }
+                received += read;
+            }
+            if download {
+                assert_eq!(received, 0, "download target received upload bytes");
+            } else {
+                assert!(
+                    received < payload.len(),
+                    "queued payload was forwarded after cancellation: {received}"
+                );
+            }
             if !close_connection {
                 write_frame(&mut stream, aerion::protocol::CMD_HEART_REQUEST, 0, &[]).await?;
-                assert_eq!(
-                    read_frame(&mut stream).await?.cmd,
-                    aerion::protocol::CMD_HEART_RESPONSE
-                );
+                // Burst download frames may precede the response.
+                loop {
+                    let frame = read_frame(&mut stream).await?;
+                    if frame.cmd == aerion::protocol::CMD_HEART_RESPONSE {
+                        break;
+                    }
+                    assert_eq!(frame.cmd, aerion::protocol::CMD_PSH);
+                }
                 stream.shutdown().await?;
             }
             drop(stream);

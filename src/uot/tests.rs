@@ -39,6 +39,18 @@ fn roundtrips_associate_packet() {
 }
 
 #[test]
+fn mapped_ipv6_source_encodes_as_ipv4() {
+    // Dual-stack UDP sockets report IPv4 peers as [::ffff:a.b.c.d];
+    // the associate packet must carry the IPv4 form peers expect.
+    let mapped = ProxyTarget::Ip("[::ffff:127.0.0.1]:53".parse().unwrap());
+    let packet = encode_associate_packet(&mapped, b"abc").unwrap();
+    assert_eq!(packet[0], AF_IPV4);
+    let (decoded, payload) = decode_associate_packet(&packet).unwrap();
+    assert_eq!(decoded, ProxyTarget::Ip("127.0.0.1:53".parse().unwrap()));
+    assert_eq!(payload, b"abc");
+}
+
+#[test]
 fn parses_socks_udp_packet() {
     let target = ProxyTarget::Ip("1.2.3.4:53".parse().unwrap());
     let packet = encode_socks_udp_packet(&target, b"abc").unwrap();

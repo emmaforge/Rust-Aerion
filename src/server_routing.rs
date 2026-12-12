@@ -13,7 +13,7 @@
 //! panel routes, default direct. See `block_rules` below.
 
 use crate::core::CoreSession;
-use crate::protocol::{ProxyTarget, target_name};
+use crate::protocol::{ProxyTarget, canonicalize_socket_addr, target_name};
 use crate::routing::{
     DomainMatcher, HeadlessRule, IpCidr, PRIVATE_BLOCK_CIDRS, PortRange, RouteContext,
     RouteDecision, RouteNetwork, RouteRule, RouteTable,
@@ -751,7 +751,15 @@ impl RoutedUdpSocket {
         tokio::select! {
             received = self.direct.recv_from(&mut buffer) => {
                 let (read, source) = received.context("receive UDP response")?;
-                Ok((ProxyTarget::Ip(source), buffer[..read].to_vec(), false))
+                // Dual-stack sockets report IPv4 peers in mapped
+                // form ([::ffff:127.0.0.1]); canonicalize so source
+                // filtering and reply encoding see the IPv4 form
+                // the destination was dialled as.
+                Ok((
+                    ProxyTarget::Ip(canonicalize_socket_addr(source)),
+                    buffer[..read].to_vec(),
+                    false,
+                ))
             }
             reply = replies.recv() => {
                 match reply {
@@ -765,7 +773,11 @@ impl RoutedUdpSocket {
                             .recv_from(&mut buffer)
                             .await
                             .context("receive UDP response")?;
-                        Ok((ProxyTarget::Ip(source), buffer[..read].to_vec(), false))
+                        Ok((
+                            ProxyTarget::Ip(canonicalize_socket_addr(source)),
+                            buffer[..read].to_vec(),
+                            false,
+                        ))
                     }
                 }
             }
@@ -791,7 +803,9 @@ impl RoutedUdpSocket {
         loop {
             let (source, payload) = self.recv().await?;
             let accepted = match (expected, &source) {
-                (ProxyTarget::Ip(want), ProxyTarget::Ip(got)) => want == got,
+                (ProxyTarget::Ip(want), ProxyTarget::Ip(got)) => {
+                    canonicalize_socket_addr(*want) == canonicalize_socket_addr(*got)
+                }
                 (ProxyTarget::Ip(_), ProxyTarget::Domain(..)) => false,
                 (ProxyTarget::Domain(host, port), ProxyTarget::Ip(got)) => {
                     // Direct reply: must come from the address we
@@ -803,7 +817,9 @@ impl RoutedUdpSocket {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     match cache.get(&format!("{host}:{port}")) {
-                        Some((addr, _)) => addr == got,
+                        Some((addr, _)) => {
+                            canonicalize_socket_addr(*addr) == canonicalize_socket_addr(*got)
+                        }
                         None => true,
                     }
                 }

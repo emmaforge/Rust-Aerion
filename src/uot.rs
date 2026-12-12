@@ -1,4 +1,4 @@
-use crate::protocol::{ProxyTarget, decode_target, encode_target};
+use crate::protocol::{ProxyTarget, canonicalize_socket_addr, decode_target, encode_target};
 use anyhow::{Context, Result, bail, ensure};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -268,7 +268,10 @@ pub(crate) fn read_socks_address(packet: &[u8]) -> Result<(ProxyTarget, &[u8])> 
 
 fn write_uot_address(bytes: &mut Vec<u8>, target: &ProxyTarget) -> Result<()> {
     match target {
-        ProxyTarget::Ip(addr) => match addr.ip() {
+        // Canonicalize mapped IPv6 ([::ffff:a.b.c.d]) to IPv4,
+        // matching encode_target; otherwise dual-stack UDP reply
+        // sources encode as 19-byte IPv6 addresses peers reject.
+        ProxyTarget::Ip(addr) => match canonicalize_socket_addr(*addr).ip() {
             IpAddr::V4(ip) => {
                 bytes.push(AF_IPV4);
                 bytes.extend_from_slice(&ip.octets());
