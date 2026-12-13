@@ -107,10 +107,14 @@ async fn client_hello(connection: &quinn::Connection, auth: &str) -> Result<(boo
     hello.extend_from_slice(auth.as_bytes());
     send.write_all(&hello).await?;
     let mut head = [0u8; 19];
-    recv.read_exact(&mut head).await.context("read server hello head")?;
+    recv.read_exact(&mut head)
+        .await
+        .context("read server hello head")?;
     let msg_len = usize::from(u16::from_be_bytes([head[17], head[18]]));
     let mut msg = vec![0u8; msg_len];
-    recv.read_exact(&mut msg).await.context("read server hello message")?;
+    recv.read_exact(&mut msg)
+        .await
+        .context("read server hello message")?;
     Ok((
         head[0] == 1,
         u64::from_be_bytes(head[1..9].try_into().unwrap()),

@@ -35,7 +35,8 @@ async fn dropping_last_client_closes_quic_and_background_tasks() -> Result<()> {
             congestion_control: "bbr".into(),
             auth_timeout: Duration::from_secs(5),
             masquerade: None,
-                alpn_protocols: Vec::new(),
+            alpn_protocols: Vec::new(),
+            ech: None,
         },
         ProxyCore::from_credentials("secret", &[]),
     ));
@@ -195,6 +196,7 @@ async fn masquerade_get(masquerade: Option<MasqueradeConfig>, path: &str) -> Res
             auth_timeout: Duration::from_secs(5),
             masquerade,
             alpn_protocols: Vec::new(),
+            ech: None,
         },
         ProxyCore::from_credentials("secret", &[]),
     ));
@@ -320,24 +322,63 @@ fn gecko_obfs_is_explicitly_rejected() {
 }
 
 #[test]
-fn server_alpn_always_includes_h3_plus_panel_values() {
-    let defaults = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
-    assert_eq!(server_alpn_protocols(&[]), defaults);
-    assert_eq!(
-        server_alpn_protocols(&["h2".into(), "http/1.1".into()]),
-        defaults
+fn server_alpn_is_h3_only() {
+    // Regression: offering h2/http/1.1 let Shadowrocket end up
+    // with alpn="h2" — auth ok, then no TCP streams, timeout.
+    // sing-box selects h3 only; panel ALPN must not widen this.
+    assert_eq!(server_alpn_protocols(), vec![b"h3".to_vec()]);
+}
+
+#[test]
+fn qpack_stateless_headers_encoding() {
+    let block = encode_qpack_stateless_headers(&[(":status", "233"), ("hysteria-udp", "true")]);
+    // Prefix: RIC=0, delta base=0.
+    assert_eq!(&block[..2], &[0x00, 0x00]);
+    // Literal without name reference: 0x27 0x00 (name len 7 via
+    // 3-bit prefix), ":status", value len 3, "233".
+    assert_eq!(&block[2..15], b"\x27\x00:status\x03233");
+    // "hysteria-udp" len 12: 0x27, 12-7=5, name, len 4, "true".
+    assert_eq!(&block[15..], b"\x27\x05hysteria-udp\x04true");
+}
+
+#[tokio::test]
+async fn post_auth_headers_frame_gets_auth_ok_response() -> Result<()> {
+    // Duplicate auth request HEADERS frame (type already
+    // consumed by dispatch): frame length + QPACK block.
+    let mut request = vec![0x04, 0x00, 0x00, 0x50, 0x00];
+    let mut reader = std::io::Cursor::new(request.clone());
+    let mut response = Vec::new();
+    handle_post_auth_headers_frame(&mut reader, &mut response, "0", true).await?;
+    // Response is a HEADERS frame: type 0x01, length varint,
+    // stateless QPACK block containing :status 233.
+    assert_eq!(response[0], 0x01);
+    let (frame_len, header_len) = if response[1] < 0x40 {
+        (response[1] as usize, 2)
+    } else {
+        (
+            ((response[1] & 0x3f) as usize) << 8 | response[2] as usize,
+            3,
+        )
+    };
+    assert_eq!(response.len(), header_len + frame_len);
+    let block = &response[header_len..];
+    assert_eq!(&block[..2], &[0x00, 0x00]);
+    assert!(
+        block.windows(3).any(|w| w == b"233"),
+        "response block must carry status 233: {block:02x?}"
     );
-    assert_eq!(
-        server_alpn_protocols(&["h3".into(), " h3 ".into(), "".into()]),
-        defaults
-    );
-    assert_eq!(
-        server_alpn_protocols(&["custom".into()]),
-        vec![
-            b"h3".to_vec(),
-            b"h2".to_vec(),
-            b"http/1.1".to_vec(),
-            b"custom".to_vec()
-        ]
-    );
+    request.clear();
+    Ok(())
+}
+
+#[test]
+fn peek_varint_decodes_stream_types() {
+    assert_eq!(super::peek_varint(&[]), None);
+    assert_eq!(super::peek_varint(&[0x00, 0x04, 0x00]), Some(0x00));
+    assert_eq!(super::peek_varint(&[0x02]), Some(0x02));
+    assert_eq!(super::peek_varint(&[0x03]), Some(0x03));
+    assert_eq!(super::peek_varint(&[0x40]), None);
+    assert_eq!(super::peek_varint(&[0x40, 0x00]), Some(0));
+    assert_eq!(super::peek_varint(&[0x80, 0x00, 0x00]), None);
+    assert_eq!(super::peek_varint(&[0x80, 0x00, 0x00, 0x02]), Some(2));
 }

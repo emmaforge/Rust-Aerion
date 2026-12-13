@@ -2581,7 +2581,7 @@ fn converts_trojan_reality_inbound_with_max_time_difference() -> Result<()> {
 }
 
 #[test]
-fn hysteria2_and_tuic_ech_reject_instead_of_silent_drop() -> Result<()> {
+fn hysteria2_and_tuic_ech_wired_not_silent_drop() -> Result<()> {
     for (kind, users) in [
         ("hysteria2", r#"[{ "password": "secret" }]"#),
         (
@@ -2607,11 +2607,9 @@ fn hysteria2_and_tuic_ech_reject_instead_of_silent_drop() -> Result<()> {
 }}"#
         );
         let config: SingBoxConfig = serde_json::from_str(&json)?;
-        let error = config.inbounds[0]
+        config.inbounds[0]
             .to_server_config()
-            .err()
-            .context("ECH must reject explicitly")?;
-        assert!(format!("{error:#}").contains("ECH"), "{kind}: {error:#}");
+            .with_context(|| format!("{kind} ECH must be wired, not dropped"))?;
     }
     Ok(())
 }

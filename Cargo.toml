@@ -1,13 +1,13 @@
 [package]
 name = "aerion"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 
 [features]
 default = ["server-ech"]
 # Server-side TLS ECH via BoringSSL (rustls/ring does not support server ECH yet).
 # Mobile/library consumers should use `default-features = false` when cross-compiling.
-server-ech = ["dep:boring", "dep:tokio-boring"]
+server-ech = ["dep:boring", "dep:tokio-boring", "dep:quinn-proto", "dep:foreign-types"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -57,6 +57,8 @@ tproxy-config = { version = "7.0.9", default-features = false }
 regex = "1.13.1"
 ring = "0.17.14"
 boring = { version = "5.3.0", optional = true }
+quinn-proto = { version = "0.11", optional = true }
+foreign-types = { version = "0.5", optional = true }
 tokio-boring = { version = "5.3.0", optional = true }
 
 [target.'cfg(target_os = "ios")'.dependencies]

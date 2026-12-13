@@ -2256,7 +2256,7 @@ fn vision_with_xhttp_rejects_at_config_conversion() -> Result<()> {
 }
 
 #[test]
-fn hysteria_ech_server_keys_reject_instead_of_silent_drop() -> Result<()> {
+fn hysteria_ech_server_keys_wired_not_silent_drop() -> Result<()> {
     let json = r#"
 {
   "inbounds": [{
@@ -2278,10 +2278,8 @@ fn hysteria_ech_server_keys_reject_instead_of_silent_drop() -> Result<()> {
 }
 "#;
     let config: XrayConfig = serde_json::from_str(json)?;
-    let error = config.inbounds[0]
+    config.inbounds[0]
         .to_server_config()
-        .err()
-        .context("Hy2 ECH must reject explicitly")?;
-    assert!(format!("{error:#}").contains("ECH"), "{error:#}");
+        .context("Hy2 ECH must be wired, not dropped")?;
     Ok(())
 }

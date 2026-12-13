@@ -179,13 +179,18 @@ pub async fn run_hysteria_server_socket_with_core(
         let config = config.clone();
         let core = core.clone();
         tokio::spawn(async move {
+            let peer = incoming.remote_address();
+            let started = std::time::Instant::now();
             match incoming.await {
                 Ok(connection) => {
                     if let Err(error) = handle_connection(connection, config, core).await {
                         tracing::warn!("Hysteria connection failed: {error:?}");
                     }
                 }
-                Err(error) => tracing::warn!("Hysteria QUIC handshake failed: {error:?}"),
+                Err(error) => tracing::warn!(
+                    "Hysteria QUIC handshake failed from {peer} after {:?}: {error:?}",
+                    started.elapsed()
+                ),
             }
         });
     }
@@ -242,7 +247,7 @@ fn build_server_endpoint(
         let socket = XplusUdpSocket::new(socket, password.as_bytes().to_vec())
             .context("wrap Hysteria xplus UDP server socket")?;
         return Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            quic::server_endpoint_config(),
             Some(server_config),
             Arc::new(socket),
             Arc::new(quinn::TokioRuntime),
@@ -250,7 +255,7 @@ fn build_server_endpoint(
         .context("bind Hysteria xplus server endpoint");
     }
     Endpoint::new(
-        quinn::EndpointConfig::default(),
+        quic::server_endpoint_config(),
         Some(server_config),
         socket,
         Arc::new(quinn::TokioRuntime),

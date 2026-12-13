@@ -470,7 +470,9 @@ impl XhttpOptions {
                                 parse_range(v, "xmux.hKeepAlivePeriod")?;
                             }
                             other => {
-                                tracing::warn!("ignoring unsupported XHTTP extra.xmux field {other:?}")
+                                tracing::warn!(
+                                    "ignoring unsupported XHTTP extra.xmux field {other:?}"
+                                )
                             }
                         }
                     }

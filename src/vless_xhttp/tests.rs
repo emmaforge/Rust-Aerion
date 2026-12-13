@@ -331,7 +331,6 @@ fn extra_validation_matrix() {
         serde_json::json!({"xPaddingBytes": "bogus"}),
         serde_json::json!({"noGRPCHeader": "yes"}),
         serde_json::json!({"noSSEHeader": "yes"}),
-        
     ] {
         assert!(
             XhttpOptions::parse("packet-up", Some(&extra)).is_err(),

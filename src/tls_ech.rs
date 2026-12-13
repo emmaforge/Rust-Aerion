@@ -207,7 +207,10 @@ pub mod boring_backend {
     use anyhow::{Context, Result, ensure};
     use boring::hpke::HpkeKey;
     use boring::pkey::PKey;
-    use boring::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod, SslVerifyMode};
+    use boring::ssl::{
+        SslAcceptor, SslContext, SslContextBuilder, SslFiletype, SslMethod, SslVerifyMode,
+        SslVersion,
+    };
     use boring::x509::X509;
     use std::path::Path;
     use std::sync::Arc;
@@ -268,8 +271,72 @@ pub mod boring_backend {
         }))
     }
 
+    /// BoringSSL context for QUIC servers (Hy2/TUIC) with ECH:
+    /// TLS 1.3 only, same identity/ALPN/ECH installation as TCP.
+    pub fn build_boring_quic_context(
+        cert_path: Option<&Path>,
+        key_path: Option<&Path>,
+        certificates: &[String],
+        key_pem: Option<&str>,
+        label: &str,
+        alpn_protocols: &[Vec<u8>],
+        ech: &TlsEchServerKeys,
+    ) -> Result<SslContext> {
+        let mut builder = SslContextBuilder::new(SslMethod::tls())
+            .with_context(|| format!("create BoringSSL QUIC context for {label}"))?;
+        builder.set_verify(SslVerifyMode::NONE);
+        builder
+            .set_min_proto_version(Some(SslVersion::TLS1_3))
+            .context("require TLS 1.3 for QUIC")?;
+        builder
+            .set_max_proto_version(Some(SslVersion::TLS1_3))
+            .context("require TLS 1.3 for QUIC")?;
+        // Keep ServerHello small: ML-KEM key shares (~1KB) blow
+        // past the QUIC Initial MTU and some clients stall on
+        // fragmented Initial CRYPTO. Classical groups only,
+        // matching rustls/ring defaults.
+        builder
+            .set_curves_list("X25519:P-256:P-384")
+            .context("restrict QUIC curves")?;
+        install_identity(
+            &mut builder,
+            cert_path,
+            key_path,
+            certificates,
+            key_pem,
+            label,
+        )?;
+        if !alpn_protocols.is_empty() {
+            // Server-side ALPN selection: pick the first
+            // server-preferred protocol the client offered.
+            // (set_alpn_protos alone is the client-side API and
+            // leaves ALPN unselected, which QUIC clients reject.)
+            let server_protos: Vec<Vec<u8>> = alpn_protocols.to_vec();
+            builder.set_alpn_select_callback(move |_ssl, client_protos| {
+                let mut offered: Vec<&[u8]> = Vec::new();
+                let mut rest = client_protos;
+                while !rest.is_empty() {
+                    let len = rest[0] as usize;
+                    if rest.len() < 1 + len {
+                        break;
+                    }
+                    offered.push(&rest[1..1 + len]);
+                    rest = &rest[1 + len..];
+                }
+                for proto in &server_protos {
+                    if let Some(found) = offered.iter().copied().find(|o| *o == proto.as_slice()) {
+                        return Ok(found);
+                    }
+                }
+                Err(boring::ssl::AlpnError::ALERT_FATAL)
+            });
+        }
+        install_ech_keys(&mut builder, ech).context("install ECH server keys")?;
+        Ok(builder.build())
+    }
+
     fn install_identity(
-        builder: &mut SslAcceptorBuilder,
+        builder: &mut SslContextBuilder,
         cert_path: Option<&Path>,
         key_path: Option<&Path>,
         certificates: &[String],
@@ -308,7 +375,7 @@ pub mod boring_backend {
         Ok(())
     }
 
-    fn install_ech_keys(builder: &mut SslAcceptorBuilder, ech: &TlsEchServerKeys) -> Result<()> {
+    fn install_ech_keys(builder: &mut SslContextBuilder, ech: &TlsEchServerKeys) -> Result<()> {
         let entries = ech.load_entries()?;
         let mut keys = boring::ssl::SslEchKeys::builder().context("allocate SslEchKeys")?;
         for (index, entry) in entries.iter().enumerate() {

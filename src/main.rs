@@ -463,6 +463,7 @@ async fn main() -> Result<()> {
                 auth_timeout: std::time::Duration::from_secs(auth_timeout),
                 masquerade: None,
                 alpn_protocols: Vec::new(),
+                ech: None,
             })
             .await
         }
@@ -579,6 +580,7 @@ async fn main() -> Result<()> {
                 congestion_control,
                 alpn_protocols,
                 heartbeat_interval_secs,
+                ech: None,
             })
             .await
         }
@@ -1264,8 +1266,9 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
         server.protocol
     );
     // ECH server keys are wired for AnyTLS/VLESS/VMess/Trojan
-    // (TCP TLS via BoringSSL). QUIC-based and raw protocols have
-    // no ECH path: reject instead of silently dropping the keys.
+    // (TCP TLS via BoringSSL) and Hysteria2/TUIC (QUIC TLS via
+    // BoringSSL). Other protocols have no ECH path: reject
+    // instead of silently dropping the keys.
     ensure!(
         server.reality_private_key.is_some()
             || (server
@@ -1290,12 +1293,15 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
             || is_vmess(&server.protocol)
             || is_trojan(&server.protocol)
             || server.protocol.eq_ignore_ascii_case("anytls")
-            || server.protocol.eq_ignore_ascii_case("any-tls"),
+            || server.protocol.eq_ignore_ascii_case("any-tls")
+            || is_hysteria2(&server.protocol)
+            || is_tuic(&server.protocol),
         "{} server sets ech_server_keys; Aerion does not expose ECH for this protocol",
         server.protocol
     );
     if is_hysteria2(&server.protocol) {
         let (cert_path, key_path) = native_tls_paths(&server, "Hysteria2")?;
+        let ech = native_ech_server_keys(&server);
         return run_hysteria2_server(Hysteria2ServerConfig {
             listen: server.listen,
             password: server.password,
@@ -1318,6 +1324,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
                 None => None,
             },
             alpn_protocols: Vec::new(),
+            ech,
         })
         .await;
     }
@@ -1401,6 +1408,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
     }
     if is_tuic(&server.protocol) {
         let (cert_path, key_path) = native_tls_paths(&server, "TUIC")?;
+        let ech = native_ech_server_keys(&server);
         let users = server
             .users
             .iter()
@@ -1421,6 +1429,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
             congestion_control: server.congestion_control,
             alpn_protocols: server.alpn_protocols,
             heartbeat_interval_secs: server.heartbeat_interval_secs,
+            ech,
         })
         .await;
     }

@@ -1,6 +1,13 @@
 use super::*;
 
 #[test]
+fn server_alpn_is_h3_only() {
+    // Same regression as Hysteria2: h2/http/1.1 on the server
+    // list lets clients land on alpn="h2" and stall.
+    assert_eq!(server_alpn_protocols(), vec![b"h3".to_vec()]);
+}
+
+#[test]
 fn packet_fragments_roundtrip() -> Result<()> {
     let target = ProxyTarget::Domain("example.com".to_string(), 53);
     let payload = (0u8..90).collect::<Vec<_>>();

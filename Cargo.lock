@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "aerion"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -46,6 +46,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "flate2",
+ "foreign-types",
  "getrandom 0.4.3",
  "h2",
  "h3",
@@ -58,6 +59,7 @@ dependencies = [
  "md-5 0.10.6",
  "ml-kem",
  "quinn",
+ "quinn-proto",
  "rand 0.9.5",
  "rcgen",
  "regex",

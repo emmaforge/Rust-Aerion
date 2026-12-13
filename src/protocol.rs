@@ -33,8 +33,17 @@ impl ProxyTarget {
     pub fn from_host_port(host: &str, port: u16) -> Self {
         let host = host.trim().trim_matches(['[', ']']);
         match host.parse::<IpAddr>() {
-            Ok(ip) => ProxyTarget::Ip(SocketAddr::new(ip, port)),
+            Ok(ip) => ProxyTarget::Ip(SocketAddr::new(canonical_ip(ip), port)),
             Err(_) => ProxyTarget::Domain(host.to_string(), port),
+        }
+    }
+
+    pub fn canonicalized(self) -> Self {
+        match self {
+            ProxyTarget::Ip(addr) => {
+                ProxyTarget::Ip(SocketAddr::new(canonical_ip(addr.ip()), addr.port()))
+            }
+            domain => domain,
         }
     }
 
@@ -44,6 +53,28 @@ impl ProxyTarget {
             ProxyTarget::Domain(_, port) => *port,
         }
     }
+}
+
+/// Shadowrocket sends IPv4 targets as `::ffff:0:a.b.c.d`
+/// (extra zero group); canonicalize mapped forms to IPv4 so
+/// routing/private checks and dialing see the real address.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    if let IpAddr::V6(v6) = ip {
+        let s = v6.segments();
+        // ::ffff:a.b.c.d => [0,0,0,0,0,ffff,hi,lo]
+        // ::ffff:0:a.b.c.d => [0,0,0,0,ffff,0,hi,lo] (Shadowrocket)
+        if (s[..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff)
+            || (s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0)
+        {
+            return IpAddr::V4(Ipv4Addr::new(
+                (s[6] >> 8) as u8,
+                s[6] as u8,
+                (s[7] >> 8) as u8,
+                s[7] as u8,
+            ));
+        }
+    }
+    ip
 }
 
 #[derive(Debug)]

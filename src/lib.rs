@@ -21,6 +21,8 @@ pub mod padding;
 pub mod protocol;
 pub mod proxy_inbound;
 mod quic;
+#[cfg(feature = "server-ech")]
+pub mod quic_boring;
 pub mod reality;
 mod reality_tls_client;
 mod relay;

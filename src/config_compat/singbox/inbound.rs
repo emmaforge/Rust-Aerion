@@ -416,10 +416,6 @@ impl SingBoxHysteria2Inbound {
         );
         self.tls
             .ensure_supported_server_options("Hysteria2", name, false)?;
-        ensure!(
-            !singbox_enabled_option("Hysteria2", name, "tls.ech", self.tls.ech.as_ref())?,
-            "sing-box Hysteria2 inbound {name} enables tls.ech; Aerion Hysteria2 server does not expose ECH"
-        );
         ensure_supported_network("sing-box Hysteria2", name, self.network.as_deref())?;
         ensure_hy2_alpn("sing-box", name, self.tls.alpn.as_ref())?;
         let masquerade = match &self.masquerade {
@@ -498,6 +494,13 @@ impl SingBoxHysteria2Inbound {
             auth_timeout: crate::hysteria2::DEFAULT_AUTH_TIMEOUT,
             masquerade,
             alpn_protocols: Vec::new(),
+            ech: self
+                .tls
+                .ech
+                .as_ref()
+                .map(tls_ech_from_singbox_value)
+                .transpose()?
+                .flatten(),
         })
     }
 }
@@ -516,10 +519,6 @@ impl SingBoxTuicInbound {
         );
         self.tls
             .ensure_supported_server_options("TUIC", name, false)?;
-        ensure!(
-            !singbox_enabled_option("TUIC", name, "tls.ech", self.tls.ech.as_ref())?,
-            "sing-box TUIC inbound {name} enables tls.ech; Aerion TUIC server does not expose ECH"
-        );
         ensure_supported_network("sing-box TUIC", name, self.network.as_deref())?;
         ensure_tuic_alpn("sing-box", name, self.tls.alpn.as_ref())?;
         ensure!(
@@ -571,6 +570,13 @@ impl SingBoxTuicInbound {
                 .map(parse_duration_secs)
                 .transpose()?
                 .unwrap_or(10),
+            ech: self
+                .tls
+                .ech
+                .as_ref()
+                .map(tls_ech_from_singbox_value)
+                .transpose()?
+                .flatten(),
         })
     }
 }

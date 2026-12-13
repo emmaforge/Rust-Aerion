@@ -11,8 +11,8 @@ use crate::{socket_protect, socks, tls, uot};
 use anyhow::{Context, Result, bail, ensure};
 use blake2::Blake2bVar;
 use blake2::digest::{Update, VariableOutput};
-use bytes::Bytes;
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use bytes::{Buf, Bytes};
+use quinn::crypto::rustls::QuicClientConfig;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Endpoint, UdpPoller, VarInt};
 use rustls::RootCertStore;
@@ -37,6 +37,14 @@ const AUTH_URI: &str = "https://hysteria/auth";
 const AUTH_PATH: &str = "/auth";
 const AUTH_HOST: &str = "hysteria";
 const HY2_TCP_REQUEST_ID: u64 = 0x401;
+/// HTTP/3 HEADERS frame type. A post-auth bidirectional stream
+/// starting with this is an HTTP/3 request (typically a duplicate
+/// auth request from a client retry/race), not a proxy stream:
+/// reference Hy2 servers dispatch on the first varint via the
+/// HTTP/3 stream hijacker, so we must do the same instead of
+/// rejecting it as an unsupported proxy request id.
+const H3_HEADERS_FRAME_TYPE: u64 = 0x01;
+const MAX_H3_HEADERS_FRAME_LEN: u64 = 64 * 1024;
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HY2_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
@@ -95,6 +103,9 @@ pub struct Hysteria2ServerConfig {
     /// accepts h3 (clients configured with panel ALPN must not
     /// fail handshake with no_application_protocol).
     pub alpn_protocols: Vec<String>,
+    /// ECH server keys; when configured, QUIC TLS terminates
+    /// through BoringSSL (rustls has no server ECH).
+    pub ech: Option<crate::tls_ech::TlsEchServerKeys>,
 }
 
 #[derive(Clone)]
@@ -291,10 +302,23 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 .recv_buffer
                 .lock()
                 .expect("HY2 salamander recv buffer poisoned");
-            buffer.resize(bufs[0].len() + SALAMANDER_SALT_LEN, 0);
+            // Size for the largest datagram a client may send
+            // before learning our transport parameters (quic-go
+            // Initial datagrams are 1280 bytes, plus salt), not
+            // just quinn's receive buffer: truncating a datagram
+            // here silently destroys the packet inside it.
+            buffer.resize(bufs[0].len().max(2048) + SALAMANDER_SALT_LEN, 0);
             match self.io.try_recv_from(&mut buffer) {
                 Ok((read, addr)) => {
                     if read <= SALAMANDER_SALT_LEN {
+                        continue;
+                    }
+                    if read - SALAMANDER_SALT_LEN > bufs[0].len() {
+                        tracing::debug!(
+                            read,
+                            capacity = bufs[0].len(),
+                            "dropping oversized HY2 salamander datagram"
+                        );
                         continue;
                     }
                     let mut salt = [0u8; SALAMANDER_SALT_LEN];
@@ -725,8 +749,21 @@ pub async fn run_hysteria2_server_socket_with_core(
         let masquerade = config.masquerade.clone();
         let core = core.clone();
         tokio::spawn(async move {
+            let peer = incoming.remote_address();
+            let started = std::time::Instant::now();
+            tracing::info!(%peer, stage = "quic_handshake_start", "Hysteria2 connection incoming");
             match incoming.await {
                 Ok(connection) => {
+                    let (alpn, ech, sni) = handshake_log_fields(&connection);
+                    tracing::info!(
+                        %peer,
+                        stage = "quic_handshake_ok",
+                        alpn,
+                        ech,
+                        sni,
+                        elapsed_ms = elapsed_ms(started),
+                        "Hysteria2 QUIC handshake complete"
+                    );
                     if let Err(error) = handle_hy2_connection(
                         connection,
                         passwords,
@@ -735,13 +772,31 @@ pub async fn run_hysteria2_server_socket_with_core(
                         auth_timeout,
                         masquerade,
                         core,
+                        started,
                     )
                     .await
                     {
-                        tracing::warn!("Hysteria2 connection failed: {error:?}");
+                        tracing::warn!(
+                            %peer,
+                            stage = "connection_failed",
+                            elapsed_ms = elapsed_ms(started),
+                            "Hysteria2 connection failed: {error:?}"
+                        );
+                    } else {
+                        tracing::info!(
+                            %peer,
+                            stage = "connection_closed",
+                            elapsed_ms = elapsed_ms(started),
+                            "Hysteria2 connection closed"
+                        );
                     }
                 }
-                Err(error) => tracing::warn!("Hysteria2 QUIC handshake failed: {error:?}"),
+                Err(error) => tracing::warn!(
+                    %peer,
+                    stage = "quic_handshake_failed",
+                    elapsed_ms = elapsed_ms(started),
+                    "Hysteria2 QUIC handshake failed: {error:?}"
+                ),
             }
         });
     }
@@ -925,6 +980,44 @@ async fn handle_hy2_udp_associate(mut control: TcpStream, session: Hysteria2Clie
     result
 }
 
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis() as u64
+}
+
+/// (alpn, ech, sni) for handshake logs. ECH state only exists on
+/// the BoringSSL path; rustls reports `ech=n/a`.
+fn handshake_log_fields(connection: &quinn::Connection) -> (String, String, String) {
+    let Some(data) = connection.handshake_data() else {
+        return ("<none>".into(), "<unknown>".into(), "<none>".into());
+    };
+    #[cfg(feature = "server-ech")]
+    if let Some(data) = data.downcast_ref::<crate::quic_boring::BoringHandshakeData>() {
+        return (
+            data.alpn
+                .as_deref()
+                .map(|alpn| String::from_utf8_lossy(alpn).into_owned())
+                .unwrap_or_else(|| "<none>".into()),
+            if data.ech_accepted {
+                "accepted".into()
+            } else {
+                "not_accepted".into()
+            },
+            data.server_name.clone().unwrap_or_else(|| "<none>".into()),
+        );
+    }
+    if let Some(data) = data.downcast_ref::<quinn::crypto::rustls::HandshakeData>() {
+        return (
+            data.protocol
+                .as_deref()
+                .map(|alpn| String::from_utf8_lossy(alpn).into_owned())
+                .unwrap_or_else(|| "<none>".into()),
+            "n/a".into(),
+            data.server_name.clone().unwrap_or_else(|| "<none>".into()),
+        );
+    }
+    ("<unknown>".into(), "<unknown>".into(), "<unknown>".into())
+}
+
 async fn handle_hy2_connection(
     connection: quinn::Connection,
     passwords: Vec<String>,
@@ -933,7 +1026,9 @@ async fn handle_hy2_connection(
     auth_timeout: Duration,
     masquerade: Option<MasqueradeConfig>,
     core: ProxyCore,
+    started: Instant,
 ) -> Result<()> {
+    let peer = connection.remote_address();
     let (mut h3, session) = authenticate_server(
         &connection,
         &passwords,
@@ -942,9 +1037,57 @@ async fn handle_hy2_connection(
         auth_timeout,
         masquerade.as_ref(),
         &core,
+        started,
     )
     .await?;
+    tracing::info!(
+        %peer,
+        stage = "auth_done_waiting_streams",
+        udp_enabled,
+        elapsed_ms = elapsed_ms(started),
+        "Hysteria2 authenticated; waiting for TCP streams"
+    );
     let _keep_h3_alive = &mut h3;
+    // Post-auth the h3 connection object is kept alive but no
+    // longer polled (the raw accept_bi loop owns bidi streams,
+    // quic-go-hijacker style), so nothing accepts unidirectional
+    // streams the client opens after auth (retry transports'
+    // control/QPACK streams). Unaccepted uni streams exhaust
+    // stream credit and strict clients stall. Drain them here:
+    // accept, log the type, discard. This does not compete with
+    // the h3 layer, which only polls accept_recv pre-auth.
+    {
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut recv = match connection.accept_uni().await {
+                    Ok(recv) => recv,
+                    Err(_) => return,
+                };
+                let stream_id = recv.id();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut first = true;
+                    loop {
+                        match recv.read(&mut buf).await {
+                            Ok(Some(n)) => {
+                                if first && n > 0 {
+                                    tracing::info!(
+                                        stage = "post_auth_uni_stream",
+                                        stream = ?stream_id,
+                                        first_byte = buf[0],
+                                        "Hysteria2 post-auth uni stream drained"
+                                    );
+                                    first = false;
+                                }
+                            }
+                            _ => return,
+                        }
+                    }
+                });
+            }
+        });
+    }
     if udp_enabled {
         tokio::spawn(handle_server_udp_datagrams(
             connection.clone(),
@@ -959,6 +1102,12 @@ async fn handle_hy2_connection(
         // client cannot keep opening fresh streams on it.
         let accepted = tokio::select! {
             _ = session.cancelled() => {
+                tracing::info!(
+                    %peer,
+                    stage = "session_cancelled",
+                    elapsed_ms = elapsed_ms(started),
+                    "Hysteria2 session cancelled; closing connection"
+                );
                 connection.close(quinn::VarInt::from_u32(0), b"session cancelled");
                 return Ok(());
             }
@@ -966,17 +1115,259 @@ async fn handle_hy2_connection(
         };
         let (send, recv) = match accepted {
             Ok(stream) => stream,
-            Err(quinn::ConnectionError::ApplicationClosed(_))
-            | Err(quinn::ConnectionError::LocallyClosed)
-            | Err(quinn::ConnectionError::ConnectionClosed(_)) => return Ok(()),
+            Err(
+                error @ (quinn::ConnectionError::ApplicationClosed(_)
+                | quinn::ConnectionError::LocallyClosed
+                | quinn::ConnectionError::ConnectionClosed(_)),
+            ) => {
+                tracing::info!(
+                    %peer,
+                    stage = "accept_bi_closed",
+                    elapsed_ms = elapsed_ms(started),
+                    "Hysteria2 stream accept ended: {error:?}"
+                );
+                return Ok(());
+            }
             Err(error) => return Err(error).context("accept Hysteria2 TCP stream"),
         };
+        let stream_id = recv.id();
+        tracing::info!(
+            %peer,
+            stage = "bidi_stream_accepted",
+            stream = ?stream_id,
+            elapsed_ms = elapsed_ms(started),
+            "Hysteria2 bidirectional stream accepted"
+        );
         let session = session.clone();
+        let cc_rx = cc_rx.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_hy2_tcp_stream(send, recv, session).await {
-                tracing::warn!("Hysteria2 TCP stream failed: {error:?}");
+            let stream_started = Instant::now();
+            match handle_hy2_tcp_stream(send, recv, session, &cc_rx, udp_enabled, peer).await {
+                Ok(()) => tracing::info!(
+                    %peer,
+                    stage = "bidi_stream_done",
+                    stream = ?stream_id,
+                    stream_elapsed_ms = elapsed_ms(stream_started),
+                    "Hysteria2 bidirectional stream finished"
+                ),
+                Err(error) => tracing::warn!(
+                    %peer,
+                    stage = "bidi_stream_failed",
+                    stream = ?stream_id,
+                    stream_elapsed_ms = elapsed_ms(stream_started),
+                    "Hysteria2 TCP stream failed: {error:?}"
+                ),
             }
         });
+    }
+}
+
+/// HTTP/3 connection wrapper that tolerates duplicate
+/// unidirectional control/QPACK streams.
+///
+/// RFC 9114 says a second control stream is a connection error,
+/// and the `h3` crate enforces that. Real Hy2 clients in the
+/// wild (Shadowrocket) open a second HTTP/3 transport on the
+/// same QUIC connection when retrying auth, which produces a
+/// second control stream and made the whole connection die with
+/// H3_STREAM_CREATION_ERROR before auth could complete. The
+/// reference quic-go based servers survive these clients, so we
+/// filter duplicate control/encoder/decoder uni streams out
+/// below the h3 layer: the first of each type is passed through
+/// (with its peeked prefix replayed), later duplicates get
+/// STOP_SENDING on that stream only.
+struct TolerantH3Connection {
+    inner: h3_quinn::Connection,
+    pending: Option<PendingUniStream>,
+    seen_control: bool,
+    seen_encoder: bool,
+    seen_decoder: bool,
+    peer: SocketAddr,
+    started: Instant,
+}
+
+struct PendingUniStream {
+    stream: h3_quinn::RecvStream,
+    buf: Vec<u8>,
+}
+
+struct PrefixedRecvStream {
+    prefix: Option<Bytes>,
+    inner: h3_quinn::RecvStream,
+}
+
+impl h3::quic::RecvStream for PrefixedRecvStream {
+    type Buf = Bytes;
+
+    fn poll_data(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Option<Self::Buf>, h3::quic::StreamErrorIncoming>> {
+        if let Some(prefix) = self.prefix.take() {
+            if !prefix.is_empty() {
+                return Poll::Ready(Ok(Some(prefix)));
+            }
+        }
+        self.inner.poll_data(cx)
+    }
+
+    fn stop_sending(&mut self, error_code: u64) {
+        self.inner.stop_sending(error_code);
+    }
+
+    fn recv_id(&self) -> h3::quic::StreamId {
+        self.inner.recv_id()
+    }
+}
+
+/// Decode a QUIC varint from the front of `buf`; `None` means
+/// more bytes are needed.
+fn peek_varint(buf: &[u8]) -> Option<u64> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let mut value = u64::from(first & 0x3f);
+    for byte in &buf[1..len] {
+        value = (value << 8) | u64::from(*byte);
+    }
+    Some(value)
+}
+
+impl h3::quic::OpenStreams<Bytes> for TolerantH3Connection {
+    type SendStream = h3_quinn::SendStream<Bytes>;
+    type BidiStream = h3_quinn::BidiStream<Bytes>;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Self::BidiStream, h3::quic::StreamErrorIncoming>> {
+        self.inner.poll_open_bidi(cx)
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Self::SendStream, h3::quic::StreamErrorIncoming>> {
+        self.inner.poll_open_send(cx)
+    }
+
+    fn close(&mut self, code: h3::error::Code, reason: &[u8]) {
+        <h3_quinn::Connection as h3::quic::OpenStreams<Bytes>>::close(
+            &mut self.inner,
+            code,
+            reason,
+        );
+    }
+}
+
+impl h3::quic::Connection<Bytes> for TolerantH3Connection {
+    type RecvStream = PrefixedRecvStream;
+    type OpenStreams = h3_quinn::OpenStreams;
+
+    fn poll_accept_bidi(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Self::BidiStream, h3::quic::ConnectionErrorIncoming>> {
+        <h3_quinn::Connection as h3::quic::Connection<Bytes>>::poll_accept_bidi(&mut self.inner, cx)
+    }
+
+    fn poll_accept_recv(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Self::RecvStream, h3::quic::ConnectionErrorIncoming>> {
+        use h3::quic::RecvStream as _;
+        loop {
+            if self.pending.is_none() {
+                let stream = ready!(
+                    <h3_quinn::Connection as h3::quic::Connection<Bytes>>::poll_accept_recv(
+                        &mut self.inner,
+                        cx
+                    )
+                )?;
+                self.pending = Some(PendingUniStream {
+                    stream,
+                    buf: Vec::new(),
+                });
+            }
+            let pending = self.pending.as_mut().expect("pending set above");
+            // Peek the stream-type varint (at most 8 bytes).
+            while peek_varint(&pending.buf).is_none() && pending.buf.len() < 8 {
+                match pending.stream.poll_data(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(Some(chunk))) => {
+                        pending.buf.extend_from_slice(&chunk);
+                    }
+                    Poll::Ready(Ok(None)) => {
+                        // Closed before/without a type header:
+                        // hand it to h3, which tolerates that.
+                        let pending = self.pending.take().expect("pending set");
+                        return Poll::Ready(Ok(PrefixedRecvStream {
+                            prefix: Some(Bytes::from(pending.buf)),
+                            inner: pending.stream,
+                        }));
+                    }
+                    Poll::Ready(Err(error)) => {
+                        tracing::debug!(
+                            ?error,
+                            "Hysteria2 uni stream failed while peeking type; dropping it"
+                        );
+                        self.pending = None;
+                        break;
+                    }
+                }
+            }
+            let Some(pending) = self.pending.as_ref() else {
+                continue;
+            };
+            let stream_type = peek_varint(&pending.buf).unwrap_or(u64::MAX);
+            let duplicate = match stream_type {
+                0x00 => std::mem::replace(&mut self.seen_control, true),
+                0x02 => std::mem::replace(&mut self.seen_encoder, true),
+                0x03 => std::mem::replace(&mut self.seen_decoder, true),
+                _ => false,
+            };
+            let mut pending = self.pending.take().expect("pending set");
+            let stream_type_name = match stream_type {
+                0x00 => "control",
+                0x01 => "push",
+                0x02 => "qpack_encoder",
+                0x03 => "qpack_decoder",
+                _ => "other",
+            };
+            tracing::info!(
+                peer = %self.peer,
+                stage = "uni_stream_accepted",
+                stream = ?pending.stream.recv_id(),
+                stream_type,
+                stream_type_name,
+                duplicate,
+                elapsed_ms = elapsed_ms(self.started),
+                "Hysteria2 HTTP/3 uni stream accepted"
+            );
+            if duplicate {
+                tracing::info!(
+                    peer = %self.peer,
+                    stage = "uni_stream_duplicate_dropped",
+                    stream = ?pending.stream.recv_id(),
+                    stream_type,
+                    stream_type_name,
+                    elapsed_ms = elapsed_ms(self.started),
+                    "Hysteria2 duplicate HTTP/3 uni stream dropped (client retry transport)"
+                );
+                pending.stream.stop_sending(0x103);
+                continue;
+            }
+            return Poll::Ready(Ok(PrefixedRecvStream {
+                prefix: Some(Bytes::from(pending.buf)),
+                inner: pending.stream,
+            }));
+        }
+    }
+
+    fn opener(&self) -> Self::OpenStreams {
+        <h3_quinn::Connection as h3::quic::Connection<Bytes>>::opener(&self.inner)
     }
 }
 
@@ -988,26 +1379,90 @@ async fn authenticate_server(
     auth_timeout: Duration,
     masquerade: Option<&MasqueradeConfig>,
     core: &ProxyCore,
+    started: Instant,
 ) -> Result<(
-    h3::server::Connection<h3_quinn::Connection, Bytes>,
+    h3::server::Connection<TolerantH3Connection, Bytes>,
     CoreSession,
 )> {
-    let mut h3 = h3::server::builder()
-        .build(h3_quinn::Connection::new(connection.clone()))
+    let peer = connection.remote_address();
+    // enable_datagram: quic-go's http3 server (sing-box/official
+    // Hy2) sends SETTINGS_H3_DATAGRAM=1. The h3 crate defaults
+    // it to 0; strict clients (Shadowrocket) then treat the
+    // connection as datagram-incapable and never open proxy
+    // streams after auth, even though QUIC datagrams are enabled
+    // at the transport layer.
+    let mut h3_builder = h3::server::builder();
+    h3_builder.enable_datagram(true);
+    // Match quic-go's http3 server (sing-box/official Hy2): it
+    // sends no grease setting/frame/uni-stream, and its
+    // MAX_FIELD_SECTION_SIZE is a sane bound, not VarInt::MAX
+    // (the h3 crate default, 2^62-1). Strict clients
+    // (Shadowrocket) stall after auth / on a second connection
+    // against the grease + huge-settings combination while
+    // sing-box/mihomo tolerate it.
+    h3_builder.send_grease(false);
+    h3_builder.max_field_section_size(1_048_576);
+    let mut h3 = h3_builder
+        .build(TolerantH3Connection {
+            inner: h3_quinn::Connection::new(connection.clone()),
+            pending: None,
+            seen_control: false,
+            seen_encoder: false,
+            seen_decoder: false,
+            peer,
+            started,
+        })
         .await
         .context("initialize Hysteria2 HTTP/3 server")?;
+    tracing::info!(
+        %peer,
+        stage = "h3_server_ready",
+        elapsed_ms = elapsed_ms(started),
+        "Hysteria2 HTTP/3 server ready; waiting for auth request"
+    );
     let timeout = tokio::time::sleep(auth_timeout);
     tokio::pin!(timeout);
     loop {
         let resolver = tokio::select! {
-            _ = &mut timeout => bail!("Hysteria2 auth request timed out"),
+            _ = &mut timeout => {
+                tracing::warn!(
+                    %peer,
+                    stage = "auth_timeout",
+                    elapsed_ms = elapsed_ms(started),
+                    "Hysteria2 auth request timed out"
+                );
+                bail!("Hysteria2 auth request timed out")
+            }
             resolver = h3.accept() => resolver.context("accept Hysteria2 HTTP/3 request")?.context("Hysteria2 connection closed before auth")?,
         };
         let (request, mut stream) = resolver
             .resolve_request()
             .await
             .context("resolve Hysteria2 HTTP/3 request")?;
-        if !is_auth_request(&request) {
+        // Header names only — never values (Hysteria-Auth is a secret).
+        let header_names = request
+            .headers()
+            .keys()
+            .map(|name| name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let is_auth = is_auth_request(&request);
+        tracing::info!(
+            %peer,
+            stage = "h3_request_received",
+            method = %request.method(),
+            is_auth_request = is_auth,
+            header_names,
+            elapsed_ms = elapsed_ms(started),
+            "Hysteria2 HTTP/3 request received"
+        );
+        if !is_auth {
+            tracing::info!(
+                %peer,
+                stage = "auth_rejected_not_auth_request",
+                elapsed_ms = elapsed_ms(started),
+                "Hysteria2 request is not an auth request; serving masquerade"
+            );
             spawn_masquerade(masquerade.cloned(), request, stream);
             continue;
         }
@@ -1021,6 +1476,13 @@ async fn authenticate_server(
             .iter()
             .any(|password| crate::protocol::constant_time_eq(auth.as_bytes(), password.as_bytes()))
         {
+            tracing::warn!(
+                %peer,
+                stage = "auth_rejected_bad_credentials",
+                auth_header_present = request.headers().contains_key("Hysteria-Auth"),
+                elapsed_ms = elapsed_ms(started),
+                "Hysteria2 auth rejected; serving masquerade"
+            );
             spawn_masquerade(masquerade.cloned(), request, stream);
             continue;
         }
@@ -1033,16 +1495,50 @@ async fn authenticate_server(
             .header("Hysteria-UDP", if udp_enabled { "true" } else { "false" })
             .header("Hysteria-CC-RX", cc_rx)
             .header("Hysteria-Padding", random_hysteria_padding()?)
+            // quic-go's http3 server emits content-length: 0 for
+            // a handler that only writes the status; strict
+            // clients wait for an explicit body length.
+            .header("content-length", "0")
             .body(())
             .context("build Hysteria2 auth response")?;
         stream
             .send_response(response)
             .await
             .context("send Hysteria2 auth response")?;
+        // Drain any auth request body (some clients send padding
+        // bytes with content-length > 0) before FIN, bounded so
+        // a client that keeps the stream open cannot stall auth.
+        let drain = async {
+            let mut drained = 0usize;
+            while let Ok(Some(chunk)) = stream.recv_data().await {
+                drained += chunk.remaining();
+                if drained > 64 * 1024 {
+                    break;
+                }
+            }
+            drained
+        };
+        let drained = tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .unwrap_or(0);
+        tracing::info!(
+            %peer,
+            stage = "auth_body_drained",
+            drained_bytes = drained,
+            elapsed_ms = elapsed_ms(started),
+            "Hysteria2 auth request body drained"
+        );
         stream
             .finish()
             .await
             .context("finish Hysteria2 auth stream")?;
+        tracing::info!(
+            %peer,
+            stage = "auth_ok",
+            udp_enabled,
+            elapsed_ms = elapsed_ms(started),
+            "Hysteria2 auth ok"
+        );
         return Ok((h3, session));
     }
 }
@@ -1060,11 +1556,12 @@ fn is_auth_request(request: &http::Request<()>) -> bool {
 /// Serve a masquerade request in its own task so a slow proxy/file
 /// response cannot block the auth attempt on the same connection.
 /// Masquerade is served pre-auth only: after auth the raw
-/// `accept_bi` loop owns bidirectional streams for TCP relay, and
-/// the Rust h3 crate has no stream-hijack hook to split HTTP/3
-/// requests from 0x401 proxy streams the way quic-go does.
-/// Authenticated Hysteria2 clients never send post-auth HTTP/3
-/// requests; probers are unauthenticated by definition.
+/// `accept_bi` loop owns bidirectional streams and dispatches on
+/// the first varint (0x401 proxy request vs HTTP/3 HEADERS frame)
+/// the way quic-go's stream hijacker does; post-auth HTTP/3
+/// requests are answered with the auth-ok response, since the
+/// connection is already authenticated. Probers are
+/// unauthenticated by definition and only reach this path.
 fn spawn_masquerade<S>(
     config: Option<MasqueradeConfig>,
     request: http::Request<()>,
@@ -1112,22 +1609,95 @@ async fn handle_hy2_tcp_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     session: CoreSession,
+    cc_rx: &str,
+    udp_enabled: bool,
+    peer: SocketAddr,
 ) -> Result<()> {
-    let target = match read_tcp_request(&mut recv).await {
-        Ok(target) => target,
+    let stream_id = recv.id();
+    let stream_started = Instant::now();
+    // Dispatch on the first varint like the reference HTTP/3
+    // stream hijacker: 0x401 is a TCP proxy request, 0x01 is an
+    // HTTP/3 HEADERS frame (duplicate auth request from a client
+    // retry/race on an already-authenticated connection).
+    // Rejecting the latter as a proxy request and answering with
+    // TCP-response bytes corrupts the client's HTTP/3 layer and
+    // can tear down the whole connection.
+    let request_id = match read_varint(&mut recv).await {
+        Ok(request_id) => request_id,
         Err(error) => {
             write_tcp_response(&mut send, 1, &error.to_string()).await?;
             let _ = send.finish();
             return Err(error);
         }
     };
+    let stream_kind = match request_id {
+        HY2_TCP_REQUEST_ID => "tcp_proxy",
+        H3_HEADERS_FRAME_TYPE => "h3_headers",
+        _ => "unknown",
+    };
+    tracing::info!(
+        %peer,
+        stage = "bidi_stream_classified",
+        stream = ?stream_id,
+        stream_kind,
+        request_id = format_args!("{request_id:#x}"),
+        stream_elapsed_ms = elapsed_ms(stream_started),
+        "Hysteria2 bidirectional stream classified"
+    );
+    if request_id == H3_HEADERS_FRAME_TYPE {
+        tracing::info!(
+            %peer,
+            stage = "post_auth_h3_request",
+            stream = ?stream_id,
+            stream_elapsed_ms = elapsed_ms(stream_started),
+            "Hysteria2 post-auth HTTP/3 request stream; answering auth-ok"
+        );
+        handle_post_auth_headers_frame(&mut recv, &mut send, cc_rx, udp_enabled).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let target = match read_tcp_request_after_id(&mut recv, request_id).await {
+        Ok(target) => target,
+        Err(error) => {
+            tracing::warn!(
+                %peer,
+                stage = "bidi_stream_rejected",
+                stream = ?stream_id,
+                stream_kind,
+                request_id = format_args!("{request_id:#x}"),
+                stream_elapsed_ms = elapsed_ms(stream_started),
+                "Hysteria2 stream rejected: {error:#}"
+            );
+            write_tcp_response(&mut send, 1, &error.to_string()).await?;
+            let _ = send.finish();
+            return Err(error);
+        }
+    };
+    tracing::info!(
+        %peer,
+        stage = "tcp_proxy_request",
+        stream = ?stream_id,
+        target = %target_name(&target),
+        stream_elapsed_ms = elapsed_ms(stream_started),
+        "Hysteria2 TCP proxy request"
+    );
     if session.is_cancelled() {
         let _ = send.finish();
         return Err(anyhow::anyhow!("core session cancelled"));
     }
+    let dial_started = Instant::now();
     let remote = match crate::server_routing::dial_tcp_routed(&session, &target, &mut recv).await {
         Ok(remote) => remote,
         Err(error) => {
+            tracing::warn!(
+                %peer,
+                stage = "tcp_dial_failed",
+                stream = ?stream_id,
+                target = %target_name(&target),
+                dial_elapsed_ms = elapsed_ms(dial_started),
+                stream_elapsed_ms = elapsed_ms(stream_started),
+                "Hysteria2 TCP dial failed: {error:#}"
+            );
             let detail = format!("{error:#}");
             write_tcp_response(&mut send, 1, &detail).await?;
             let _ = send.finish();
@@ -1137,6 +1707,15 @@ async fn handle_hy2_tcp_stream(
         }
     };
     write_tcp_response(&mut send, 0, "").await?;
+    tracing::info!(
+        %peer,
+        stage = "tcp_proxy_connected",
+        stream = ?stream_id,
+        target = %target_name(&target),
+        dial_elapsed_ms = elapsed_ms(dial_started),
+        stream_elapsed_ms = elapsed_ms(stream_started),
+        "Hysteria2 TCP proxy connected; relaying"
+    );
     let (remote_reader, remote_writer) = tokio::io::split(remote);
     relay_split_counted(
         recv,
@@ -1416,7 +1995,7 @@ fn build_client_endpoint(config: &Hysteria2ClientConfig, bind_ipv6: bool) -> Res
         let socket = SalamanderUdpSocket::new(socket, obfs)
             .context("wrap Hysteria2 salamander UDP socket")?;
         let mut endpoint = Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            quic::server_endpoint_config(),
             None,
             Arc::new(socket),
             Arc::new(quinn::TokioRuntime),
@@ -1426,7 +2005,7 @@ fn build_client_endpoint(config: &Hysteria2ClientConfig, bind_ipv6: bool) -> Res
         return Ok(endpoint);
     }
     let mut endpoint = Endpoint::new(
-        quinn::EndpointConfig::default(),
+        quic::server_endpoint_config(),
         None,
         socket,
         Arc::new(quinn::TokioRuntime),
@@ -1436,57 +2015,40 @@ fn build_client_endpoint(config: &Hysteria2ClientConfig, bind_ipv6: bool) -> Res
     Ok(endpoint)
 }
 
-/// Server ALPN: h3 plus h2/http/1.1 plus any panel/configured
-/// values. Panel subscriptions often carry the node's generic TLS
-/// ALPN (h2,http/1.1) into Hy2 clients, which then offer only
-/// those; rustls rejects a ClientHello with no overlap
-/// (no_application_protocol), unlike Go/sing-box deployments
-/// where the panel ALPN reaches the inbound. Accepting the
-/// common values keeps such clients working; Hy2 auth still
-/// gates the session.
-fn server_alpn_protocols(configured: &[String]) -> Vec<Vec<u8>> {
-    let mut alpn = vec![H3_ALPN.to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
-    for value in configured {
-        let value = value.trim();
-        if !value.is_empty() && !alpn.iter().any(|v| v == value.as_bytes()) {
-            alpn.push(value.as_bytes().to_vec());
-        }
-    }
-    alpn
+/// Server ALPN: h3 only, matching sing-box. Hy2 is HTTP/3; if
+/// h2/http/1.1 are also offered, clients that list them first
+/// (e.g. Shadowrocket carrying the panel's generic TLS ALPN)
+/// can end up with alpn="h2" selected — auth then succeeds but
+/// the client never opens TCP streams and the connection times
+/// out. Panel/configured ALPN values are deliberately ignored
+/// on the server side (both rustls and BoringSSL/ECH paths go
+/// through `quic::server_crypto` with this list); a client that
+/// does not offer h3 fails the handshake, as with sing-box.
+fn server_alpn_protocols() -> Vec<Vec<u8>> {
+    vec![H3_ALPN.to_vec()]
 }
 
 fn build_server_endpoint(
     socket: std::net::UdpSocket,
     config: &Hysteria2ServerConfig,
 ) -> Result<Endpoint> {
-    let (certs, key) = tls::server_identity(
+    let crypto = quic::server_crypto(
         tls::present_path(&config.cert_path),
         tls::present_path(&config.key_path),
         &config.certificates,
         config.key.as_deref(),
         "Hysteria2 server TLS",
+        server_alpn_protocols(),
+        &config.ech,
     )?;
-    let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .with_context(|| {
-            format!(
-                "build Hysteria2 TLS server config with cert {} and key {}",
-                config.cert_path.display(),
-                config.key_path.display()
-            )
-        })?;
-    tls_config.alpn_protocols = server_alpn_protocols(&config.alpn_protocols);
-    let crypto =
-        QuicServerConfig::try_from(tls_config).context("build Hysteria2 QUIC TLS server config")?;
-    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut server_config = quinn::ServerConfig::with_crypto(crypto);
     server_config.transport_config(Arc::new(hy2_transport_config(&config.congestion_control)?));
     if let Some(obfs) = salamander_config(config.obfs.as_deref(), config.obfs_password.as_deref())?
     {
         let socket = SalamanderUdpSocket::new(socket, obfs)
             .context("wrap Hysteria2 salamander UDP server socket")?;
         return Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            quic::server_endpoint_config(),
             Some(server_config),
             Arc::new(socket),
             Arc::new(quinn::TokioRuntime),
@@ -1494,7 +2056,7 @@ fn build_server_endpoint(
         .context("bind Hysteria2 salamander server endpoint");
     }
     Endpoint::new(
-        quinn::EndpointConfig::default(),
+        quic::server_endpoint_config(),
         Some(server_config),
         socket,
         Arc::new(quinn::TokioRuntime),
@@ -1591,11 +2153,10 @@ async fn resolve_host_addr(host: &str, port: u16) -> Result<SocketAddr> {
         .with_context(|| format!("{host}:{port} resolved to no addresses"))
 }
 
-async fn read_tcp_request<R>(reader: &mut R) -> Result<ProxyTarget>
+async fn read_tcp_request_after_id<R>(reader: &mut R, request_id: u64) -> Result<ProxyTarget>
 where
     R: AsyncRead + Unpin,
 {
-    let request_id = read_varint(reader).await?;
     ensure!(
         request_id == HY2_TCP_REQUEST_ID,
         "unsupported Hysteria2 request id {request_id:#x}"
@@ -1618,6 +2179,106 @@ where
     );
     discard_exact(reader, padding_len as usize).await?;
     parse_host_port(std::str::from_utf8(&address).context("decode Hysteria2 target address")?)
+}
+
+/// Answer a post-auth HTTP/3 HEADERS frame (frame type already
+/// consumed) with the Hy2 auth-ok response. The connection is
+/// already authenticated, so a duplicate auth request gets the
+/// same 233 response as the first one; the request header block
+/// itself does not need QPACK decoding (which would require the
+/// dynamic-table state owned by the HTTP/3 driver).
+async fn handle_post_auth_headers_frame<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    cc_rx: &str,
+    udp_enabled: bool,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let frame_len = read_varint(reader)
+        .await
+        .context("read HEADERS frame length")?;
+    ensure!(
+        frame_len <= MAX_H3_HEADERS_FRAME_LEN,
+        "Hysteria2 post-auth HEADERS frame too large: {frame_len}"
+    );
+    discard_exact(reader, frame_len as usize)
+        .await
+        .context("discard HEADERS frame")?;
+    let padding = random_hysteria_padding()?;
+    let block = encode_qpack_stateless_headers(&[
+        (":status", "233"),
+        ("hysteria-udp", if udp_enabled { "true" } else { "false" }),
+        ("hysteria-cc-rx", cc_rx),
+        ("hysteria-padding", &padding),
+        ("content-length", "0"),
+    ]);
+    let mut frame = Vec::with_capacity(block.len() + 4);
+    encode_varint(H3_HEADERS_FRAME_TYPE, &mut frame)?;
+    encode_varint(block.len() as u64, &mut frame)?;
+    frame.extend_from_slice(&block);
+    writer
+        .write_all(&frame)
+        .await
+        .context("write post-auth HEADERS response")?;
+    writer.flush().await.context("flush HEADERS response")?;
+    // Drain any trailing request frames (DATA padding body)
+    // until the client half-closes, bounded, so dropping the
+    // recv stream does not STOP_SENDING mid-request and error
+    // the client's HTTP/3 layer.
+    let drain = async {
+        let mut buf = [0u8; 4096];
+        let mut drained = 0usize;
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    drained += n;
+                    if drained > 64 * 1024 {
+                        break;
+                    }
+                }
+            }
+        }
+        drained
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+    Ok(())
+}
+
+/// Stateless QPACK header block (RFC 9204): Required Insert
+/// Count 0, no dynamic-table references, literal field lines
+/// without name references and without Huffman coding. Any
+/// QPACK decoder accepts this regardless of dynamic-table state.
+fn encode_qpack_stateless_headers(fields: &[(&str, &str)]) -> Vec<u8> {
+    fn prefix_int(out: &mut Vec<u8>, prefix_bits: u32, prefix_value: u8, mut value: usize) {
+        let max_prefix = (1usize << prefix_bits) - 1;
+        if value < max_prefix {
+            out.push(prefix_value | value as u8);
+            return;
+        }
+        out.push(prefix_value | max_prefix as u8);
+        value -= max_prefix;
+        while value >= 128 {
+            out.push((value % 128) as u8 | 0x80);
+            value /= 128;
+        }
+        out.push(value as u8);
+    }
+    // Header block prefix: RIC=0, sign=0, delta base=0.
+    let mut out = vec![0x00, 0x00];
+    for (name, value) in fields {
+        // Literal field line without name reference: 001 N=0 H=0,
+        // name length as 3-bit prefix integer.
+        prefix_int(&mut out, 3, 0x20, name.len());
+        out.extend_from_slice(name.as_bytes());
+        // Value: H=0, length as 7-bit prefix integer.
+        prefix_int(&mut out, 7, 0x00, value.len());
+        out.extend_from_slice(value.as_bytes());
+    }
+    out
 }
 
 async fn read_tcp_response(recv: &mut quinn::RecvStream) -> Result<()> {
@@ -1908,7 +2569,7 @@ fn debug_connection_closed_as_udp_end(error: quinn::ConnectionError) {
 
 fn parse_host_port(value: &str) -> Result<ProxyTarget> {
     if let Ok(addr) = value.parse::<SocketAddr>() {
-        return Ok(ProxyTarget::Ip(addr));
+        return Ok(ProxyTarget::Ip(addr).canonicalized());
     }
     let (host, port) = value
         .rsplit_once(':')
@@ -1924,7 +2585,7 @@ fn parse_host_port(value: &str) -> Result<ProxyTarget> {
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
     match host.parse::<IpAddr>() {
-        Ok(ip) => Ok(ProxyTarget::Ip(SocketAddr::new(ip, port))),
+        Ok(ip) => Ok(ProxyTarget::Ip(SocketAddr::new(ip, port)).canonicalized()),
         Err(_) => Ok(ProxyTarget::Domain(host.to_string(), port)),
     }
 }

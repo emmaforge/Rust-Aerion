@@ -6,7 +6,7 @@ use crate::udp_fragments::{FragmentPayload, MAX_PENDING_PACKETS, MAX_UDP_PAYLOAD
 use crate::{socket_protect, socks, tls};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{Endpoint, VarInt};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -76,6 +76,8 @@ pub struct TuicServerConfig {
     pub congestion_control: String,
     pub alpn_protocols: Vec<String>,
     pub heartbeat_interval_secs: u64,
+    /// ECH server keys; see Hysteria2ServerConfig::ech.
+    pub ech: Option<crate::tls_ech::TlsEchServerKeys>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -314,6 +316,8 @@ pub async fn run_tuic_server_with_core(config: TuicServerConfig, core: ProxyCore
         let core = core.clone();
         let udp_enabled = config.udp;
         tokio::spawn(async move {
+            let peer = incoming.remote_address();
+            let started = std::time::Instant::now();
             match incoming.await {
                 Ok(connection) => {
                     if let Err(error) =
@@ -322,7 +326,10 @@ pub async fn run_tuic_server_with_core(config: TuicServerConfig, core: ProxyCore
                         tracing::warn!("TUIC connection failed: {error:?}");
                     }
                 }
-                Err(error) => tracing::warn!("TUIC QUIC handshake failed: {error:?}"),
+                Err(error) => tracing::warn!(
+                    "TUIC QUIC handshake failed from {peer} after {:?}: {error:?}",
+                    started.elapsed()
+                ),
             }
         });
     }
@@ -1569,7 +1576,7 @@ fn build_client_endpoint(config: &TuicClientConfig, bind_ipv6: bool) -> Result<E
     };
     let socket = socket_protect::bind_tunnel_udp_std(bind_addr)?;
     let mut endpoint = Endpoint::new(
-        quinn::EndpointConfig::default(),
+        quic::server_endpoint_config(),
         None,
         socket,
         Arc::new(quinn::TokioRuntime),
@@ -1580,31 +1587,20 @@ fn build_client_endpoint(config: &TuicClientConfig, bind_ipv6: bool) -> Result<E
 }
 
 fn build_server_endpoint(config: &TuicServerConfig) -> Result<Endpoint> {
-    let (certs, key) = tls::server_identity(
+    let crypto = quic::server_crypto(
         tls::present_path(&config.cert_path),
         tls::present_path(&config.key_path),
         &config.certificates,
         config.key.as_deref(),
         "TUIC server TLS",
+        server_alpn_protocols(),
+        &config.ech,
     )?;
-    let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .with_context(|| {
-            format!(
-                "build TUIC TLS server config with cert {} and key {}",
-                config.cert_path.display(),
-                config.key_path.display()
-            )
-        })?;
-    tls_config.alpn_protocols = alpn_protocols(&config.alpn_protocols);
-    let crypto =
-        QuicServerConfig::try_from(tls_config).context("build TUIC QUIC TLS server config")?;
-    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut server_config = quinn::ServerConfig::with_crypto(crypto);
     server_config.transport_config(Arc::new(tuic_transport_config(&config.congestion_control)?));
     let socket = socket_protect::bind_tunnel_udp_std(config.listen)?;
     Endpoint::new(
-        quinn::EndpointConfig::default(),
+        quic::server_endpoint_config(),
         Some(server_config),
         socket,
         Arc::new(quinn::TokioRuntime),
@@ -1636,6 +1632,16 @@ fn tuic_transport_config(congestion_control: &str) -> Result<quinn::TransportCon
     Ok(transport_config)
 }
 
+/// Server ALPN: h3 only, matching sing-box (same Shadowrocket
+/// alpn="h2" trap as Hysteria2 — auth ok, then no streams).
+/// Panel/configured values are ignored server-side on both the
+/// rustls and BoringSSL/ECH paths (`quic::server_crypto`).
+fn server_alpn_protocols() -> Vec<Vec<u8>> {
+    vec![TUIC_H3_ALPN.to_vec()]
+}
+
+/// Client ALPN offering: h3 first, plus any configured values
+/// for servers that expect a custom TUIC ALPN.
 fn alpn_protocols(values: &[String]) -> Vec<Vec<u8>> {
     let values = values
         .iter()
@@ -1643,14 +1649,7 @@ fn alpn_protocols(values: &[String]) -> Vec<Vec<u8>> {
         .filter(|value| !value.is_empty())
         .map(|value| value.as_bytes().to_vec())
         .collect::<Vec<_>>();
-    // Always accept h3/h2/http/1.1 plus panel values (same
-    // no_application_protocol trap as Hysteria2 when panel ALPN
-    // replaces the standard one in client subscriptions).
-    let mut alpn = vec![
-        TUIC_H3_ALPN.to_vec(),
-        b"h2".to_vec(),
-        b"http/1.1".to_vec(),
-    ];
+    let mut alpn = vec![TUIC_H3_ALPN.to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
     for value in values {
         if !alpn.contains(&value) {
             alpn.push(value);

@@ -314,11 +314,7 @@ impl XrayInbound {
             _ => None,
         };
         let tls = self.stream_settings.tls_settings.as_ref();
-        ensure!(
-            xray_tls_ech_server_keys(tls)?.is_none(),
-            "xray Hysteria inbound {} sets tlsSettings.echServerKeys; Aerion Hysteria2 server does not expose ECH",
-            self.name()
-        );
+        let ech = xray_tls_ech_server_keys(tls)?;
         ensure_hysteria_alpn(
             "xray",
             self.name(),
@@ -469,6 +465,7 @@ impl XrayInbound {
             auth_timeout: crate::hysteria2::DEFAULT_AUTH_TIMEOUT,
             masquerade,
             alpn_protocols: Vec::new(),
+            ech,
         })
     }
 
