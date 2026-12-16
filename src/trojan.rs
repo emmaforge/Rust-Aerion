@@ -881,10 +881,10 @@ fn ascii_lower_copy(bytes: &[u8; TROJAN_AUTH_LEN]) -> [u8; TROJAN_AUTH_LEN] {
 fn lookup_trojan_credential(core: &ProxyCore, wire: &[u8; TROJAN_AUTH_LEN]) -> Option<String> {
     let wire = ascii_lower_copy(wire);
     let mut found = None;
-    for credential in core.known_credentials() {
-        let expected = ascii_lower_copy(&trojan_auth_hex(&credential));
+    for credential in core.known_credentials().iter() {
+        let expected = ascii_lower_copy(&trojan_auth_hex(credential));
         if constant_time_eq(&wire, &expected) {
-            found = Some(credential);
+            found = Some(credential.clone());
         }
     }
     found

@@ -838,7 +838,7 @@ where
     let (mut remote_reader, mut remote_writer) = tokio::io::split(remote);
     let uplink_session = session.clone();
     let uplink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = client_reader
                 .read(&mut buffer)
@@ -855,7 +855,7 @@ where
         }
     };
     let downlink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         let mut encoder = vless_vision::VisionEncoder::with_control(user, vision.clone());
         loop {
             let read = remote_reader
@@ -871,11 +871,18 @@ where
                 return Ok::<(), anyhow::Error>(());
             }
             session.record_download(read).await?;
-            let encoded = encoder.encode(&buffer[..read])?;
-            client_writer
-                .write_all(&encoded)
-                .await
-                .context("write VLESS Vision downlink")?;
+            if encoder.passthrough() {
+                client_writer
+                    .write_all(&buffer[..read])
+                    .await
+                    .context("write VLESS Vision downlink")?;
+            } else {
+                let encoded = encoder.encode(&buffer[..read])?;
+                client_writer
+                    .write_all(&encoded)
+                    .await
+                    .context("write VLESS Vision downlink")?;
+            }
             client_writer.flush().await?;
             if encoder.direct() && !vision.write_direct() {
                 vision.start_write_direct();
@@ -907,7 +914,7 @@ async fn relay_vision_client_counted(
         vless_vision::VisionReader::with_control(&mut server_reader, user, vision.clone());
     let uplink_session = session.clone();
     let uplink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         let mut encoder = vless_vision::VisionEncoder::with_control(user, vision.clone());
         loop {
             let read = local_reader
@@ -923,11 +930,18 @@ async fn relay_vision_client_counted(
                 return Ok::<(), anyhow::Error>(());
             }
             uplink_session.record_upload(read).await?;
-            let encoded = encoder.encode(&buffer[..read])?;
-            server_writer
-                .write_all(&encoded)
-                .await
-                .context("write VLESS Vision payload")?;
+            if encoder.passthrough() {
+                server_writer
+                    .write_all(&buffer[..read])
+                    .await
+                    .context("write VLESS Vision payload")?;
+            } else {
+                let encoded = encoder.encode(&buffer[..read])?;
+                server_writer
+                    .write_all(&encoded)
+                    .await
+                    .context("write VLESS Vision payload")?;
+            }
             server_writer.flush().await?;
             if encoder.direct() && !vision.write_direct() {
                 vision.start_write_direct();
@@ -935,7 +949,7 @@ async fn relay_vision_client_counted(
         }
     };
     let downlink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = server_reader
                 .read(&mut buffer)
@@ -1288,8 +1302,8 @@ fn read_length_delimited<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a 
 
 fn vless_users_from_core(core: &ProxyCore) -> Result<HashMap<[u8; 16], String>> {
     let mut map = HashMap::new();
-    for credential in core.known_credentials() {
-        map.insert(parse_uuid(&credential)?, credential);
+    for credential in core.known_credentials().iter() {
+        map.insert(parse_uuid(credential)?, credential.clone());
     }
     Ok(map)
 }

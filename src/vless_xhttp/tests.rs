@@ -15,6 +15,21 @@ async fn chunk_roundtrip() -> Result<()> {
 }
 
 #[test]
+fn chunk_header_matches_hex_framing() {
+    for (len, expected) in [
+        (0usize, "0\r\n"),
+        (5, "5\r\n"),
+        (255, "FF\r\n"),
+        (32 * 1024, "8000\r\n"),
+        (0xdead_beef, "DEADBEEF\r\n"),
+    ] {
+        let mut header = [0u8; 24];
+        let written = chunk_header(len, &mut header);
+        assert_eq!(&header[..written], expected.as_bytes(), "len {len}");
+    }
+}
+
+#[test]
 fn request_path_preserves_existing_query() {
     assert_eq!(
         request_path_with_padding("/x?a=b", "x_padding", "XXX"),

@@ -1085,7 +1085,7 @@ async fn relay_naive_http1_server_tcp(
     let cancellation = session.clone().unwrap_or_else(CoreSession::disabled);
     let upload = async {
         let (mut state, _) = naive_states(padding_enabled);
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read =
                 read_naive_h1_data(&mut inbound_reader, &mut pending, &mut state, &mut buffer)
@@ -1102,7 +1102,7 @@ async fn relay_naive_http1_server_tcp(
     };
     let download = async {
         let (_, mut state) = naive_states(padding_enabled);
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read = remote_reader
                 .read(&mut buffer)
@@ -1139,7 +1139,7 @@ async fn relay_naive_http2_server_tcp(
         let mut state = NaiveReadState::default();
         let mut pending = Vec::new();
         let mut flow = recv.flow_control().clone();
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read =
                 read_naive_h2_data(&mut recv, &mut flow, &mut pending, &mut state, &mut buffer)
@@ -1156,7 +1156,7 @@ async fn relay_naive_http2_server_tcp(
     };
     let download = async {
         let mut state = NaiveWriteState::default();
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read = remote_reader
                 .read(&mut buffer)
@@ -1194,7 +1194,7 @@ where
     let upload = async {
         let mut state = NaiveReadState::default();
         let mut pending = Vec::new();
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read =
                 read_naive_h3_server_data(&mut recv, &mut pending, &mut state, &mut buffer).await?;
@@ -1210,7 +1210,7 @@ where
     };
     let download = async {
         let mut state = NaiveWriteState::default();
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read = remote_reader
                 .read(&mut buffer)
@@ -1261,7 +1261,7 @@ async fn relay_naive_http1_uot(
         Ok::<(), anyhow::Error>(())
     });
     let mut packet_tasks = JoinSet::new();
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
         while let Some((destination, payload, connected)) =
             take_uot_stream_packet(&request, &mut raw_pending)?
@@ -1330,7 +1330,7 @@ async fn relay_naive_http2_uot(
         Ok::<(), anyhow::Error>(())
     });
     let mut packet_tasks = JoinSet::new();
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
         while let Some((destination, payload, connected)) =
             take_uot_stream_packet(&request, &mut raw_pending)?
@@ -1398,7 +1398,7 @@ where
         Ok::<(), anyhow::Error>(())
     });
     let mut packet_tasks = JoinSet::new();
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
         while let Some((destination, payload, connected)) =
             take_uot_stream_packet(&request, &mut raw_pending)?
@@ -1679,7 +1679,7 @@ async fn relay_naive_http1_tcp(
     let (mut remote_reader, mut remote_writer) = tokio::io::split(stream);
     let upload = async {
         let (_, mut state) = naive_states(padding_enabled);
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read = local_reader
                 .read(&mut buffer)
@@ -1695,7 +1695,7 @@ async fn relay_naive_http1_tcp(
     let download = async {
         let (mut state, _) = naive_states(padding_enabled);
         let mut pending = pending;
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read =
                 read_naive_h1_data(&mut remote_reader, &mut pending, &mut state, &mut buffer)
@@ -1731,7 +1731,7 @@ async fn relay_naive_http2_tcp(
     let (mut local_reader, mut local_writer) = local.into_split();
     let upload = async {
         let mut state = NaiveWriteState::default();
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read = local_reader
                 .read(&mut buffer)
@@ -1748,7 +1748,7 @@ async fn relay_naive_http2_tcp(
         let mut state = NaiveReadState::default();
         let mut pending = Vec::new();
         let mut flow = recv.flow_control().clone();
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read =
                 read_naive_h2_data(&mut recv, &mut flow, &mut pending, &mut state, &mut buffer)
@@ -1782,7 +1782,7 @@ async fn relay_naive_http3_tcp(
     let (mut local_reader, mut local_writer) = local.into_split();
     let upload = async {
         let mut state = NaiveWriteState::default();
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read = local_reader
                 .read(&mut buffer)
@@ -1798,7 +1798,7 @@ async fn relay_naive_http3_tcp(
     let download = async {
         let mut state = NaiveReadState::default();
         let mut pending = Vec::new();
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
             let read = read_naive_h3_data(&mut recv, &mut pending, &mut state, &mut buffer).await?;
             if read == 0 {
@@ -2495,7 +2495,7 @@ async fn read_next_uot_packet_h1<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
         if let Some(packet) = take_next_uot_packet(raw_pending)? {
             return Ok(Some(packet));
@@ -2519,7 +2519,7 @@ async fn read_next_uot_packet_h2(
     read_state: &mut NaiveReadState,
     raw_pending: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>> {
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
         if let Some(packet) = take_next_uot_packet(raw_pending)? {
             return Ok(Some(packet));
@@ -2542,7 +2542,7 @@ async fn read_next_uot_packet_h3(
     read_state: &mut NaiveReadState,
     raw_pending: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>> {
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
         if let Some(packet) = take_next_uot_packet(raw_pending)? {
             return Ok(Some(packet));

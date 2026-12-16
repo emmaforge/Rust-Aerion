@@ -515,7 +515,7 @@ fn vmess_body_stream(
     let mut body_reader = BodyReader::new(server_reader, response_config);
     let mut body_writer = BodyWriter::new(server_writer, request_config);
     tokio::spawn(async move {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             match session_reader.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,
@@ -529,7 +529,7 @@ fn vmess_body_stream(
         let _ = body_writer.finish().await;
     });
     tokio::spawn(async move {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             match body_reader.read_plain(&mut buffer).await {
                 Ok(0) | Err(_) => break,
@@ -570,7 +570,7 @@ async fn relay_vmess_client_tcp(
     let mut server_writer = BodyWriter::new(server_writer, request_config);
 
     let uplink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = local_reader
                 .read(&mut buffer)
@@ -587,7 +587,7 @@ async fn relay_vmess_client_tcp(
         }
     };
     let downlink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = server_reader
                 .read_plain(&mut buffer)
@@ -630,7 +630,7 @@ async fn relay_vmess_tcp(
 
     let uplink_session = session.clone();
     let uplink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = client_reader
                 .read_plain(&mut buffer)
@@ -647,7 +647,7 @@ async fn relay_vmess_tcp(
         }
     };
     let downlink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = remote_reader
                 .read(&mut buffer)
@@ -692,7 +692,7 @@ async fn relay_vmess_mux(
     let (mux_side, plain_side) = tokio::io::duplex(64 * 1024);
     let (mut plain_reader, mut plain_writer) = tokio::io::split(plain_side);
     let uplink = async move {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = body_reader.read_plain(&mut buffer).await?;
             if read == 0 {
@@ -704,7 +704,7 @@ async fn relay_vmess_mux(
         Ok::<(), anyhow::Error>(())
     };
     let downlink = async move {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = plain_reader.read(&mut buffer).await?;
             if read == 0 {

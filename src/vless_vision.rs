@@ -446,6 +446,12 @@ impl VisionEncoder {
         self.direct
     }
 
+    /// True once padding ended and no tail is held: callers can
+    /// write the payload directly with no copy.
+    pub fn passthrough(&self) -> bool {
+        self.ended && self.pending.is_empty()
+    }
+
     pub fn encode(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
         if self.ended {
             if self.pending.is_empty() {

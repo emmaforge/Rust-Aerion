@@ -138,6 +138,18 @@ pub const GLOBAL_DEVICES_FRESHNESS: std::time::Duration = std::time::Duration::f
 struct CredentialIndex {
     users: HashMap<String, String>,
     password_hashes: HashMap<[u8; 32], String>,
+    /// Cached credential list for `known_credentials`: protocol
+    /// servers ask for it per unauthenticated connection (Hy2/Hy1
+    /// accept path), so it must be an Arc clone, not a full
+    /// Vec<String> rebuild an attacker can amplify. Rebuilt
+    /// whenever `users` changes.
+    snapshot: Arc<[String]>,
+}
+
+impl CredentialIndex {
+    fn refresh_snapshot(&mut self) {
+        self.snapshot = self.users.keys().cloned().collect::<Vec<_>>().into();
+    }
 }
 
 #[derive(Debug)]
@@ -150,6 +162,18 @@ struct UserState {
     online: AtomicU64,
     online_ips: AtomicU64,
     limits: RwLock<CoreUserLimits>,
+    /// Atomic mirror of `limits.quota_bytes` for the per-chunk
+    /// accounting hot path: taking the limits RwLock twice per
+    /// relay chunk contended every session of the user on one
+    /// cache line. `u64::MAX` means unlimited (a quota of exactly
+    /// u64::MAX is indistinguishable and equally unreachable).
+    /// One atomic, one load: a chunk racing a hot update is
+    /// charged under either the old or the new quota; at most one
+    /// in-flight chunk per session can overshoot a just-lowered
+    /// quota. (A separate
+    /// present-flag would race: flag read before removal, value
+    /// read after it was zeroed.)
+    quota_bytes: AtomicU64,
     /// One bucket shared across directions for `speed_limit_bps`.
     shared_limiter: ByteRateLimiter,
     upload_limiter: ByteRateLimiter,
@@ -385,9 +409,14 @@ impl ProxyCore {
             .inner
             .credentials
             .write()
-            .expect("core credentials lock poisoned") = CredentialIndex {
-            users: credential_map,
-            password_hashes,
+            .expect("core credentials lock poisoned") = {
+            let mut index = CredentialIndex {
+                users: credential_map,
+                password_hashes,
+                snapshot: Arc::from([]),
+            };
+            index.refresh_snapshot();
+            index
         };
         for (state, user, credentials) in retained_updates {
             state.apply_user_update(&user, credentials);
@@ -482,15 +511,15 @@ impl ProxyCore {
         self.open_session_with_source(user_id, Some(source)).await
     }
 
-    pub fn known_credentials(&self) -> Vec<String> {
+    /// All live credentials as a shared snapshot (Arc clone;
+    /// safe to call per unauthenticated connection).
+    pub fn known_credentials(&self) -> Arc<[String]> {
         self.inner
             .credentials
             .read()
             .expect("core credentials lock poisoned")
-            .users
-            .keys()
-            .cloned()
-            .collect()
+            .snapshot
+            .clone()
     }
 
     async fn open_session_with_source(
@@ -579,6 +608,7 @@ impl ProxyCore {
             index
                 .password_hashes
                 .retain(|_, credential| live_credentials.contains(credential));
+            index.refresh_snapshot();
         }
         let count = removed.len();
         for state in &removed {
@@ -615,10 +645,7 @@ impl ProxyCore {
             .get(user_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("core user not found: {user_id}"))?;
-        *user.limits.write().expect("core limits lock poisoned") = limits;
-        user.shared_limiter.set_rate(limits.speed_limit_bps);
-        user.upload_limiter.set_rate(limits.upload_limit_bps);
-        user.download_limiter.set_rate(limits.download_limit_bps);
+        user.publish_limits(limits);
         Ok(())
     }
 
@@ -869,6 +896,7 @@ impl UserState {
             online: AtomicU64::new(0),
             online_ips: AtomicU64::new(0),
             limits: RwLock::new(user.limits()),
+            quota_bytes: AtomicU64::new(user.quota_bytes.unwrap_or(u64::MAX)),
             shared_limiter: ByteRateLimiter::new(user.speed_limit_bps),
             upload_limiter: ByteRateLimiter::new(user.upload_limit_bps),
             download_limiter: ByteRateLimiter::new(user.download_limit_bps),
@@ -926,7 +954,17 @@ impl UserState {
             .credentials
             .write()
             .expect("core credentials lock poisoned") = credentials;
-        let limits = user.limits();
+        self.publish_limits(user.limits());
+    }
+
+    /// Publish new limits to every reader: atomic quota mirror
+    /// first (a lowered quota starts rejecting chunks
+    /// immediately), then the locked copy and limiter rates.
+    /// Every limits writer must go through here or the mirror
+    /// goes stale.
+    fn publish_limits(&self, limits: CoreUserLimits) {
+        self.quota_bytes
+            .store(limits.quota_bytes.unwrap_or(u64::MAX), Ordering::SeqCst);
         *self.limits.write().expect("core limits lock poisoned") = limits;
         self.shared_limiter.set_rate(limits.speed_limit_bps);
         self.upload_limiter.set_rate(limits.upload_limit_bps);
@@ -1130,14 +1168,9 @@ impl UserState {
         control.ensure_active()?;
         // xbnode panel speed_limit is ONE bucket shared by both
         // directions; directional limits remain for embedders that
-        // configure them explicitly without a shared limit.
-        let shared = self
-            .limits
-            .read()
-            .expect("core limits lock poisoned")
-            .speed_limit_bps
-            .is_some_and(|rate| rate > 0);
-        let limiter = if shared {
+        // configure them explicitly without a shared limit. The
+        // limiter rates are atomics, so selection needs no lock.
+        let limiter = if self.shared_limiter.is_enabled() {
             &self.shared_limiter
         } else {
             match direction {
@@ -1145,43 +1178,71 @@ impl UserState {
                 TrafficDirection::Download => &self.download_limiter,
             }
         };
-        limiter.wait(bytes as u64, control).await?;
+        if limiter.is_enabled() {
+            limiter.wait(bytes as u64, control).await?;
+        }
+        // Unconditional: a session cancelled while this chunk was
+        // in flight must not record or forward it.
         control.ensure_active()?;
-        // Reserve both directions against one counter after the rate-limit wait.
-        // Holding the limits guard also orders this reservation with hot updates.
-        {
-            let limits = self.limits.read().expect("core limits lock poisoned");
-            self.total
+        // Reserve both directions against one counter after the
+        // rate-limit wait. Quota comes from the atomic mirror: no
+        // limits lock on the per-chunk path. Unlimited users take
+        // a plain fetch_add; quota users keep the checked CAS
+        // reservation so concurrent chunks cannot overshoot.
+        let bytes_u64 = bytes as u64;
+        let quota = self.quota_bytes.load(Ordering::SeqCst);
+        let total_after = if quota != u64::MAX {
+            // try_update returns the previous total.
+            let reserved = self
+                .total
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(bytes as u64)
-                        .filter(|next| limits.quota_bytes.is_none_or(|quota| *next <= quota))
+                    used.checked_add(bytes_u64).filter(|next| *next <= quota)
                 })
                 .map_err(|_| anyhow::anyhow!("traffic quota exceeded for user {}", self.id))?;
+            reserved + bytes_u64
+        } else {
+            let previous = self.total.fetch_add(bytes_u64, Ordering::Relaxed);
+            if previous > u64::MAX - bytes_u64 {
+                // Counter overflow: roll back and reject, matching
+                // the checked reservation's behaviour.
+                self.total.fetch_sub(bytes_u64, Ordering::Relaxed);
+                anyhow::bail!("traffic quota exceeded for user {}", self.id);
+            }
+            previous + bytes_u64
+        };
+        // Judge exhaustion against the quota as of AFTER the
+        // reservation, not the snapshot loaded before it: a panel
+        // top-up/renewal landing in between must not get its
+        // sessions cancelled by a chunk that merely reached the
+        // old quota, and a quota lowered in between must cancel
+        // now instead of lingering until the next byte.
+        let current_quota = self.quota_bytes.load(Ordering::SeqCst);
+        let quota_exhausted = current_quota != u64::MAX && total_after >= current_quota;
+        // Directional counters always advance (snapshot reads
+        // them); the opposite direction is only loaded when an
+        // event subscriber will actually see it.
+        let recorded = match direction {
+            TrafficDirection::Upload => {
+                self.upload.fetch_add(bytes_u64, Ordering::Relaxed) + bytes_u64
+            }
+            TrafficDirection::Download => {
+                self.download.fetch_add(bytes_u64, Ordering::Relaxed) + bytes_u64
+            }
+        };
+        if self.events.has_subscribers() {
+            let (upload, download) = match direction {
+                TrafficDirection::Upload => (recorded, self.download.load(Ordering::Relaxed)),
+                TrafficDirection::Download => (self.upload.load(Ordering::Relaxed), recorded),
+            };
+            self.events.dispatch(|| CoreEvent::TrafficRecorded {
+                user_id: self.id.clone(),
+                session_id,
+                direction,
+                bytes: bytes_u64,
+                upload_bytes: upload,
+                download_bytes: download,
+            });
         }
-        let quota_exhausted = {
-            let limits = self.limits.read().expect("core limits lock poisoned");
-            limits
-                .quota_bytes
-                .is_some_and(|quota| self.total.load(Ordering::Relaxed) >= quota)
-        };
-        let (upload, download) = match direction {
-            TrafficDirection::Upload => (
-                self.upload.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64,
-                self.download.load(Ordering::Relaxed),
-            ),
-            TrafficDirection::Download => (
-                self.upload.load(Ordering::Relaxed),
-                self.download.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64,
-            ),
-        };
-        self.events.dispatch(|| CoreEvent::TrafficRecorded {
-            user_id: self.id.clone(),
-            session_id,
-            direction,
-            bytes: bytes as u64,
-            upload_bytes: upload,
-            download_bytes: download,
-        });
         if quota_exhausted {
             // The quota just ran out: terminate every session of
             // this user now, including idle ones that would

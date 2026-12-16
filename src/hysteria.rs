@@ -956,14 +956,17 @@ async fn reassemble(message: UdpMessage, fragments: &UdpFragments) -> Result<Opt
 #[derive(Debug)]
 struct XplusUdpSocket {
     io: UdpSocket,
+    may_fragment: bool,
     key: Vec<u8>,
     recv_buffer: StdMutex<Vec<u8>>,
 }
 
 impl XplusUdpSocket {
     fn new(socket: std::net::UdpSocket, key: Vec<u8>) -> io::Result<Self> {
+        let may_fragment = !crate::socket_protect::set_udp_dont_fragment(&socket);
         Ok(Self {
             io: UdpSocket::from_std(socket)?,
+            may_fragment,
             key,
             recv_buffer: StdMutex::new(Vec::new()),
         })
@@ -993,7 +996,15 @@ impl AsyncUdpSocket for XplusUdpSocket {
         let mut salt = [0u8; XPLUS_SALT_LEN];
         getrandom::fill(&mut salt)
             .map_err(|error| io::Error::other(format!("generate Hysteria xplus salt: {error}")))?;
-        let mut packet = vec![0u8; XPLUS_SALT_LEN + transmit.contents.len()];
+        let total = XPLUS_SALT_LEN + transmit.contents.len();
+        let mut stack = [0u8; 2048];
+        let mut heap;
+        let packet: &mut [u8] = if total <= stack.len() {
+            &mut stack[..total]
+        } else {
+            heap = vec![0u8; total];
+            &mut heap
+        };
         packet[..XPLUS_SALT_LEN].copy_from_slice(&salt);
         xplus_xor(
             &self.key,
@@ -1001,8 +1012,15 @@ impl AsyncUdpSocket for XplusUdpSocket {
             transmit.contents,
             &mut packet[XPLUS_SALT_LEN..],
         );
-        let written = self.io.try_send_to(&packet, transmit.destination)?;
-        if written == packet.len() {
+        // EMSGSIZE is expected for MTU probes over the DF socket:
+        // swallow it like quinn-udp does, or it kills the
+        // connection instead of merely failing the probe.
+        let written = match self.io.try_send_to(packet, transmit.destination) {
+            Ok(written) => written,
+            Err(error) if crate::socket_protect::is_message_too_large(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if written == total {
             Ok(())
         } else {
             Err(io::Error::new(
@@ -1053,6 +1071,10 @@ impl AsyncUdpSocket for XplusUdpSocket {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.local_addr()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.may_fragment
     }
 }
 

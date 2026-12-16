@@ -205,6 +205,9 @@ struct SalamanderConfig {
 #[derive(Debug)]
 struct SalamanderUdpSocket {
     io: UdpSocket,
+    /// True when DF could not be set: quinn must not run MTU
+    /// discovery over a socket whose probes can IP-fragment.
+    may_fragment: bool,
     password: Vec<u8>,
     recv_buffer: StdMutex<Vec<u8>>,
 }
@@ -251,8 +254,10 @@ impl SalamanderConfig {
 
 impl SalamanderUdpSocket {
     fn new(socket: std::net::UdpSocket, config: SalamanderConfig) -> io::Result<Self> {
+        let may_fragment = !socket_protect::set_udp_dont_fragment(&socket);
         Ok(Self {
             io: UdpSocket::from_std(socket)?,
+            may_fragment,
             password: config.password,
             recv_buffer: StdMutex::new(Vec::new()),
         })
@@ -271,7 +276,18 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         let mut salt = [0u8; SALAMANDER_SALT_LEN];
         getrandom::fill(&mut salt)
             .map_err(|error| io::Error::other(format!("generate HY2 salamander salt: {error}")))?;
-        let mut packet = vec![0u8; SALAMANDER_SALT_LEN + transmit.contents.len()];
+        // Stack buffer for the common datagram size (MTU-bounded);
+        // heap only for oversized contents. Was a zero-filled
+        // allocation per packet.
+        let total = SALAMANDER_SALT_LEN + transmit.contents.len();
+        let mut stack = [0u8; 2048];
+        let mut heap;
+        let packet: &mut [u8] = if total <= stack.len() {
+            &mut stack[..total]
+        } else {
+            heap = vec![0u8; total];
+            &mut heap
+        };
         packet[..SALAMANDER_SALT_LEN].copy_from_slice(&salt);
         salamander_xor(
             &self.password,
@@ -279,8 +295,15 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
             transmit.contents,
             &mut packet[SALAMANDER_SALT_LEN..],
         );
-        let written = self.io.try_send_to(&packet, transmit.destination)?;
-        if written == packet.len() {
+        // EMSGSIZE is expected for MTU probes over the DF socket:
+        // swallow it like quinn-udp does, or it kills the
+        // connection instead of merely failing the probe.
+        let written = match self.io.try_send_to(packet, transmit.destination) {
+            Ok(written) => written,
+            Err(error) if socket_protect::is_message_too_large(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if written == total {
             Ok(())
         } else {
             Err(io::Error::new(
@@ -347,6 +370,10 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.local_addr()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.may_fragment
     }
 }
 
@@ -503,16 +530,16 @@ impl Hysteria2Client {
             .inner
             .next_udp_packet_id
             .fetch_add(1, Ordering::Relaxed);
-        for message in encode_udp_messages(
+        for datagram in encode_udp_datagrams(
             session_id,
             packet_id,
-            target_name(target),
+            &target_name(target),
             payload,
             self.inner.connection.max_datagram_size(),
         )? {
             self.inner
                 .connection
-                .send_datagram(Bytes::from(encode_udp_message(&message)?))
+                .send_datagram(datagram)
                 .context("send Hysteria2 UDP datagram")?;
         }
         Ok(())
@@ -547,7 +574,7 @@ impl Hysteria2Client {
             let message = match decode_udp_message(&datagram) {
                 Ok(message) => message,
                 Err(error) => {
-                    tracing::warn!(?error, "invalid Hysteria2 UDP datagram");
+                    tracing::debug!(?error, "invalid Hysteria2 UDP datagram");
                     continue;
                 }
             };
@@ -564,7 +591,7 @@ impl Hysteria2Client {
                 Ok(Some(message)) => message,
                 Ok(None) => continue,
                 Err(error) => {
-                    tracing::warn!(?error, "invalid Hysteria2 UDP fragment");
+                    tracing::debug!(?error, "invalid Hysteria2 UDP fragment");
                     continue;
                 }
             };
@@ -751,7 +778,7 @@ pub async fn run_hysteria2_server_socket_with_core(
         tokio::spawn(async move {
             let peer = incoming.remote_address();
             let started = std::time::Instant::now();
-            tracing::info!(%peer, stage = "quic_handshake_start", "Hysteria2 connection incoming");
+            tracing::debug!(%peer, stage = "quic_handshake_start", "Hysteria2 connection incoming");
             match incoming.await {
                 Ok(connection) => {
                     let (alpn, ech, sni) = handshake_log_fields(&connection);
@@ -837,7 +864,7 @@ async fn handle_hy2_socks_client(
                 }
             };
             socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
-            tracing::info!("Hysteria2 proxying {}", target_name(&target));
+            tracing::debug!("Hysteria2 proxying {}", target_name(&target));
             relay_hy2_tcp(local, stream, session).await
         }
         socks::SocksRequest::UdpAssociate => {
@@ -865,7 +892,7 @@ async fn relay_hy2_tcp(
         mut send, mut recv, ..
     } = stream;
     let uplink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = local_reader
                 .read(&mut buffer)
@@ -881,7 +908,7 @@ async fn relay_hy2_tcp(
         }
     };
     let downlink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let Some(read) = recv
                 .read(&mut buffer)
@@ -1020,7 +1047,7 @@ fn handshake_log_fields(connection: &quinn::Connection) -> (String, String, Stri
 
 async fn handle_hy2_connection(
     connection: quinn::Connection,
-    passwords: Vec<String>,
+    passwords: Arc<[String]>,
     cc_rx: String,
     udp_enabled: bool,
     auth_timeout: Duration,
@@ -1040,7 +1067,7 @@ async fn handle_hy2_connection(
         started,
     )
     .await?;
-    tracing::info!(
+    tracing::debug!(
         %peer,
         stage = "auth_done_waiting_streams",
         udp_enabled,
@@ -1072,7 +1099,7 @@ async fn handle_hy2_connection(
                         match recv.read(&mut buf).await {
                             Ok(Some(n)) => {
                                 if first && n > 0 {
-                                    tracing::info!(
+                                    tracing::debug!(
                                         stage = "post_auth_uni_stream",
                                         stream = ?stream_id,
                                         first_byte = buf[0],
@@ -1131,7 +1158,7 @@ async fn handle_hy2_connection(
             Err(error) => return Err(error).context("accept Hysteria2 TCP stream"),
         };
         let stream_id = recv.id();
-        tracing::info!(
+        tracing::debug!(
             %peer,
             stage = "bidi_stream_accepted",
             stream = ?stream_id,
@@ -1143,14 +1170,14 @@ async fn handle_hy2_connection(
         tokio::spawn(async move {
             let stream_started = Instant::now();
             match handle_hy2_tcp_stream(send, recv, session, &cc_rx, udp_enabled, peer).await {
-                Ok(()) => tracing::info!(
+                Ok(()) => tracing::debug!(
                     %peer,
                     stage = "bidi_stream_done",
                     stream = ?stream_id,
                     stream_elapsed_ms = elapsed_ms(stream_started),
                     "Hysteria2 bidirectional stream finished"
                 ),
-                Err(error) => tracing::warn!(
+                Err(error) => tracing::debug!(
                     %peer,
                     stage = "bidi_stream_failed",
                     stream = ?stream_id,
@@ -1336,7 +1363,7 @@ impl h3::quic::Connection<Bytes> for TolerantH3Connection {
                 0x03 => "qpack_decoder",
                 _ => "other",
             };
-            tracing::info!(
+            tracing::debug!(
                 peer = %self.peer,
                 stage = "uni_stream_accepted",
                 stream = ?pending.stream.recv_id(),
@@ -1347,7 +1374,7 @@ impl h3::quic::Connection<Bytes> for TolerantH3Connection {
                 "Hysteria2 HTTP/3 uni stream accepted"
             );
             if duplicate {
-                tracing::info!(
+                tracing::debug!(
                     peer = %self.peer,
                     stage = "uni_stream_duplicate_dropped",
                     stream = ?pending.stream.recv_id(),
@@ -1414,7 +1441,7 @@ async fn authenticate_server(
         })
         .await
         .context("initialize Hysteria2 HTTP/3 server")?;
-    tracing::info!(
+    tracing::debug!(
         %peer,
         stage = "h3_server_ready",
         elapsed_ms = elapsed_ms(started),
@@ -1635,7 +1662,7 @@ async fn handle_hy2_tcp_stream(
         H3_HEADERS_FRAME_TYPE => "h3_headers",
         _ => "unknown",
     };
-    tracing::info!(
+    tracing::debug!(
         %peer,
         stage = "bidi_stream_classified",
         stream = ?stream_id,
@@ -1645,7 +1672,7 @@ async fn handle_hy2_tcp_stream(
         "Hysteria2 bidirectional stream classified"
     );
     if request_id == H3_HEADERS_FRAME_TYPE {
-        tracing::info!(
+        tracing::debug!(
             %peer,
             stage = "post_auth_h3_request",
             stream = ?stream_id,
@@ -1673,7 +1700,7 @@ async fn handle_hy2_tcp_stream(
             return Err(error);
         }
     };
-    tracing::info!(
+    tracing::debug!(
         %peer,
         stage = "tcp_proxy_request",
         stream = ?stream_id,
@@ -1707,7 +1734,7 @@ async fn handle_hy2_tcp_stream(
         }
     };
     write_tcp_response(&mut send, 0, "").await?;
-    tracing::info!(
+    tracing::debug!(
         %peer,
         stage = "tcp_proxy_connected",
         stream = ?stream_id,
@@ -1750,7 +1777,7 @@ async fn handle_server_udp_datagrams(
         let message = match decode_udp_message(&datagram) {
             Ok(message) => message,
             Err(error) => {
-                tracing::warn!(?error, "invalid Hysteria2 UDP datagram");
+                tracing::debug!(?error, "invalid Hysteria2 UDP datagram");
                 continue;
             }
         };
@@ -1758,14 +1785,14 @@ async fn handle_server_udp_datagrams(
             Ok(Some(message)) => message,
             Ok(None) => continue,
             Err(error) => {
-                tracing::warn!(?error, "invalid Hysteria2 UDP fragment");
+                tracing::debug!(?error, "invalid Hysteria2 UDP fragment");
                 continue;
             }
         };
         let target = match parse_host_port(&message.address) {
             Ok(target) => target,
             Err(error) => {
-                tracing::warn!(?error, address = %message.address, "parse Hysteria2 UDP target failed");
+                tracing::debug!(?error, address = %message.address, "parse Hysteria2 UDP target failed");
                 continue;
             }
         };
@@ -1792,7 +1819,7 @@ async fn handle_server_udp_datagrams(
             .send_routed_counted(&session, &target, &message.payload)
             .await
         {
-            tracing::warn!(?error, target = %target_name(&target), "send Hysteria2 UDP payload failed");
+            tracing::debug!(?error, target = %target_name(&target), "send Hysteria2 UDP payload failed");
         }
         let session = udp_session;
         *session
@@ -1850,15 +1877,15 @@ async fn relay_server_udp_responses(
             result = socket.recv() => result.context("receive Hysteria2 UDP response")?,
         };
         core.record_download(payload.len()).await?;
-        for message in encode_udp_messages(
+        for datagram in encode_udp_datagrams(
             session_id,
             next_udp_packet_id(),
-            target_name(&source),
+            &target_name(&source),
             &payload,
             connection.max_datagram_size(),
         )? {
             connection
-                .send_datagram(Bytes::from(encode_udp_message(&message)?))
+                .send_datagram(datagram)
                 .context("send Hysteria2 UDP response datagram")?;
         }
     }
@@ -1932,8 +1959,7 @@ fn client_cc_rx(config: &Hysteria2ClientConfig) -> String {
 }
 
 fn build_client_endpoint(config: &Hysteria2ClientConfig, bind_ipv6: bool) -> Result<Endpoint> {
-    let mut transport_config = hy2_transport_config(&config.congestion_control)?;
-    transport_config.max_concurrent_bidi_streams(VarInt::from_u32(HY2_MAX_INCOMING_STREAMS));
+    let transport_config = hy2_transport_config(&config.congestion_control)?;
     let mut tls = if let Some(fingerprint) = config
         .certificate_fingerprint
         .as_deref()
@@ -2070,6 +2096,10 @@ fn hy2_transport_config(congestion_control: &str) -> Result<quinn::TransportConf
         "build Hysteria2 idle timeout",
     )?;
     transport_config
+        // Client opens proxy TCP streams to the server: the limit
+        // belongs in the shared config so the server side gets it
+        // (quinn default is only 100, stalling stream 101+).
+        .max_concurrent_bidi_streams(VarInt::from_u32(HY2_MAX_INCOMING_STREAMS))
         .stream_receive_window(VarInt::from_u32(HY2_STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(HY2_CONN_RECEIVE_WINDOW))
         .send_window(u64::from(HY2_CONN_RECEIVE_WINDOW))
@@ -2108,6 +2138,9 @@ fn bind_server_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket> {
     socket
         .set_nonblocking(true)
         .context("set Hysteria2 server UDP socket nonblocking")?;
+    // Enlarged buffers only (no outbound bind_device on a listen
+    // socket): kernel-default receive buffers drop under burst.
+    socket_protect::configure_udp_socket_buffers(&socket2::SockRef::from(&socket));
     Ok(socket)
 }
 
@@ -2430,24 +2463,31 @@ fn encode_udp_message(message: &UdpMessage) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
-fn encode_udp_messages(
+/// Encode straight to wire datagrams: the unfragmented common
+/// case is one allocation + one payload copy (was payload
+/// to_vec + encode copy + Bytes::from).
+fn encode_udp_datagrams(
     session_id: u32,
     packet_id: u16,
-    address: String,
+    address: &str,
     payload: &[u8],
     max_datagram_size: Option<usize>,
-) -> Result<Vec<UdpMessage>> {
+) -> Result<Vec<Bytes>> {
     let max_datagram_size = max_datagram_size.unwrap_or(usize::MAX);
-    let header_len = encoded_udp_header_len(&address)?;
+    let header_len = encoded_udp_header_len(address)?;
+    let encode_one = |fragment_id: u8, fragment_count: u8, chunk: &[u8]| -> Result<Bytes> {
+        let mut encoded = Vec::with_capacity(header_len + chunk.len());
+        encoded.extend_from_slice(&session_id.to_be_bytes());
+        encoded.extend_from_slice(&packet_id.to_be_bytes());
+        encoded.push(fragment_id);
+        encoded.push(fragment_count);
+        encode_varint(address.len() as u64, &mut encoded)?;
+        encoded.extend_from_slice(address.as_bytes());
+        encoded.extend_from_slice(chunk);
+        Ok(Bytes::from(encoded))
+    };
     if header_len + payload.len() <= max_datagram_size {
-        return Ok(vec![UdpMessage {
-            session_id,
-            packet_id,
-            fragment_id: 0,
-            fragment_count: 1,
-            address,
-            payload: payload.to_vec(),
-        }]);
+        return Ok(vec![encode_one(0, 1, payload)?]);
     }
     ensure!(
         header_len < max_datagram_size,
@@ -2459,18 +2499,11 @@ fn encode_udp_messages(
         fragment_count <= u8::MAX as usize,
         "Hysteria2 UDP packet requires too many fragments"
     );
-    let mut messages = Vec::with_capacity(fragment_count);
-    for (index, chunk) in payload.chunks(fragment_payload_len).enumerate() {
-        messages.push(UdpMessage {
-            session_id,
-            packet_id,
-            fragment_id: index as u8,
-            fragment_count: fragment_count as u8,
-            address: address.clone(),
-            payload: chunk.to_vec(),
-        });
-    }
-    Ok(messages)
+    payload
+        .chunks(fragment_payload_len)
+        .enumerate()
+        .map(|(index, chunk)| encode_one(index as u8, fragment_count as u8, chunk))
+        .collect()
 }
 
 fn encoded_udp_header_len(address: &str) -> Result<usize> {

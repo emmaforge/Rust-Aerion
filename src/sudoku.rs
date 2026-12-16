@@ -272,12 +272,12 @@ impl CredentialCache {
         self.entries
             .retain(|value, _| active.contains(value.as_str()));
         values
-            .into_iter()
+            .iter()
             .map(|value| {
-                if let Some(entry) = self.entries.get(&value) {
+                if let Some(entry) = self.entries.get(value) {
                     return Ok(entry.clone());
                 }
-                let seed = sudoku_key_seed(&value)?;
+                let seed = sudoku_key_seed(value)?;
                 let (up, down) = bases(&seed, None, &[])?;
                 let tables = options.tables(&seed)?;
                 let entry = Arc::new(Credential {
@@ -287,7 +287,7 @@ impl CredentialCache {
                     down,
                     tables,
                 });
-                self.entries.insert(value, entry.clone());
+                self.entries.insert(value.clone(), entry.clone());
                 Ok(entry)
             })
             .collect()
@@ -607,7 +607,7 @@ pub async fn run_sudoku_server_listener_with_core(
         };
         tokio::spawn(async move {
             let result=async {
-                let transport_keys = if options.http_mask { core.known_credentials() } else { Vec::new() };
+                let transport_keys = if options.http_mask { core.known_credentials() } else { Arc::from([]) };
                 let mut stream=tokio::time::timeout(Duration::from_secs(5),transport::server(stream,&options,&transport_keys)).await??;
                 let (mut receiver,sender,session)=tokio::time::timeout(Duration::from_secs(5),server_handshake(&mut stream,&options,&core,peer,&replays,credentials)).await??;
                 let (kind,payload)=tokio::select! {

@@ -554,7 +554,7 @@ async fn relay_tcp_counted(
     let (mut local_reader, mut local_writer) = local.into_split();
     let uplink_session = session.clone();
     let uplink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         loop {
             let read = local_reader
                 .read(&mut buffer)

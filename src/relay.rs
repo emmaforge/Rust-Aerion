@@ -1,6 +1,82 @@
 use crate::core::CoreSession;
 use anyhow::{Context, Result};
+use std::sync::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Relay buffers start small and grow only when a direction actually
+/// fills them: most connections are idle or trickling, so a fixed
+/// 32 KiB per direction (64 KiB/connection) wastes memory at scale.
+/// Bulk transfers grow to the full size after the first full read,
+/// keeping throughput unchanged. Returned buffers are pooled (capped)
+/// to avoid alloc/free churn fragmenting the allocator arenas.
+const RELAY_BUFFER_INITIAL: usize = 8 * 1024;
+const RELAY_BUFFER_MAX: usize = 32 * 1024;
+const RELAY_BUFFER_POOL_CAP: usize = 64;
+
+static RELAY_BUFFER_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+pub(crate) struct RelayBuffer(Vec<u8>);
+
+impl RelayBuffer {
+    fn acquire() -> Self {
+        Self::acquire_sized(RELAY_BUFFER_INITIAL)
+    }
+
+    /// Pooled fixed-size buffer for protocol pumps whose chunk size
+    /// is part of their framing behaviour (VMess/Vision): same
+    /// alloc/free churn saving as the relay, without the adaptive
+    /// resize changing frame sizes.
+    pub(crate) fn acquire_sized(size: usize) -> Self {
+        let pooled = RELAY_BUFFER_POOL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop();
+        match pooled {
+            Some(mut buffer) => {
+                buffer.resize(size, 0);
+                Self(buffer)
+            }
+            None => Self(vec![0u8; size]),
+        }
+    }
+
+    /// Grow after a completely full read; no-op at max size.
+    fn grow_if_full(&mut self, read: usize) {
+        if read == self.0.len() && self.0.len() < RELAY_BUFFER_MAX {
+            let next = (self.0.len() * 2).min(RELAY_BUFFER_MAX);
+            self.0.resize(next, 0);
+        }
+    }
+}
+
+impl std::ops::Deref for RelayBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RelayBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for RelayBuffer {
+    fn drop(&mut self) {
+        let buffer = std::mem::take(&mut self.0);
+        if buffer.capacity() > RELAY_BUFFER_MAX {
+            return;
+        }
+        let mut pool = RELAY_BUFFER_POOL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool.len() < RELAY_BUFFER_POOL_CAP {
+            pool.push(buffer);
+        }
+    }
+}
 
 pub async fn relay_bidirectional_counted<A, B>(
     left: &mut A,
@@ -94,10 +170,10 @@ where
 {
     let uplink_session = session.clone();
     let uplink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = RelayBuffer::acquire();
         loop {
             let read = left_reader
-                .read(&mut buffer)
+                .read(&mut buffer.0)
                 .await
                 .with_context(|| format!("read {label} uplink"))?;
             if read == 0 {
@@ -107,20 +183,21 @@ where
                 return Ok::<(), anyhow::Error>(());
             }
             uplink_session.record_upload(read).await?;
-            write_counted(&mut right_writer, &buffer[..read], &uplink_session, true)
+            write_counted(&mut right_writer, &buffer.0[..read], &uplink_session, true)
                 .await
                 .with_context(|| format!("write {label} uplink"))?;
             right_writer
                 .flush()
                 .await
                 .with_context(|| format!("flush {label} uplink"))?;
+            buffer.grow_if_full(read);
         }
     };
     let downlink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = RelayBuffer::acquire();
         loop {
             let read = right_reader
-                .read(&mut buffer)
+                .read(&mut buffer.0)
                 .await
                 .with_context(|| format!("read {label} downlink"))?;
             if read == 0 {
@@ -130,13 +207,14 @@ where
                 return Ok::<(), anyhow::Error>(());
             }
             session.record_download(read).await?;
-            write_counted(&mut left_writer, &buffer[..read], &session, false)
+            write_counted(&mut left_writer, &buffer.0[..read], &session, false)
                 .await
                 .with_context(|| format!("write {label} downlink"))?;
             left_writer
                 .flush()
                 .await
                 .with_context(|| format!("flush {label} downlink"))?;
+            buffer.grow_if_full(read);
         }
     };
     let forwarding = async {

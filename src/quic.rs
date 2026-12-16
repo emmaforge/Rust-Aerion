@@ -30,15 +30,36 @@ pub(crate) fn transport_config_with_idle_timeout(
     let idle_timeout = quinn::IdleTimeout::try_from(timeout).context(context.to_string())?;
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(idle_timeout));
-    // Pin datagrams to the QUIC minimum MTU and disable MTU
-    // discovery probing: on paths that drop fragmented or
-    // oversized UDP (mobile hotspots, some VPS virtio/GSO setups)
-    // a larger handshake flight silently never reaches the
-    // client, which then never answers and the handshake dies
-    // as an idle TimedOut. 1200 is what quic-go clients start
-    // with, so interop is unaffected.
+    // Start datagrams at the QUIC minimum MTU: on paths that drop
+    // fragmented or oversized UDP (mobile hotspots, some VPS
+    // virtio/GSO setups) a larger handshake flight silently never
+    // reaches the client, which then never answers and the
+    // handshake dies as an idle TimedOut. 1200 is what quic-go
+    // clients start with, so interop is unaffected.
     transport.initial_mtu(1200);
-    transport.mtu_discovery_config(None);
+    // After the handshake, DPLPMTUD probing may grow datagrams up
+    // to 1400 (safe under PPPoE/VPN encapsulation): probes are
+    // padded ACK-eliciting packets, so a black-holed path simply
+    // never confirms a larger MTU and stays at 1200 instead of
+    // breaking the connection. Larger datagrams cut per-packet
+    // overhead ~14% on bulk Hy2/TUIC transfers.
+    // Kill switch for paths where probing misbehaves in the
+    // field: AERION_QUIC_MTU_DISCOVERY=0 pins datagrams at 1200.
+    static MTU_DISCOVERY_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *MTU_DISCOVERY_ENABLED.get_or_init(|| {
+        std::env::var("AERION_QUIC_MTU_DISCOVERY")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    });
+    if enabled {
+        let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
+        // 1400 leaves room for salamander's 8-byte salt and
+        // PPPoE/VPN encapsulation under a 1500 path MTU.
+        mtu_discovery.upper_bound(1400);
+        transport.mtu_discovery_config(Some(mtu_discovery));
+    } else {
+        transport.mtu_discovery_config(None);
+    }
     Ok(transport)
 }
 

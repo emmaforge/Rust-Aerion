@@ -1,6 +1,7 @@
 use crate::protocol::ProxyTarget;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::net::{IpAddr, SocketAddr};
@@ -113,6 +114,15 @@ impl HeadlessRule {
     }
 }
 
+impl HeadlessRule {
+    fn uses_domain(&self) -> bool {
+        match self {
+            Self::Default(rule) => !rule.domains.is_empty() || !rule.domain_sets.is_empty(),
+            Self::Logical { rules, .. } => rules.iter().any(Self::uses_domain),
+        }
+    }
+}
+
 impl HeadlessDefaultRule {
     pub fn matches(&self, input: &MatchInput<'_>) -> bool {
         let matched = self.matches_conditions(input);
@@ -138,7 +148,7 @@ impl HeadlessDefaultRule {
             let Some(domain) = input.domain else {
                 return false;
             };
-            let domain = normalize_domain(domain);
+            let domain = normalize_domain_cow(domain);
             if !self.domains.iter().any(|m| m.matches(&domain))
                 && !self.domain_sets.iter().any(|s| s.matches_domain(&domain))
             {
@@ -244,15 +254,34 @@ impl RouteTable {
         network: RouteNetwork,
         context: &RouteContext,
     ) -> Result<RouteDecision> {
+        // Normalize the effective domain once per decision, not
+        // once per rule evaluated (this runs per UDP packet).
+        // Cow: already-normalized domains (the common case, and
+        // sniffed domains are lowercased at the source) borrow.
+        let needs_domain = self.rules.iter().any(|rule| rule.uses_domain());
+        let effective_domain: Option<Cow<'_, str>> = if needs_domain {
+            match target {
+                ProxyTarget::Domain(host, _) => Some(normalize_domain_cow(host)),
+                ProxyTarget::Ip(_) => context.sniffed_domain.as_deref().map(normalize_domain_cow),
+            }
+        } else {
+            None
+        };
         self.rules
             .iter()
-            .find_map(
-                |rule| match rule.try_matches_with_context(self, target, network, context) {
+            .find_map(|rule| {
+                match rule.try_matches_with_context(
+                    self,
+                    target,
+                    network,
+                    context,
+                    effective_domain.as_deref(),
+                ) {
                     Ok(true) => Some(Ok(rule.action.clone())),
                     Ok(false) => None,
                     Err(error) => Some(Err(error)),
-                },
-            )
+                }
+            })
             .unwrap_or_else(|| Ok(self.default.clone()))
     }
 
@@ -263,10 +292,7 @@ impl RouteTable {
     pub fn needs_sniff(&self, target: &ProxyTarget) -> bool {
         self.rules.iter().any(|rule| {
             !rule.protocols.is_empty()
-                || (matches!(target, ProxyTarget::Ip(_))
-                    && (!rule.domains.is_empty()
-                        || !rule.geosite_sets.is_empty()
-                        || !rule.rule_sets.is_empty()))
+                || (matches!(target, ProxyTarget::Ip(_)) && rule.uses_domain())
         })
     }
 
@@ -399,13 +425,34 @@ impl RouteRule {
             .expect("route rule match failed")
     }
 
+    /// Whether any condition of this rule reads the effective
+    /// domain (directly, via geosite, or via a rule-set).
+    fn uses_domain(&self) -> bool {
+        !self.domains.is_empty()
+            || !self.geosite_sets.is_empty()
+            || self
+                .rule_sets
+                .iter()
+                .any(|set| set.iter().any(HeadlessRule::uses_domain))
+    }
+
     fn try_matches(
         &self,
         table: &RouteTable,
         target: &ProxyTarget,
         network: RouteNetwork,
     ) -> Result<bool> {
-        self.try_matches_with_context(table, target, network, &RouteContext::default())
+        let effective_domain = match target {
+            ProxyTarget::Domain(host, _) => Some(normalize_domain_cow(host)),
+            ProxyTarget::Ip(_) => None,
+        };
+        self.try_matches_with_context(
+            table,
+            target,
+            network,
+            &RouteContext::default(),
+            effective_domain.as_deref(),
+        )
     }
 
     fn try_matches_with_context(
@@ -414,8 +461,9 @@ impl RouteRule {
         target: &ProxyTarget,
         network: RouteNetwork,
         context: &RouteContext,
+        effective_domain: Option<&str>,
     ) -> Result<bool> {
-        let matched = self.matches_conditions(table, target, network, context)?;
+        let matched = self.matches_conditions(table, target, network, context, effective_domain)?;
         Ok(matched != self.invert)
     }
 
@@ -425,6 +473,7 @@ impl RouteRule {
         target: &ProxyTarget,
         network: RouteNetwork,
         context: &RouteContext,
+        effective_domain: Option<&str>,
     ) -> Result<bool> {
         if !self.networks.is_empty() && !self.networks.contains(&network) {
             return Ok(false);
@@ -478,15 +527,10 @@ impl RouteRule {
             }
         }
 
-        // Effective domain: the destination domain, or the sniffed
-        // SNI/Host when the client addressed a bare IP.
-        let effective_domain: Option<String> = match target {
-            ProxyTarget::Domain(host, _) => Some(normalize_domain(host)),
-            ProxyTarget::Ip(_) => context.sniffed_domain.as_deref().map(normalize_domain),
-        };
-
+        // Effective domain (destination, or sniffed SNI/Host for a
+        // bare IP) is normalized once by the caller.
         if !self.domains.is_empty() || !self.geosite_sets.is_empty() {
-            let Some(host) = effective_domain.as_deref() else {
+            let Some(host) = effective_domain else {
                 return Ok(false);
             };
             let mut matched = self.domains.iter().any(|matcher| matcher.matches(host));
@@ -530,7 +574,7 @@ impl RouteRule {
 
         if !self.rule_sets.is_empty() {
             let input = MatchInput {
-                domain: effective_domain.as_deref(),
+                domain: effective_domain,
                 ip: match target {
                     ProxyTarget::Ip(addr) => Some(addr.ip()),
                     ProxyTarget::Domain(_, _) => None,
@@ -740,7 +784,9 @@ impl DomainMatcher {
     pub fn matches(&self, domain: &str) -> bool {
         match self {
             Self::Exact(expected) => domain == expected,
-            Self::Suffix(suffix) => domain == suffix || domain.ends_with(&format!(".{suffix}")),
+            Self::Suffix(suffix) => domain
+                .strip_suffix(suffix.as_str())
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.')),
             Self::Keyword(keyword) => domain.contains(keyword),
             Self::Dotless(keyword) => !domain.contains('.') && domain.contains(keyword),
             Self::Regex(regex) => regex.is_match(domain),
@@ -842,7 +888,19 @@ impl PortRange {
 }
 
 pub fn normalize_domain(domain: &str) -> String {
-    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+    normalize_domain_cow(domain).into_owned()
+}
+
+/// Borrowing form of [`normalize_domain`]: trim and trailing-dot
+/// stripping are slices, and only an ASCII uppercase letter forces
+/// an allocation.
+pub fn normalize_domain_cow(domain: &str) -> Cow<'_, str> {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }
 
 pub fn route_set_name(name: &str) -> String {

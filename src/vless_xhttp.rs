@@ -1221,12 +1221,12 @@ impl SessionTable {
 }
 
 async fn downlink_pump(session: Arc<Session>, mut reader: ReadHalf<DuplexStream>) {
-    let mut buffer = vec![0u8; 32 * 1024];
+    let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
     loop {
         match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let data = buffer[..n].to_vec();
+                let mut data = Some(buffer[..n].to_vec());
                 // Wait for the download leg to attach (bounded by
                 // the duplex pipe capacity upstream).
                 loop {
@@ -1240,7 +1240,10 @@ async fn downlink_pump(session: Arc<Session>, mut reader: ReadHalf<DuplexStream>
                         .clone();
                     match tx {
                         Some(tx) => {
-                            if tx.send(DownlinkMsg::Data(data.clone())).await.is_ok() {
+                            // Send failure closes the session, so move
+                            // instead of cloning every chunk.
+                            let chunk = data.take().expect("downlink chunk present");
+                            if tx.send(DownlinkMsg::Data(chunk)).await.is_ok() {
                                 break;
                             }
                             // Download leg went away mid-send.
@@ -1947,20 +1950,23 @@ async fn stream_up_upload(
     // background; its close is the server's rotation signal.
     let leg_closed = Arc::new(AtomicBool::new(false));
     let mut drain_task = spawn_upload_response_drain(leg_reader, leg_closed.clone());
-    let mut pending: Vec<u8> = Vec::new();
     loop {
         shared.wake_writer();
         let event = write_rx.recv().await;
         match event {
             Some(SplitWrite::Data(data)) => {
-                pending.extend_from_slice(&data);
-                // Flush in bounded chunks; keep small writes
-                // coalesced only within one event.
-                let mut framed = Vec::with_capacity(pending.len() + 16);
-                append_chunk(&mut framed, &pending);
-                pending.clear();
+                // One chunk per write event, framed vectored
+                // (header/data/CRLF) instead of copying the payload
+                // through pending+framed buffers.
+                let mut header = [0u8; 24];
+                let header_len = chunk_header(data.len(), &mut header);
                 if leg_closed.load(Ordering::Relaxed)
-                    || leg_writer.write_all(&framed).await.is_err()
+                    || crate::io_util::write_parts(
+                        &mut leg_writer,
+                        &[&header[..header_len], &data, b"\r\n"],
+                    )
+                    .await
+                    .is_err()
                     || leg_writer.flush().await.is_err()
                 {
                     // Rotation (or a dead leg): reopen and resend
@@ -1975,10 +1981,12 @@ async fn stream_up_upload(
                     leg_writer = writer;
                     leg_closed.store(false, Ordering::Relaxed);
                     drain_task = spawn_upload_response_drain(leg_reader, leg_closed.clone());
-                    leg_writer
-                        .write_all(&framed)
-                        .await
-                        .context("write XHTTP stream-up chunk after rotation")?;
+                    crate::io_util::write_parts(
+                        &mut leg_writer,
+                        &[&header[..header_len], &data, b"\r\n"],
+                    )
+                    .await
+                    .context("write XHTTP stream-up chunk after rotation")?;
                     leg_writer
                         .flush()
                         .await
@@ -2050,7 +2058,14 @@ async fn packet_up_upload(
             }
         };
         match event {
-            Some(SplitWrite::Data(data)) => buffer.extend_from_slice(&data),
+            Some(SplitWrite::Data(data)) => {
+                if buffer.is_empty() {
+                    // Move instead of copying the first chunk.
+                    buffer = data;
+                } else {
+                    buffer.extend_from_slice(&data);
+                }
+            }
             Some(SplitWrite::Flush) => flush = true,
             Some(SplitWrite::Fin) => fin = true,
             None if !flush => fin = true,
@@ -2058,7 +2073,16 @@ async fn packet_up_upload(
         }
         while buffer.len() >= max_post || ((fin || flush) && !buffer.is_empty()) {
             let take = buffer.len().min(max_post);
-            let packet: Vec<u8> = buffer.drain(..take).collect();
+            let packet: Vec<u8> = if take == buffer.len() {
+                std::mem::take(&mut buffer)
+            } else if take * 2 >= buffer.len() {
+                // Packet is the larger half: split_off copies only
+                // the smaller remainder.
+                let remainder = buffer.split_off(take);
+                std::mem::replace(&mut buffer, remainder)
+            } else {
+                buffer.drain(..take).collect()
+            };
             let permit = semaphore
                 .clone()
                 .acquire_owned()
@@ -2513,8 +2537,37 @@ fn reject_head(options: &XhttpOptions, status: u16) -> String {
     head
 }
 
+/// Chunk-size header (`<hex>\r\n`) into a stack buffer; returns
+/// the written length. Avoids a `format!` allocation per chunk.
+fn chunk_header(len: usize, out: &mut [u8; 24]) -> usize {
+    let mut digits = [0u8; 16];
+    let mut value = len;
+    let mut count = 0;
+    loop {
+        let digit = (value & 0xf) as u8;
+        digits[count] = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'A' + digit - 10
+        };
+        count += 1;
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in 0..count {
+        out[index] = digits[count - 1 - index];
+    }
+    out[count] = b'\r';
+    out[count + 1] = b'\n';
+    count + 2
+}
+
 fn append_chunk(output: &mut Vec<u8>, payload: &[u8]) {
-    output.extend_from_slice(format!("{:X}\r\n", payload.len()).as_bytes());
+    let mut header = [0u8; 24];
+    let header_len = chunk_header(payload.len(), &mut header);
+    output.extend_from_slice(&header[..header_len]);
     output.extend_from_slice(payload);
     output.extend_from_slice(b"\r\n");
 }
@@ -2909,7 +2962,7 @@ where
                 }
             }
         }
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         while remaining > 0 {
             let take = remaining.min(buffer.len());
             tokio::time::timeout(BODY_IDLE_TIMEOUT, reader.read_exact(&mut buffer[..take]))
@@ -2932,7 +2985,7 @@ async fn pump_length_body<R>(reader: &mut R, session: &Session, mut remaining: u
 where
     R: AsyncRead + Unpin,
 {
-    let mut buffer = vec![0u8; 32 * 1024];
+    let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
     while remaining > 0 {
         let take = remaining.min(buffer.len());
         tokio::time::timeout(BODY_IDLE_TIMEOUT, reader.read_exact(&mut buffer[..take]))
@@ -3292,7 +3345,7 @@ where
                             };
                             let mut sender = sender;
                             let download = async {
-                                let mut buffer = vec![0u8; 32 * 1024];
+                                let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
                                 loop {
                                     match session_read.read(&mut buffer).await {
                                         Ok(0) | Err(_) => break,

@@ -215,6 +215,111 @@ pub fn configure_udp_socket_buffers(socket: &Socket) {
     }
 }
 
+/// Set Don't-Fragment on a UDP socket so QUIC DPLPMTUD probes
+/// measure the real path MTU instead of being IP-fragmented and
+/// ACKed at an inflated size. Returns true only when DF is
+/// actually in effect; callers report `may_fragment() = !result`
+/// to quinn, which disables MTU discovery when fragmentation is
+/// possible. Linux only for now; other platforms return false
+/// (discovery stays off there, the pre-existing behaviour).
+pub fn set_udp_dont_fragment(socket: &std::net::UdpSocket) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = socket.as_raw_fd();
+        let is_v6 = socket
+            .local_addr()
+            .map(|addr| addr.is_ipv6())
+            .unwrap_or(false);
+        // SAFETY: fd is a live UDP socket owned by `socket`;
+        // setsockopt with a 4-byte int option value.
+        unsafe {
+            // IP_PMTUDISC_PROBE (like quinn-udp), not DO: DF is
+            // set, but the kernel's cached PMTU guess is ignored
+            // so probes measure the real path instead of failing
+            // locally against a stale ICMP PTB value.
+            let value: libc::c_int = 3; // IP_PMTUDISC_PROBE
+            let v4_ok = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                10, // IP_MTU_DISCOVER
+                &value as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0;
+            if !is_v6 {
+                return v4_ok;
+            }
+            let one: libc::c_int = 1;
+            let v6_frag_ok = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                62, // IPV6_DONTFRAG
+                &one as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0;
+            let probe: libc::c_int = 3; // IPV6_PMTUDISC_PROBE
+            let v6_probe_ok = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                23, // IPV6_MTU_DISCOVER
+                &probe as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0;
+            let v6_ok = v6_frag_ok && v6_probe_ok;
+            // Dual-stack socket: v4-mapped destinations use the v4
+            // option, native v6 the v6 one; require both so no
+            // destination class can fragment.
+            v4_ok && v6_ok
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        false
+    }
+}
+
+/// True for EMSGSIZE send failures. With DF set, an MTU probe
+/// larger than the path MTU fails locally with EMSGSIZE instead
+/// of being dropped on the wire; quinn-udp swallows that as a
+/// successful send (the probe simply never gets ACKed and the
+/// MTU stays put), and custom AsyncUdpSocket impls must do the
+/// same or the error propagates and kills the connection.
+pub fn is_message_too_large(error: &std::io::Error) -> bool {
+    // EMSGSIZE raw codes (libc is only a linux/ios dependency):
+    // linux/android 90, apple 40, windows WSAEMSGSIZE 10040.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        error.raw_os_error() == Some(90)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos"
+    ))]
+    {
+        error.raw_os_error() == Some(40)
+    }
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(10040)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        windows
+    )))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 pub fn protect_socket_fd(fd: i32) -> Result<()> {
     let protector = SOCKET_PROTECTOR
         .read()

@@ -30,14 +30,26 @@ pub(crate) async fn write_frame_parts<W: AsyncWrite + Unpin>(
     header: &[u8],
     payload: &[u8],
 ) -> io::Result<()> {
+    write_parts(writer, &[header, payload]).await
+}
+
+/// Write several parts as one frame: vectored when the writer
+/// supports it (zero copy), otherwise coalesced into a single
+/// buffer so record/mux writers do not encode each part as a
+/// separate record.
+pub(crate) async fn write_parts<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    parts: &[&[u8]],
+) -> io::Result<()> {
     if writer.is_write_vectored() {
-        write_all_vectored(writer, &mut [IoSlice::new(header), IoSlice::new(payload)]).await
+        let mut slices: Vec<IoSlice<'_>> = parts.iter().map(|part| IoSlice::new(part)).collect();
+        write_all_vectored(writer, &mut slices).await
     } else {
-        // Record/mux writers may encode each scalar write as a separate record.
-        // Keep their header and payload together, as before the extraction.
-        let mut frame = Vec::with_capacity(header.len() + payload.len());
-        frame.extend_from_slice(header);
-        frame.extend_from_slice(payload);
+        let total: usize = parts.iter().map(|part| part.len()).sum();
+        let mut frame = Vec::with_capacity(total);
+        for part in parts {
+            frame.extend_from_slice(part);
+        }
         writer.write_all(&frame).await
     }
 }

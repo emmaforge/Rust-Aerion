@@ -224,3 +224,74 @@ fn shared_route_table_reflects_replacement() {
         RouteDecision::Block
     );
 }
+
+#[test]
+fn normalize_domain_cow_borrows_when_already_normalized() {
+    assert!(matches!(
+        normalize_domain_cow("api.example.com"),
+        Cow::Borrowed("api.example.com")
+    ));
+    assert!(matches!(
+        normalize_domain_cow(" api.example.com. "),
+        Cow::Borrowed("api.example.com")
+    ));
+    assert_eq!(normalize_domain_cow("API.Example.COM."), "api.example.com");
+    assert_eq!(normalize_domain("API.Example.COM."), "api.example.com");
+}
+
+#[test]
+fn decide_normalizes_uppercase_target_once_for_all_rules() {
+    let mut first = RouteRule::new(RouteDecision::Proxy("proxy".to_string()));
+    first.domains.push(DomainMatcher::suffix("other.test"));
+    let mut second = RouteRule::new(RouteDecision::Direct);
+    second.domains.push(DomainMatcher::suffix("example.com"));
+    let table = RouteTable {
+        rules: vec![first, second],
+        default: RouteDecision::Block,
+        ..RouteTable::default()
+    };
+    assert_eq!(
+        table.decide(
+            &ProxyTarget::Domain("API.EXAMPLE.COM.".to_string(), 443),
+            RouteNetwork::Udp
+        ),
+        RouteDecision::Direct
+    );
+}
+
+#[test]
+fn needs_sniff_only_when_a_rule_can_read_sniffed_metadata() {
+    let ip_target = ProxyTarget::Ip("203.0.113.7:443".parse::<SocketAddr>().unwrap());
+    // IP-only rule-set: sniffed domain/protocol are never read.
+    let mut ip_rule = RouteRule::new(RouteDecision::Block);
+    ip_rule
+        .rule_sets
+        .push(Arc::new(vec![HeadlessRule::Default(Box::new(
+            HeadlessDefaultRule {
+                ip_cidrs: vec![IpCidr::parse("203.0.113.0/24").unwrap()],
+                ..HeadlessDefaultRule::default()
+            },
+        ))]));
+    let table = RouteTable {
+        rules: vec![ip_rule],
+        ..RouteTable::default()
+    };
+    assert!(!table.needs_sniff(&ip_target));
+
+    // Domain rule-set against a bare IP: SNI recovery is needed.
+    let mut domain_rule = RouteRule::new(RouteDecision::Block);
+    domain_rule
+        .rule_sets
+        .push(Arc::new(vec![HeadlessRule::Default(Box::new(
+            HeadlessDefaultRule {
+                domains: vec![DomainMatcher::suffix("example.com")],
+                ..HeadlessDefaultRule::default()
+            },
+        ))]));
+    let table = RouteTable {
+        rules: vec![domain_rule],
+        ..RouteTable::default()
+    };
+    assert!(table.needs_sniff(&ip_target));
+    assert!(!table.needs_sniff(&ProxyTarget::Domain("example.com".to_string(), 443)));
+}

@@ -463,3 +463,29 @@ async fn rotation_cancels_only_old_credential_sessions() -> Result<()> {
     assert!(!new.is_cancelled());
     Ok(())
 }
+
+#[tokio::test]
+async fn quota_hot_update_add_lower_and_remove() -> Result<()> {
+    // Unlimited -> quota -> lowered quota -> removed, all on the
+    // live session: the atomic quota mirror must track each
+    // replacement (a stale mirror would keep charging under the
+    // old quota or reject after removal).
+    let core = ProxyCore::new(vec![CoreUser::password("u1", "secret")])?;
+    let session = core.authenticate("secret").await?;
+    session.record_upload(50).await?;
+
+    let mut user = CoreUser::password("u1", "secret");
+    user.quota_bytes = Some(60);
+    core.replace_users(vec![user])?;
+    session.record_upload(10).await?;
+    assert!(session.record_upload(1).await.is_err());
+
+    // Removing the quota re-admits the same session immediately.
+    core.replace_users(vec![CoreUser::password("u1", "secret")])?;
+    let session = core.authenticate("secret").await?;
+    session.record_upload(1_000).await?;
+    let stats = core.snapshot().await;
+    assert_eq!(stats[0].upload_bytes, 1_060);
+    assert_eq!(stats[0].quota_bytes, None);
+    Ok(())
+}

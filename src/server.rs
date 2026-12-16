@@ -488,7 +488,7 @@ async fn run_tcp_stream(
         let result = tokio::select! {
             _ = downlink_connection_abort.cancelled() => Ok(()),
             result = async {
-            let mut buffer = vec![0u8; 32 * 1024];
+            let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
             loop {
                 let read = tokio::select! {
                     _ = downlink_abort.cancelled() => return Ok::<(), anyhow::Error>(()),

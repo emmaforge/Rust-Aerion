@@ -18,7 +18,7 @@ use crate::routing::{
     DomainMatcher, HeadlessRule, IpCidr, PRIVATE_BLOCK_CIDRS, PortRange, RouteContext,
     RouteDecision, RouteNetwork, RouteRule, RouteTable,
 };
-use crate::sniff::{SniffOutcome, sniff_tcp, sniff_udp};
+use crate::sniff::{SniffOutcome, SniffResult, sniff_tcp, sniff_udp};
 use crate::socket_protect;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashMap};
@@ -88,11 +88,17 @@ impl ServerRouter {
             return false;
         }
         let ip = crate::srs::canonical_ip(addr.ip());
-        PRIVATE_BLOCK_CIDRS.iter().any(|cidr| {
-            IpCidr::parse(cidr)
-                .map(|cidr| cidr.contains(ip))
-                .unwrap_or(false)
-        })
+        // Parsed once: this runs per UDP packet / TCP dial.
+        static PARSED: std::sync::OnceLock<Vec<IpCidr>> = std::sync::OnceLock::new();
+        PARSED
+            .get_or_init(|| {
+                PRIVATE_BLOCK_CIDRS
+                    .iter()
+                    .filter_map(|cidr| IpCidr::parse(cidr).ok())
+                    .collect()
+            })
+            .iter()
+            .any(|cidr| cidr.contains(ip))
     }
 
     pub fn with_sniff_timeout(mut self, timeout: Duration) -> Self {
@@ -287,7 +293,13 @@ impl ServerRouter {
         source: Option<SocketAddr>,
         payload: &[u8],
     ) -> Result<UdpDecision> {
-        let sniffed = sniff_udp(payload);
+        // Per-packet gate: sniffing (DHT scans, DNS label parsing)
+        // only runs when a rule can actually read the result.
+        let sniffed = if self.needs_sniff(target) {
+            sniff_udp(payload)
+        } else {
+            SniffResult::default()
+        };
         let context = RouteContext {
             source,
             sniffed_protocol: sniffed.protocol.map(str::to_string),
@@ -357,7 +369,11 @@ pub async fn dial_tcp_routed_prefix(
 ) -> Result<BoxedStream> {
     match session.server_router() {
         Some(router) => {
-            let (_, sniffed) = sniff_tcp(prefix);
+            let sniffed = if router.needs_sniff(target) {
+                sniff_tcp(prefix).1
+            } else {
+                SniffResult::default()
+            };
             let context = RouteContext {
                 source: session.source(),
                 sniffed_protocol: sniffed.protocol.map(str::to_string),
@@ -382,7 +398,11 @@ pub async fn dial_tcp_routed_core(
 ) -> Result<BoxedStream> {
     match core.server_router() {
         Some(router) => {
-            let (_, sniffed) = sniff_tcp(prefix);
+            let sniffed = if router.needs_sniff(target) {
+                sniff_tcp(prefix).1
+            } else {
+                SniffResult::default()
+            };
             let context = RouteContext {
                 source,
                 sniffed_protocol: sniffed.protocol.map(str::to_string),
@@ -531,6 +551,10 @@ pub struct RoutedUdpSocket {
     /// destinations are not re-resolved per packet (the mux UDP
     /// handler cached this before; keep the behavior centrally).
     resolve_cache: StdMutex<HashMap<String, (SocketAddr, std::time::Instant)>>,
+    /// Reused 64 KiB receive scratch (recv_tagged is serialised
+    /// by the replies lock): was a fresh zero-filled allocation
+    /// per reply packet.
+    recv_buffer: Mutex<Vec<u8>>,
 }
 
 const UDP_RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -548,6 +572,7 @@ impl RoutedUdpSocket {
             replies: Mutex::new(replies),
             pumps: StdMutex::new(Vec::new()),
             resolve_cache: StdMutex::new(HashMap::new()),
+            recv_buffer: Mutex::new(vec![0u8; u16::MAX as usize]),
         }
     }
 
@@ -747,7 +772,7 @@ impl RoutedUdpSocket {
     /// address, for handlers that filter replies by destination).
     pub async fn recv_tagged(&self) -> Result<(ProxyTarget, Vec<u8>, bool)> {
         let mut replies = self.replies.lock().await;
-        let mut buffer = vec![0u8; u16::MAX as usize];
+        let mut buffer = self.recv_buffer.lock().await;
         tokio::select! {
             received = self.direct.recv_from(&mut buffer) => {
                 let (read, source) = received.context("receive UDP response")?;

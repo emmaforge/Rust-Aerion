@@ -16,7 +16,7 @@
 
 use crate::routing::{
     DomainMatcher, DomainSetMatcher, HeadlessDefaultRule, HeadlessRule, IpCidr, IpSetMatcher,
-    PortRange, RouteNetwork, normalize_domain,
+    PortRange, RouteNetwork, normalize_domain_cow,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::io::Read;
@@ -603,7 +603,7 @@ impl DomainTrieMatcher {
 
 impl DomainSetMatcher for DomainTrieMatcher {
     fn matches_domain(&self, domain: &str) -> bool {
-        self.has(&reverse_domain(&normalize_domain(domain)))
+        self.has(&reverse_domain(&normalize_domain_cow(domain)))
     }
 }
 
@@ -713,7 +713,7 @@ impl AdGuardTrieMatcher {
 
 impl DomainSetMatcher for AdGuardTrieMatcher {
     fn matches_domain(&self, domain: &str) -> bool {
-        let key = reverse_domain(&normalize_domain(domain));
+        let key = reverse_domain(&normalize_domain_cow(domain));
         if self.has(&key, 0, 0, 0) {
             return true;
         }

@@ -71,6 +71,10 @@ impl ByteRateLimiter {
         bucket.last_refill = Instant::now();
     }
 
+    pub(super) fn is_enabled(&self) -> bool {
+        self.bytes_per_second.load(Ordering::Relaxed) > 0
+    }
+
     pub(super) async fn wait(&self, bytes: u64, control: &SessionControl) -> Result<()> {
         let rate = self.bytes_per_second.load(Ordering::Relaxed);
         if bytes == 0 || rate == 0 {

@@ -594,7 +594,7 @@ async fn run_shadowsocks_udp_server(runtime: ShadowsocksServerRuntime) -> Result
                 relay_shadowsocks_udp_packet(proxy, peer, target, control, payload, session, nat)
                     .await
             {
-                tracing::warn!("Shadowsocks UDP packet from {peer} failed: {error:?}");
+                tracing::debug!("Shadowsocks UDP packet from {peer} failed: {error:?}");
             }
         });
     }
@@ -934,7 +934,7 @@ async fn handle_shadowsocks_uot_associate(
         async move {
             let request = uot::legacy_associate_request();
             let mut pending = Vec::new();
-            let mut buffer = vec![0u8; 32 * 1024];
+            let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
             loop {
                 while let Some((source, payload, _)) =
                     uot::take_stream_packet(&request, &mut pending)?
@@ -1018,7 +1018,7 @@ where
         let request = request;
         let uplink_session = session.clone();
         async move {
-            let mut buffer = vec![0u8; 32 * 1024];
+            let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
             loop {
                 while let Some((destination, payload, connected)) =
                     uot::take_stream_packet(&request, &mut pending)?

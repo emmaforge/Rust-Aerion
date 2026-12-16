@@ -629,7 +629,7 @@ async fn run_client_datagram_dispatch(
             return;
         };
         if let Err(error) = handle_client_packet_bytes(&inner, &datagram).await {
-            tracing::warn!("invalid TUIC client datagram: {error:?}");
+            tracing::debug!("invalid TUIC client datagram: {error:?}");
         }
     }
 }
@@ -659,7 +659,7 @@ async fn run_client_uni_dispatch(
             }
             .await;
             if let Err(error) = result {
-                tracing::warn!("invalid TUIC client unidirectional command: {error:?}");
+                tracing::debug!("invalid TUIC client unidirectional command: {error:?}");
             }
         });
     }
@@ -820,7 +820,7 @@ async fn run_server_uni_loop(
             }
             .await;
             if let Err(error) = result {
-                tracing::warn!("TUIC server unidirectional command failed: {error:?}");
+                tracing::debug!("TUIC server unidirectional command failed: {error:?}");
             }
         });
     }
@@ -852,7 +852,7 @@ async fn run_server_datagram_loop(
         )
         .await
         {
-            tracing::warn!("TUIC server datagram command failed: {error:?}");
+            tracing::debug!("TUIC server datagram command failed: {error:?}");
         }
     }
 }

@@ -161,14 +161,10 @@ where
             ..
         } = &mut *self;
         while *pending_pos < pending_write.len() {
-            let written = if *pending_pos == 0 {
-                // Keep the bulk-write path's independent input buffer; only
-                // resumed partial writes borrow the remaining frame directly.
-                let packet = pending_write.to_vec();
-                ready!(Pin::new(&mut *writer).poll_write(cx, &packet))?
-            } else {
-                ready!(Pin::new(&mut *writer).poll_write(cx, &pending_write[*pending_pos..]))?
-            };
+            // AsyncWrite never retains the slice, so write the frame
+            // buffer directly instead of copying it per frame.
+            let written =
+                ready!(Pin::new(&mut *writer).poll_write(cx, &pending_write[*pending_pos..]))?;
             if written == 0 {
                 return Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
@@ -236,12 +232,10 @@ where
         }
         if self.pending_payload_len.is_none() {
             ready!(self.as_mut().poll_pending(cx))?;
-            self.pending_write = build_frame(
-                OPCODE_BINARY,
-                buf,
-                matches!(self.role, WebSocketRole::Client),
-            )
-            .map_err(std::io::Error::other)?;
+            self.pending_write.clear();
+            let masked = matches!(self.role, WebSocketRole::Client);
+            build_frame_into(&mut self.pending_write, OPCODE_BINARY, buf, masked)
+                .map_err(std::io::Error::other)?;
             self.pending_payload_len = Some(buf.len());
         }
         // A resumed poll completes the existing frame and acknowledges it once.
@@ -355,12 +349,18 @@ where
 }
 
 fn build_frame(opcode: u8, payload: &[u8], masked: bool) -> Result<Vec<u8>> {
+    let mut frame = Vec::with_capacity(payload.len() + 16);
+    build_frame_into(&mut frame, opcode, payload, masked)?;
+    Ok(frame)
+}
+
+fn build_frame_into(frame: &mut Vec<u8>, opcode: u8, payload: &[u8], masked: bool) -> Result<()> {
     ensure!(
         payload.len() <= MAX_WEBSOCKET_FRAME,
         "WebSocket payload length {} exceeds {MAX_WEBSOCKET_FRAME}",
         payload.len()
     );
-    let mut frame = Vec::with_capacity(payload.len() + 16);
+    frame.reserve(payload.len() + 16);
     frame.push(0x80 | opcode);
     let mask_bit = if masked { 0x80 } else { 0 };
     match payload.len() {
@@ -378,16 +378,15 @@ fn build_frame(opcode: u8, payload: &[u8], masked: bool) -> Result<Vec<u8>> {
         let mut mask = [0u8; 4];
         getrandom::fill(&mut mask).context("generate WebSocket mask")?;
         frame.extend_from_slice(&mask);
-        frame.extend(
-            payload
-                .iter()
-                .enumerate()
-                .map(|(index, byte)| byte ^ mask[index % 4]),
-        );
+        let start = frame.len();
+        frame.extend_from_slice(payload);
+        for (index, byte) in frame[start..].iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
     } else {
         frame.extend_from_slice(payload);
     }
-    Ok(frame)
+    Ok(())
 }
 
 fn websocket_key() -> Result<String> {

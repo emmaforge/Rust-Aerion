@@ -39,6 +39,10 @@ impl CoreEventBus {
     /// Deliver an event only when at least one subscriber is attached, building
     /// it lazily. On the per-chunk traffic hot path this avoids cloning the
     /// user id and locking the subscribers mutex when no one is listening.
+    pub(super) fn has_subscribers(&self) -> bool {
+        self.subscriber_count.load(Ordering::Relaxed) > 0
+    }
+
     pub(super) fn dispatch(&self, make: impl FnOnce() -> CoreEvent) {
         if self.subscriber_count.load(Ordering::Relaxed) == 0 {
             return;

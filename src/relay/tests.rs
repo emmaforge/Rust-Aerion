@@ -3,6 +3,24 @@ use crate::core::{CoreUser, ProxyCore};
 use tokio::io::{BufWriter, duplex};
 use tokio::time::{Duration, timeout};
 
+#[test]
+fn relay_buffer_starts_small_grows_to_max_and_pools() {
+    let mut buffer = RelayBuffer::acquire();
+    assert_eq!(buffer.0.len(), RELAY_BUFFER_INITIAL);
+    buffer.grow_if_full(RELAY_BUFFER_INITIAL - 1);
+    assert_eq!(buffer.0.len(), RELAY_BUFFER_INITIAL);
+    buffer.grow_if_full(RELAY_BUFFER_INITIAL);
+    assert_eq!(buffer.0.len(), RELAY_BUFFER_INITIAL * 2);
+    buffer.grow_if_full(RELAY_BUFFER_INITIAL * 2);
+    assert_eq!(buffer.0.len(), RELAY_BUFFER_MAX);
+    buffer.grow_if_full(RELAY_BUFFER_MAX);
+    assert_eq!(buffer.0.len(), RELAY_BUFFER_MAX);
+    drop(buffer);
+    // Pooled buffer is reused but reset to the initial size.
+    let reused = RelayBuffer::acquire();
+    assert_eq!(reused.0.len(), RELAY_BUFFER_INITIAL);
+}
+
 #[tokio::test]
 async fn revocation_closes_idle_relays() -> Result<()> {
     let core = ProxyCore::new(vec![CoreUser::password("user", "secret")])?;
