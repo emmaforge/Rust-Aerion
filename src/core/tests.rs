@@ -271,8 +271,7 @@ async fn ipv6_device_limit_collapses_to_slash64() -> Result<()> {
     let second = core
         .authenticate_from("secret", "[2001:db8:1:2:ffff::9]:1000".parse()?)
         .await?;
-    // Different /64: over the limit (lexicographically larger, so
-    // deterministic selection also rejects it).
+    // Different /64: a second v6 device, over the limit.
     assert!(
         core.authenticate_from("secret", "[2001:db8:1:3::1]:1000".parse()?)
             .await
@@ -283,6 +282,34 @@ async fn ipv6_device_limit_collapses_to_slash64() -> Result<()> {
     assert_eq!(stats[0].online_ip_list, vec!["2001:db8:1:2::".to_string()]);
     drop(first);
     drop(second);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dual_stack_device_counts_once_at_limit_one() -> Result<()> {
+    let mut user = CoreUser::password("u1", "secret");
+    user.max_online_ips = Some(1);
+    let core = ProxyCore::new(vec![user])?;
+    let v4 = core
+        .authenticate_from("secret", "198.51.100.7:1000".parse()?)
+        .await?;
+    // Same device's IPv6 side: admitted, still one device.
+    let v6 = core
+        .authenticate_from("secret", "[2001:db8:1:2::1]:1000".parse()?)
+        .await?;
+    // A second device on either stack exceeds the limit.
+    assert!(
+        core.authenticate_from("secret", "198.51.100.8:1000".parse()?)
+            .await
+            .is_err()
+    );
+    assert!(
+        core.authenticate_from("secret", "[2001:db8:3:4::1]:1000".parse()?)
+            .await
+            .is_err()
+    );
+    drop(v4);
+    drop(v6);
     Ok(())
 }
 
@@ -299,8 +326,8 @@ async fn global_devices_merge_stale_and_clear() -> Result<()> {
     let mut user = CoreUser::password("u1", "secret");
     user.max_online_ips = Some(2);
     let core = ProxyCore::new(vec![user])?;
-    // Two devices already online on other nodes (one reported as a
-    // full IPv6 address by an older node: normalized to /64).
+    // One dual-stack device already online on other nodes (v6
+    // reported as a full address by an older node: normalized /64).
     core.update_global_devices(HashMap::from([(
         "u1".to_string(),
         vec!["9.9.9.9".to_string(), "2001:db8:5:5::1234".to_string()],
@@ -312,14 +339,18 @@ async fn global_devices_merge_stale_and_clear() -> Result<()> {
     let known_v6 = core
         .authenticate_from("secret", "[2001:db8:5:5::9999]:1000".parse()?)
         .await?;
-    // Third distinct device over limit=2: merged set is
-    // {9.9.9.9, 2001:db8:5:5::}; a lexicographically larger
-    // candidate loses deterministic selection.
+    // Dual-stack pairing: {9.9.9.9, 2001:db8:5:5::} is ONE device,
+    // so a second v4 device fits limit=2 (paired count 2)...
+    let second = core
+        .authenticate_from("secret", "9.9.9.99:1000".parse()?)
+        .await?;
+    // ...but a third v4 device exceeds it (paired count 3).
     assert!(
-        core.authenticate_from("secret", "9.9.9.99:1000".parse()?)
+        core.authenticate_from("secret", "9.9.9.100:1000".parse()?)
             .await
             .is_err()
     );
+    drop(second);
     drop(known);
     drop(known_v6);
     // Stale global state (>60s): local-only counting admits it.

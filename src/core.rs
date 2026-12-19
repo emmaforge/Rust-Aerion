@@ -1040,10 +1040,10 @@ impl UserState {
     /// Device-limit gate with xbnode semantics: merge local
     /// sessions with fresh (< =60s) panel global state; stale or
     /// missing global state means local-only. An IP already known
-    /// locally or globally is always admitted. Over the limit,
-    /// admission is deterministic lexicographic selection over the
-    /// merged set plus the candidate, so every node reaches the
-    /// same verdict for the same global snapshot.
+    /// locally or globally is always admitted. A new address is
+    /// admitted iff the dual-stack paired device count (v4/v6
+    /// addresses pair one-to-one, count = max(v4, v6)) with it
+    /// stays within the limit — the same rule the panel uses.
     fn device_gate_admits(
         &self,
         sessions: &HashMap<u64, SessionSlot>,
@@ -1079,16 +1079,13 @@ impl UserState {
         }
         let mut merged: HashSet<&str> = local;
         merged.extend(global_ips.iter().map(String::as_str));
-        if (merged.len() as u64) < limit {
-            return true;
-        }
-        let mut candidates: Vec<&str> = merged.into_iter().collect();
-        candidates.push(source_ip);
-        candidates.sort_unstable();
-        candidates
-            .iter()
-            .take(limit as usize)
-            .any(|ip| *ip == source_ip)
+        // Dual-stack pairing admission: one device's v4+v6 pair
+        // counts once (max of the two stack counts), matching the
+        // panel's online_count rule and xbnode. Replaces
+        // lexicographic selection, which rejected a dual-stack
+        // device's second stack at the limit.
+        merged.insert(source_ip);
+        dual_stack_device_count(merged.iter().copied()) <= limit
     }
 
     fn close_session(&self, session_id: u64) {
@@ -1376,6 +1373,24 @@ pub fn normalize_device_ip_str(value: &str) -> String {
         Ok(ip) => normalize_device_ip(ip),
         Err(_) => trimmed.to_string(),
     }
+}
+
+/// Dual-stack paired device count over canonical device IPs
+/// (IPv6 entries contain `:` and are /64 networks): v4 and v6
+/// addresses pair one-to-one, so the count is `max(v4, v6)`. Never
+/// below the larger single-stack count, so single-stack sharing is
+/// unaffected. Identical rule in the panel and xbnode.
+fn dual_stack_device_count<'a>(canonical_ips: impl IntoIterator<Item = &'a str>) -> u64 {
+    let mut v4 = 0u64;
+    let mut v6 = 0u64;
+    for ip in canonical_ips {
+        if ip.contains(':') {
+            v6 = v6.saturating_add(1);
+        } else {
+            v4 = v4.saturating_add(1);
+        }
+    }
+    v4.max(v6)
 }
 
 fn normalize_ip(ip: IpAddr) -> String {
