@@ -3,6 +3,7 @@ mod cutoff;
 mod helpers;
 mod hysteria2;
 mod mieru;
+mod multiplex;
 mod naive;
 mod shadowsocks;
 mod trojan;
