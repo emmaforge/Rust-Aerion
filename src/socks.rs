@@ -302,7 +302,7 @@ async fn handle_socks_proxy_client(
                 }
             };
             write_reply(&mut local, REPLY_SUCCEEDED).await?;
-            tracing::info!("SOCKS proxying {}", target_name(&target));
+            tracing::debug!("SOCKS proxying {}", target_name(&target));
             if let Err(error) = copy_bidirectional(&mut local, &mut remote)
                 .await
                 .context("relay SOCKS proxy TCP tunnel")
@@ -594,8 +594,8 @@ async fn handle_socks_proxy_udp_associate(
     );
 
     let mut peer = None;
-    let mut local_packet = vec![0u8; u16::MAX as usize + 512];
-    let mut upstream_packet = vec![0u8; u16::MAX as usize + 512];
+    let mut local_packet = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
+    let mut upstream_packet = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
     let mut control_probe = [0u8; 1];
     loop {
         tokio::select! {
@@ -680,6 +680,7 @@ fn encode_proxy_request_into(
     command: u8,
     target: &ProxyTarget,
 ) -> Result<()> {
+    target.validate()?;
     request.extend_from_slice(&[0x05, command, 0x00]);
     match target {
         ProxyTarget::Ip(addr) => match addr.ip() {

@@ -7,6 +7,13 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use std::path::{Path, PathBuf};
 
+/// Cap on ECH server-key material. Each entry is a private key
+/// plus an ECHConfig (tens to a few hundred bytes), so 256 KiB
+/// holds hundreds of rotated entries; anything larger is a
+/// wrong path, and the regular-file check keeps a FIFO path
+/// from hanging startup.
+pub(crate) const MAX_ECH_KEYS_LEN: usize = 256 * 1024;
+
 /// Server ECH key material in Xray `echServerKeys` binary encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EchServerKeyEntry {
@@ -33,7 +40,7 @@ impl TlsEchServerKeys {
 
     pub fn load_entries(&self) -> Result<Vec<EchServerKeyEntry>> {
         let raw = if let Some(path) = self.path.as_ref().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::read(path)
+            crate::io_util::read_regular_file_capped(path, MAX_ECH_KEYS_LEN)
                 .with_context(|| format!("read ECH server keys from {}", path.display()))?
         } else {
             decode_ech_keys_text(
@@ -42,6 +49,10 @@ impl TlsEchServerKeys {
                     .context("ECH server keys inline material is missing")?,
             )?
         };
+        ensure!(
+            raw.len() <= MAX_ECH_KEYS_LEN,
+            "ECH server keys exceed the {MAX_ECH_KEYS_LEN}-byte limit"
+        );
         parse_xray_ech_keys(&raw).context("parse ECH server keys")
     }
 }

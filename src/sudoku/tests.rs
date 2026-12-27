@@ -838,3 +838,66 @@ async fn replayed_hello_is_rejected_and_user_hash_cannot_choose_identity() -> Re
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn mux_stream_cap_resets_excess_stream_without_killing_session() -> Result<()> {
+    // Destination accepts and holds connections open silently,
+    // so every opened mux stream stays live in the table.
+    let destination = TcpListener::bind("127.0.0.1:0").await?;
+    let target = ProxyTarget::Ip(destination.local_addr()?);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = destination.accept().await {
+            held.push(stream);
+        }
+    });
+    let (mut client, server_end) = tokio::io::duplex(1 << 20);
+    let progress = Arc::new(Progress::default());
+    progress
+        .sent
+        .store(u64::MAX, std::sync::atomic::Ordering::Release);
+    let tunnel = Tunnel {
+        stream: server_end,
+        task: tokio::spawn(std::future::pending()),
+        error: Arc::new(Mutex::new(None)),
+        progress,
+        written: 0,
+        closed: false,
+    };
+    let core = ProxyCore::from_credentials("mux-user", &[]);
+    let session = core.authenticate("mux-user").await?;
+    let server = tokio::spawn(mux_server(tunnel, session));
+    let mut address = Vec::new();
+    uot::write_socks_address(&mut address, &target)?;
+    for id in 1..=MAX_MUX_STREAMS as u32 {
+        mux_frame(&mut client, 1, id, &address).await?;
+    }
+    // One past the cap: reset frame (kind 4) for that id only.
+    mux_frame(&mut client, 1, MAX_MUX_STREAMS as u32 + 1, &address).await?;
+    let read_reset = async {
+        let kind = client.read_u8().await?;
+        let id = client.read_u32().await?;
+        let length = client.read_u32().await? as usize;
+        let mut payload = vec![0; length];
+        client.read_exact(&mut payload).await?;
+        Ok::<_, anyhow::Error>((kind, id, payload))
+    };
+    let (kind, id, payload) = tokio::time::timeout(Duration::from_secs(5), read_reset).await??;
+    assert_eq!(kind, 4);
+    assert_eq!(id, MAX_MUX_STREAMS as u32 + 1);
+    assert_eq!(payload, b"too many streams");
+    // Session survives: a ping still gets its pong (kind 6).
+    mux_frame(&mut client, 5, 0, b"hi").await?;
+    let (kind, id, payload) = tokio::time::timeout(Duration::from_secs(5), async {
+        let kind = client.read_u8().await?;
+        let id = client.read_u32().await?;
+        let length = client.read_u32().await? as usize;
+        let mut payload = vec![0; length];
+        client.read_exact(&mut payload).await?;
+        Ok::<_, anyhow::Error>((kind, id, payload))
+    })
+    .await??;
+    assert_eq!((kind, id, payload.as_slice()), (6, 0, b"hi".as_slice()));
+    server.abort();
+    Ok(())
+}

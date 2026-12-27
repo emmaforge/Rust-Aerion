@@ -26,3 +26,21 @@ fn tls13_key_schedule_uses_hash_len_zero_secret_for_empty_input() {
         HashKind::Sha256.hkdf_extract(None, &[])
     );
 }
+
+#[test]
+fn control_queue_coalesces_key_updates_and_keeps_close_notify() {
+    let (tx, mut rx) = channel(CONTROL_QUEUE);
+    // A KeyUpdate flood queues exactly one command.
+    for _ in 0..1000 {
+        try_send_control(&tx, OutboundControl::KeyUpdate);
+    }
+    assert_eq!(rx.len(), 1);
+    // CloseNotify still finds a slot behind it.
+    try_send_control(&tx, OutboundControl::CloseNotify);
+    assert_eq!(rx.len(), 2);
+    assert_eq!(rx.try_recv().unwrap(), OutboundControl::KeyUpdate);
+    assert_eq!(rx.try_recv().unwrap(), OutboundControl::CloseNotify);
+    // Once drained, a new KeyUpdate queues again.
+    try_send_control(&tx, OutboundControl::KeyUpdate);
+    assert_eq!(rx.try_recv().unwrap(), OutboundControl::KeyUpdate);
+}

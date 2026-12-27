@@ -26,8 +26,9 @@ use crate::vless_transport::{BoxedTransportStream, VlessTransportConfig};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -52,6 +53,31 @@ const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// indefinitely, like a plain TCP connection.
 const INCOMPLETE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SESSIONS: usize = 4096;
+/// Pre-auth session limits. A session id is an unauthenticated
+/// bearer token: anyone who can reach the inbound can create
+/// sessions (spawning a handler that waits for VLESS auth) or, with
+/// a known/guessed id, join someone else's session. The bounds
+/// below keep that from filling the whole table or preempting a
+/// legitimate session, while staying far above what a real client
+/// needs (its legs join within a round-trip or two, so incomplete
+/// sessions are transient):
+///
+/// - at most `MAX_INCOMPLETE_SESSIONS` sessions may be waiting for
+///   their second leg at once, so established sessions keep the
+///   rest of the table;
+/// - at most `MAX_INCOMPLETE_PER_IP` of those from one source IP,
+///   so a single source cannot saturate even the incomplete pool;
+/// - at most `MAX_NEW_SESSIONS_PER_IP_PER_MIN` new sessions per
+///   source IP per minute, bounding create/reap churn;
+/// - a session is bound to the source IP of its first leg: later
+///   legs from a different IP are rejected without touching the
+///   session (known-id injection / download-leg preemption from
+///   another address). Operators fronting XHTTP with a CDN whose
+///   egress IP differs per connection can disable binding with
+///   `AERION_XHTTP_BIND_SESSION_IP=0`.
+const MAX_INCOMPLETE_SESSIONS: usize = 1024;
+const MAX_INCOMPLETE_PER_IP: usize = 128;
+const MAX_NEW_SESSIONS_PER_IP_PER_MIN: usize = 600;
 /// Hard cap on out-of-order packet bytes buffered per session,
 /// on top of the `scMaxBufferedPosts` packet-count limit.
 const MAX_BUFFERED_PACKET_BYTES: usize = 32 * 1024 * 1024;
@@ -1059,9 +1085,72 @@ fn decode_placed_data(request: &ParsedRequest, options: &XhttpOptions) -> Result
 // Session table (stream-up / packet-up)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct SessionLimits {
+    max_sessions: usize,
+    max_incomplete: usize,
+    max_incomplete_per_ip: usize,
+    max_new_per_ip_per_min: usize,
+    bind_ip: bool,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        Self {
+            max_sessions: MAX_SESSIONS,
+            max_incomplete: MAX_INCOMPLETE_SESSIONS,
+            max_incomplete_per_ip: MAX_INCOMPLETE_PER_IP,
+            max_new_per_ip_per_min: MAX_NEW_SESSIONS_PER_IP_PER_MIN,
+            bind_ip: session_ip_binding_enabled(),
+        }
+    }
+}
+
+/// Source-IP binding is on unless the operator disables it for a
+/// CDN-fronted deployment whose egress IP varies per connection
+/// (`AERION_XHTTP_BIND_SESSION_IP=0`).
+fn session_ip_binding_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("AERION_XHTTP_BIND_SESSION_IP")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
 #[derive(Default)]
+struct SessionTableInner {
+    sessions: HashMap<String, Weak<Session>>,
+    /// Sessions still waiting for their second leg (pre-auth pool).
+    incomplete: usize,
+    incomplete_by_ip: HashMap<IpAddr, usize>,
+    /// New-session creation timestamps per source IP (rate window).
+    creations: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
 struct SessionTable {
-    sessions: Mutex<HashMap<String, Weak<Session>>>,
+    inner: Mutex<SessionTableInner>,
+    limits: SessionLimits,
+}
+
+impl Default for SessionTable {
+    fn default() -> Self {
+        Self::with_limits(SessionLimits::default())
+    }
+}
+
+impl SessionTable {
+    fn with_limits(limits: SessionLimits) -> Self {
+        Self {
+            inner: Mutex::new(SessionTableInner::default()),
+            limits,
+        }
+    }
 }
 
 enum DownlinkMsg {
@@ -1087,6 +1176,14 @@ struct Session {
     state: Mutex<SessionState>,
     notify: Notify,
     closed: AtomicBool,
+    /// Source IP of the first leg that carried one; later legs
+    /// from a different IP are rejected when binding is enabled.
+    owner: Mutex<Option<IpAddr>>,
+    created: Instant,
+    /// True while this session occupies a slot in the table's
+    /// incomplete (pre-auth) pool. Released exactly once, when the
+    /// session becomes established or closes, whichever is first.
+    counted_incomplete: AtomicBool,
     uplink_write: Arc<tokio::sync::Mutex<Option<WriteHalf<DuplexStream>>>>,
     downlink_tx: Mutex<Option<mpsc::Sender<DownlinkMsg>>>,
 }
@@ -1096,7 +1193,7 @@ impl Session {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.options.sessions.remove(&self.id);
+        self.options.sessions.remove(self);
         if let Some(tx) = self
             .downlink_tx
             .lock()
@@ -1133,33 +1230,186 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner())
             .last_activity = Some(Instant::now());
     }
+
+    fn is_established(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.download_attached && state.uplink_started
+    }
+
+    /// An incomplete session must complete within
+    /// `INCOMPLETE_SESSION_TIMEOUT` of creation. Activity does not
+    /// extend this: a packet post every few seconds must not pin a
+    /// pre-auth slot (and its buffered posts) forever.
+    fn incomplete_expired(&self, now: Instant) -> bool {
+        !self.is_established() && now.duration_since(self.created) > INCOMPLETE_SESSION_TIMEOUT
+    }
+
+    /// Release the incomplete-pool slot once both legs are present.
+    fn note_established(&self) {
+        if self.is_established() {
+            self.options.sessions.release_incomplete(self);
+        }
+    }
+
+    /// Mark the download leg attached; true if one already was.
+    fn mark_download_attached(&self) -> bool {
+        let duplicate = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.download_attached {
+                true
+            } else {
+                state.download_attached = true;
+                state.last_activity = Some(Instant::now());
+                false
+            }
+        };
+        if !duplicate {
+            self.note_established();
+        }
+        duplicate
+    }
+
+    /// Mark a stream-up upload leg active; true on conflict
+    /// (packet-up session, or an upload leg already running).
+    fn mark_stream_uplink(&self) -> bool {
+        let conflict = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.packet_uplink || state.stream_uplink_active {
+                true
+            } else {
+                state.stream_uplink_active = true;
+                state.uplink_started = true;
+                state.last_activity = Some(Instant::now());
+                false
+            }
+        };
+        if !conflict {
+            self.note_established();
+        }
+        conflict
+    }
 }
 
 impl SessionTable {
-    fn remove(&self, id: &str) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+    fn remove(&self, session: &Session) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Only remove our own entry: a closed session's id may
+        // already have been recreated by a new session.
+        if inner
+            .sessions
+            .get(&session.id)
+            .and_then(Weak::upgrade)
+            .is_some_and(|current| std::ptr::eq(&*current, session))
+        {
+            inner.sessions.remove(&session.id);
+        }
+        Self::release_incomplete_locked(&mut inner, session);
+    }
+
+    fn release_incomplete(&self, session: &Session) {
+        if !session.counted_incomplete.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::release_incomplete_locked(&mut inner, session);
+    }
+
+    fn release_incomplete_locked(inner: &mut SessionTableInner, session: &Session) {
+        if !session.counted_incomplete.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        inner.incomplete = inner.incomplete.saturating_sub(1);
+        if let Some(owner) = *session.owner.lock().unwrap_or_else(|e| e.into_inner())
+            && let Some(count) = inner.incomplete_by_ip.get_mut(&owner)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.incomplete_by_ip.remove(&owner);
+            }
+        }
     }
 
     fn get_or_create(
         self: &Arc<Self>,
         id: &str,
         options: &Arc<XhttpOptions>,
+        peer: Option<SocketAddr>,
     ) -> Result<(Arc<Session>, Option<DuplexStream>)> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(session) = sessions.get(id).and_then(Weak::upgrade) {
+        let peer_ip = peer.map(|addr| crate::protocol::canonical_ip(addr.ip()));
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sessions.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(session) = inner.sessions.get(id).and_then(Weak::upgrade) {
             if !session.is_closed() {
+                // Binding: a leg from a different source IP than
+                // the session's first leg is rejected without
+                // touching the session, so a known/guessed id
+                // cannot be used to inject uplink data, preempt
+                // the download leg, or kill the session from
+                // another address. A session created without a
+                // peer (legacy embedder path) adopts the first
+                // peer it sees.
+                let mut owner = session.owner.lock().unwrap_or_else(|e| e.into_inner());
+                match (*owner, peer_ip) {
+                    (Some(owner_ip), Some(ip)) if self.limits.bind_ip && owner_ip != ip => {
+                        return reject(400, "XHTTP session is bound to a different source address");
+                    }
+                    (None, Some(ip)) => {
+                        *owner = Some(ip);
+                        if session.counted_incomplete.load(Ordering::SeqCst) {
+                            *inner.incomplete_by_ip.entry(ip).or_insert(0) += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                drop(owner);
                 return Ok((session, None));
             }
-            sessions.remove(id);
+            inner.sessions.remove(id);
+            Self::release_incomplete_locked(&mut inner, &session);
         }
-        ensure!(
-            sessions.len() < MAX_SESSIONS,
-            "XHTTP session table is full ({MAX_SESSIONS})"
-        );
+        // New session: pre-auth pool bounds (see the constants).
+        if inner.sessions.len() >= self.limits.max_sessions {
+            return reject(
+                503,
+                format!("XHTTP session table is full ({})", self.limits.max_sessions),
+            );
+        }
+        if inner.incomplete >= self.limits.max_incomplete {
+            return reject(503, "XHTTP incomplete-session limit reached");
+        }
+        if let Some(ip) = peer_ip {
+            if inner.incomplete_by_ip.get(&ip).copied().unwrap_or(0)
+                >= self.limits.max_incomplete_per_ip
+            {
+                return reject(
+                    503,
+                    "XHTTP incomplete-session limit reached for this source address",
+                );
+            }
+            // Creation rate window for this source.
+            let now = Instant::now();
+            if inner.creations.len() > 8192 {
+                inner.creations.retain(|_, window| {
+                    window
+                        .back()
+                        .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(60))
+                });
+            }
+            let window = inner.creations.entry(ip).or_default();
+            while window
+                .front()
+                .is_some_and(|first| now.duration_since(*first) >= Duration::from_secs(60))
+            {
+                window.pop_front();
+            }
+            if window.len() >= self.limits.max_new_per_ip_per_min {
+                return reject(
+                    429,
+                    "XHTTP new-session rate limit reached for this source address",
+                );
+            }
+            window.push_back(now);
+        }
         let (handler_stream, session_stream) = duplex(SESSION_PIPE_CAPACITY);
         let (session_read, session_write) = split(session_stream);
         let session = Arc::new(Session {
@@ -1171,11 +1421,20 @@ impl SessionTable {
             }),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
+            owner: Mutex::new(peer_ip),
+            created: Instant::now(),
+            counted_incomplete: AtomicBool::new(true),
             uplink_write: Arc::new(tokio::sync::Mutex::new(Some(session_write))),
             downlink_tx: Mutex::new(None),
         });
-        sessions.insert(id.to_string(), Arc::downgrade(&session));
-        drop(sessions);
+        inner
+            .sessions
+            .insert(id.to_string(), Arc::downgrade(&session));
+        inner.incomplete += 1;
+        if let Some(ip) = peer_ip {
+            *inner.incomplete_by_ip.entry(ip).or_insert(0) += 1;
+        }
+        drop(inner);
         // Downlink pump: handler writes -> current download leg.
         {
             let session = session.clone();
@@ -1190,7 +1449,8 @@ impl SessionTable {
                 packet_pump(session).await;
             });
         }
-        // Reaper for sessions that never complete.
+        // Reaper for sessions that never complete (deadline from
+        // creation; activity does not extend it).
         {
             let session = session.clone();
             tokio::spawn(async move {
@@ -1199,16 +1459,7 @@ impl SessionTable {
                     if session.is_closed() {
                         return;
                     }
-                    let incomplete = {
-                        let state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let established = state.download_attached && state.uplink_started;
-                        let idle = state
-                            .last_activity
-                            .map(|t| t.elapsed() > INCOMPLETE_SESSION_TIMEOUT)
-                            .unwrap_or(false);
-                        !established && idle
-                    };
-                    if incomplete {
+                    if session.incomplete_expired(Instant::now()) {
                         tracing::debug!("XHTTP session {} reaped (incomplete)", session.id);
                         session.close();
                         return;
@@ -1219,7 +1470,6 @@ impl SessionTable {
         Ok((session, Some(handler_stream)))
     }
 }
-
 async fn downlink_pump(session: Arc<Session>, mut reader: ReadHalf<DuplexStream>) {
     let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
     loop {
@@ -1364,6 +1614,7 @@ async fn accept_packet(session: &Session, seq: u64, data: Vec<u8>) -> Result<()>
                 state.buffered_bytes += data.len();
                 state.buffered.insert(seq, data);
                 drop(state);
+                session.note_established();
                 session.notify.notify_waiters();
                 return Ok(());
             }
@@ -2402,9 +2653,9 @@ where
             }
         }
     }
-    let mut payload = vec![0u8; size];
-    reader
-        .read_exact(&mut payload)
+    // Incremental: declared chunk size is peer-controlled and
+    // pre-auth, so never pre-allocate it (see io_util).
+    let payload = crate::io_util::read_exact_incremental(reader, size)
         .await
         .context("read VLESS XHTTP chunk payload")?;
     let mut crlf = [0u8; 2];
@@ -2638,12 +2889,13 @@ fn attach_session<F, Fut>(
     handler: &mut F,
     options: &Arc<XhttpOptions>,
     session_id: &str,
+    peer: Option<SocketAddr>,
 ) -> Result<Arc<Session>>
 where
     F: FnMut(BoxedTransportStream) -> Fut,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let (session, handler_stream) = options.sessions.get_or_create(session_id, options)?;
+    let (session, handler_stream) = options.sessions.get_or_create(session_id, options, peer)?;
     if let Some(stream) = handler_stream {
         spawn_session_handler(handler, stream, session.clone());
     }
@@ -2653,6 +2905,7 @@ where
 pub async fn serve<S, F, Fut>(
     mut stream: S,
     transport: &VlessTransportConfig,
+    peer: Option<SocketAddr>,
     mut handler: F,
 ) -> Result<()>
 where
@@ -2683,9 +2936,9 @@ where
         inner: stream,
     };
     if prefix == H2_PREFACE {
-        serve_h2(stream, transport, &options, &mut handler).await
+        serve_h2(stream, transport, &options, peer, &mut handler).await
     } else {
-        serve_http1(stream, transport, &options, &mut handler).await
+        serve_http1(stream, transport, &options, peer, &mut handler).await
     }
 }
 
@@ -2753,6 +3006,7 @@ async fn serve_http1<S, F, Fut>(
     mut stream: S,
     transport: &VlessTransportConfig,
     options: &Arc<XhttpOptions>,
+    peer: Option<SocketAddr>,
     handler: &mut F,
 ) -> Result<()>
 where
@@ -2821,15 +3075,48 @@ where
                 .await;
             }
             RequestKind::Download { session } => {
-                let session = attach_session(handler, options, &session)?;
+                let session = match attach_session(handler, options, &session, peer) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let status = reject_status(&error);
+                        tracing::debug!("XHTTP session rejected: {error:?}");
+                        let _ = stream
+                            .write_all(reject_head(options, status).as_bytes())
+                            .await;
+                        let _ = stream.flush().await;
+                        return Ok(());
+                    }
+                };
                 return http1_download(stream, options, session).await;
             }
             RequestKind::StreamUp { session } => {
-                let session = attach_session(handler, options, &session)?;
+                let session = match attach_session(handler, options, &session, peer) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let status = reject_status(&error);
+                        tracing::debug!("XHTTP session rejected: {error:?}");
+                        let _ = stream
+                            .write_all(reject_head(options, status).as_bytes())
+                            .await;
+                        let _ = stream.flush().await;
+                        return Ok(());
+                    }
+                };
                 return http1_stream_up(stream, &request, options, session).await;
             }
             RequestKind::Packet { session, seq } => {
-                let session = attach_session(handler, options, &session)?;
+                let session = match attach_session(handler, options, &session, peer) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let status = reject_status(&error);
+                        tracing::debug!("XHTTP session rejected: {error:?}");
+                        let _ = stream
+                            .write_all(reject_head(options, status).as_bytes())
+                            .await;
+                        let _ = stream.flush().await;
+                        return Ok(());
+                    }
+                };
                 http1_packet(&mut stream, &request, options, session, seq).await?;
                 if request
                     .header("connection")
@@ -2850,16 +3137,7 @@ async fn http1_download<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let duplicate = {
-        let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.download_attached {
-            true
-        } else {
-            state.download_attached = true;
-            state.last_activity = Some(Instant::now());
-            false
-        }
-    };
+    let duplicate = session.mark_download_attached();
     if duplicate {
         let mut stream = stream;
         let _ = stream.write_all(reject_head(options, 400).as_bytes()).await;
@@ -3026,17 +3304,7 @@ async fn http1_stream_up<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let conflict = {
-        let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.packet_uplink || state.stream_uplink_active {
-            true
-        } else {
-            state.stream_uplink_active = true;
-            state.uplink_started = true;
-            state.last_activity = Some(Instant::now());
-            false
-        }
-    };
+    let conflict = session.mark_stream_uplink();
     if conflict {
         let mut stream = stream;
         let _ = stream.write_all(reject_head(options, 400).as_bytes()).await;
@@ -3271,6 +3539,7 @@ async fn serve_h2<S, F, Fut>(
     stream: S,
     transport: &VlessTransportConfig,
     options: &Arc<XhttpOptions>,
+    peer: Option<SocketAddr>,
     handler: &mut F,
 ) -> Result<()>
 where
@@ -3278,13 +3547,20 @@ where
     F: FnMut(BoxedTransportStream) -> Fut,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let mut connection = h2::server::Builder::new()
-        .max_concurrent_streams(256)
-        .max_header_list_size(1024 * 1024)
-        .initial_window_size(1024 * 1024)
-        .handshake(stream)
-        .await
-        .context("accept XHTTP h2 connection")?;
+    // Bounded handshake like the other h2 servers: a peer that
+    // stalls inside the HTTP/2 preface/SETTINGS exchange must
+    // not pin the connection (and its admission permit).
+    let mut connection = tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        h2::server::Builder::new()
+            .max_concurrent_streams(256)
+            .max_header_list_size(1024 * 1024)
+            .initial_window_size(1024 * 1024)
+            .handshake(stream),
+    )
+    .await
+    .context("accept XHTTP h2 connection timed out")?
+    .context("accept XHTTP h2 connection")?;
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -3371,23 +3647,18 @@ where
                         });
                     }
                     RequestKind::Download { session } => {
-                        let session = match attach_session(handler, options, &session) {
+                        let session = match attach_session(handler, options, &session, peer) {
                             Ok(session) => session,
                             Err(error) => {
                                 tracing::debug!("XHTTP h2 session failed: {error:?}");
-                                let _ = respond.send_response(h2_response(options, 503), true);
+                                let status = reject_status(&error);
+                                let _ = respond.send_response(h2_response(options, status), true);
                                 continue;
                             }
                         };
-                        {
-                            let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if state.download_attached {
-                                drop(state);
-                                let _ = respond.send_response(h2_response(options, 400), true);
-                                continue;
-                            }
-                            state.download_attached = true;
-                            state.last_activity = Some(Instant::now());
+                        if session.mark_download_attached() {
+                            let _ = respond.send_response(h2_response(options, 400), true);
+                            continue;
                         }
                         let (tx, mut rx) = mpsc::channel(DOWNLINK_QUEUE);
                         *session.downlink_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
@@ -3420,24 +3691,18 @@ where
                         });
                     }
                     RequestKind::StreamUp { session } => {
-                        let session = match attach_session(handler, options, &session) {
+                        let session = match attach_session(handler, options, &session, peer) {
                             Ok(session) => session,
                             Err(error) => {
                                 tracing::debug!("XHTTP h2 session failed: {error:?}");
-                                let _ = respond.send_response(h2_response(options, 503), true);
+                                let status = reject_status(&error);
+                                let _ = respond.send_response(h2_response(options, status), true);
                                 continue;
                             }
                         };
-                        {
-                            let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if state.packet_uplink || state.stream_uplink_active {
-                                drop(state);
-                                let _ = respond.send_response(h2_response(options, 400), true);
-                                continue;
-                            }
-                            state.stream_uplink_active = true;
-                            state.uplink_started = true;
-                            state.last_activity = Some(Instant::now());
+                        if session.mark_stream_uplink() {
+                            let _ = respond.send_response(h2_response(options, 400), true);
+                            continue;
                         }
                         let sender = match respond.send_response(h2_response(options, 200), false) {
                             Ok(sender) => sender,
@@ -3504,11 +3769,12 @@ where
                         });
                     }
                     RequestKind::Packet { session, seq } => {
-                        let session = match attach_session(handler, options, &session) {
+                        let session = match attach_session(handler, options, &session, peer) {
                             Ok(session) => session,
                             Err(error) => {
                                 tracing::debug!("XHTTP h2 session failed: {error:?}");
-                                let _ = respond.send_response(h2_response(options, 503), true);
+                                let status = reject_status(&error);
+                                let _ = respond.send_response(h2_response(options, status), true);
                                 continue;
                             }
                         };
@@ -3544,6 +3810,17 @@ where
                 if let Some(Err(error)) = result {
                     tracing::debug!("XHTTP h2 leg task failed: {error:?}");
                 }
+            }
+            // Idle reaper, mirroring Naive h2/h3: only runs
+            // while no leg task is active (an established
+            // session's download/stream-up leg keeps a task
+            // alive, so live sessions are never cut), but a
+            // connection that never opens a stream — or whose
+            // legs all finished — does not pin its admission
+            // permit forever. Clients reopen idle connections.
+            _ = tokio::time::sleep(Duration::from_secs(120)), if tasks.is_empty() => {
+                tracing::debug!("closing idle XHTTP h2 connection");
+                break;
             }
         }
     }

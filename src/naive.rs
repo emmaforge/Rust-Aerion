@@ -5,14 +5,16 @@ use crate::{socket_protect, socks, tls, uot};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, Bytes};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 
 const NAIVE_PADDING_COUNT: usize = 8;
 const NAIVE_MAX_CHUNK: usize = u16::MAX as usize;
@@ -20,8 +22,29 @@ const NAIVE_H2_ALPN: &[u8] = b"h2";
 const NAIVE_H3_ALPN: &[u8] = b"h3";
 const NAIVE_HTTP11_ALPN: &[u8] = b"http/1.1";
 const NAIVE_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const NAIVE_UDP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_NAIVE_UOT_PACKETS: usize = 64;
+/// Explicit QUIC flow-control windows, matching Hy2/TUIC: the
+/// stream window sizes the per-CONNECT bandwidth-delay product,
+/// the connection window bounds what one peer can pin across
+/// all 1024 streams. Leaving quinn's implicit defaults here
+/// made the exposure depend on the quinn version.
+const NAIVE_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+const NAIVE_CONN_RECEIVE_WINDOW: u32 = 20 * 1024 * 1024;
+/// Bounded ordered uplink queue for one UOT stream's UDP
+/// association. Overflow drops the newest packet (UDP
+/// semantics; dropped packets are never billed because
+/// recording happens in the sender task). The byte budget
+/// bounds queued memory: 256 packets alone could pin
+/// 256 x 64 KiB.
+const NAIVE_UOT_UPLINK_QUEUE: usize = 256;
+const NAIVE_UOT_UPLINK_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+/// Destinations remembered for reply-source filtering in
+/// associate mode; oldest evicted first.
+const MAX_NAIVE_UOT_DESTINATIONS: usize = 256;
+/// After the client half-closes a UOT stream, replies are
+/// still drained for this long after the last one (bounded by
+/// the cap), instead of being discarded with the request EOF.
+const NAIVE_UOT_EOF_DRAIN_GRACE: Duration = Duration::from_secs(5);
+const NAIVE_UOT_EOF_DRAIN_CAP: Duration = Duration::from_secs(60);
 
 pub fn default_naive_quic_congestion_control() -> String {
     "bbr".to_string()
@@ -176,9 +199,13 @@ pub async fn run_naive_server_with_core(config: NaiveServerConfig, core: ProxyCo
                 return result.context("Naive QUIC task missing")?.context("Naive QUIC task panicked")?;
             }
         };
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         let runtime = runtime.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             if let Err(error) = handle_naive_server_tcp(stream, peer, acceptor, runtime).await {
                 tracing::warn!("Naive TCP client {peer} failed: {error:?}");
             }
@@ -188,6 +215,14 @@ pub async fn run_naive_server_with_core(config: NaiveServerConfig, core: ProxyCo
 
 impl NaiveServerRuntime {
     fn from_config(config: &NaiveServerConfig, core: ProxyCore) -> Result<Self> {
+        let credentials = naive_credentials(&config.username, &config.password, &config.users);
+        // Fail closed: with no configured credentials every CONNECT was
+        // served unauthenticated, i.e. an open proxy. A Naive server must
+        // always have at least one credential to check against.
+        ensure!(
+            !credentials.is_empty(),
+            "Naive server has no configured credentials; refusing to run as an open proxy"
+        );
         let mut tls_config = Arc::unwrap_or_clone(tls::server_config_from_material(
             tls::present_path(&config.cert_path),
             tls::present_path(&config.key_path),
@@ -197,11 +232,7 @@ impl NaiveServerRuntime {
         )?);
         tls_config.alpn_protocols = vec![NAIVE_H2_ALPN.to_vec(), NAIVE_HTTP11_ALPN.to_vec()];
         Ok(Self {
-            credentials: Arc::new(naive_credentials(
-                &config.username,
-                &config.password,
-                &config.users,
-            )),
+            credentials: Arc::new(credentials),
             core,
             tls_config: Arc::new(tls_config),
             udp_over_tcp: config.udp_over_tcp,
@@ -215,7 +246,12 @@ async fn handle_naive_server_tcp(
     acceptor: tokio_rustls::TlsAcceptor,
     runtime: NaiveServerRuntime,
 ) -> Result<()> {
-    let tls = acceptor.accept(stream).await.context("accept Naive TLS")?;
+    // Bounded handshakes throughout: a slow-loris peer must not
+    // pin the connection (and its admission permit) indefinitely.
+    let tls = tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("accept Naive TLS timed out"))?
+        .context("accept Naive TLS")?;
     if tls.get_ref().1.alpn_protocol() == Some(NAIVE_H2_ALPN) {
         return handle_naive_h2_connection(tls, peer, runtime).await;
     }
@@ -227,22 +263,20 @@ async fn handle_naive_http1_connection(
     peer: SocketAddr,
     runtime: NaiveServerRuntime,
 ) -> Result<()> {
-    let (target, authorization, pending, client_padding) =
-        read_naive_http1_connect(&mut tls).await?;
-    let credential = if runtime.credentials.is_empty() {
-        None
-    } else {
-        let Some(credential) =
-            naive_auth_credential(authorization.as_deref(), &runtime.credentials)
-        else {
-            tls.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"naive\"\r\n\r\n")
-                .await
-                .context("write Naive HTTP/1.1 auth failure")?;
-            return Ok(());
-        };
-        Some(credential)
+    let (target, authorization, pending, client_padding) = tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        read_naive_http1_connect(&mut tls),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("read Naive HTTP/1.1 CONNECT timed out"))??;
+    let Some(credential) = naive_auth_credential(authorization.as_deref(), &runtime.credentials)
+    else {
+        tls.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"naive\"\r\n\r\n")
+            .await
+            .context("write Naive HTTP/1.1 auth failure")?;
+        return Ok(());
     };
-    let session = naive_core_session(&runtime, credential.as_deref(), peer).await?;
+    let session = Some(naive_core_session(&runtime, &credential, peer).await?);
     let padding_enabled = client_padding;
     let mut response = String::from("HTTP/1.1 200 Connection Established\r\n");
     if padding_enabled {
@@ -289,7 +323,7 @@ async fn handle_naive_http1_connection(
     tls.write_all(response.as_bytes())
         .await
         .context("write Naive HTTP/1.1 CONNECT response")?;
-    tracing::info!("Naive serving HTTP/1.1 {}", target_name(&target));
+    tracing::debug!("Naive serving HTTP/1.1 {}", target_name(&target));
     relay_naive_http1_server_tcp(tls, pending, remote, session, padding_enabled).await
 }
 
@@ -298,17 +332,49 @@ async fn handle_naive_h2_connection(
     peer: SocketAddr,
     runtime: NaiveServerRuntime,
 ) -> Result<()> {
-    let mut h2 = h2::server::handshake(tls)
+    // Explicit stream/header bounds instead of h2 defaults
+    // (unbounded concurrent streams): 1024 matches the QUIC
+    // paths' stream cap, and the 1 MiB header list bound
+    // matches the HTTP/3 field-section budget. Each accepted
+    // stream spawns a task, so the stream cap is also the
+    // per-connection task cap.
+    let mut h2_builder = h2::server::Builder::new();
+    h2_builder.max_concurrent_streams(1024);
+    h2_builder.max_header_list_size(crate::quic::H3_HEADERS_BUDGET_BYTES as u32);
+    let mut h2 = tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, h2_builder.handshake(tls))
         .await
+        .map_err(|_| anyhow::anyhow!("initialize Naive HTTP/2 server timed out"))?
         .context("initialize Naive HTTP/2 server")?;
-    while let Some(request) = h2.accept().await {
-        let (request, respond) = request.context("accept Naive HTTP/2 request")?;
-        let runtime = runtime.clone();
-        tokio::spawn(async move {
-            if let Err(error) = handle_naive_h2_request(request, respond, peer, runtime).await {
-                tracing::warn!("Naive HTTP/2 stream failed: {error:?}");
+    // Idle reaper: a connection with no active streams (never
+    // authenticated, or finished) must not pin its admission
+    // permit forever. The sleep restarts on every loop iteration
+    // and only runs while no stream is active, so long-lived
+    // streams are never cut; clients reopen idle connections.
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            request = h2.accept() => {
+                let Some(request) = request else { break };
+                let (request, respond) = request.context("accept Naive HTTP/2 request")?;
+                let runtime = runtime.clone();
+                tasks.spawn(async move {
+                    if let Err(error) =
+                        handle_naive_h2_request(request, respond, peer, runtime).await
+                    {
+                        tracing::warn!("Naive HTTP/2 stream failed: {error:?}");
+                    }
+                });
             }
-        });
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = result {
+                    tracing::warn!("Naive HTTP/2 stream task failed: {error:?}");
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(120)), if tasks.is_empty() => {
+                tracing::debug!("closing idle Naive HTTP/2 connection");
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -321,22 +387,17 @@ async fn handle_naive_h2_request(
 ) -> Result<()> {
     let (parts, recv) = request.into_parts();
     let target = naive_request_target(&parts.method, &parts.uri)?;
-    let credential = if runtime.credentials.is_empty() {
-        None
-    } else {
-        let Some(credential) = naive_auth_credential(
-            parts
-                .headers
-                .get(http::header::PROXY_AUTHORIZATION)
-                .and_then(|value| value.to_str().ok()),
-            &runtime.credentials,
-        ) else {
-            send_h2_status(&mut respond, 407, None)?;
-            return Ok(());
-        };
-        Some(credential)
+    let Some(credential) = naive_auth_credential(
+        parts
+            .headers
+            .get(http::header::PROXY_AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        &runtime.credentials,
+    ) else {
+        send_h2_status(&mut respond, 407, None)?;
+        return Ok(());
     };
-    let session = naive_core_session(&runtime, credential.as_deref(), peer).await?;
+    let session = Some(naive_core_session(&runtime, &credential, peer).await?);
     let remote = match connect_naive_target(&runtime, peer, &target).await {
         Ok(remote) => remote,
         Err(error) => {
@@ -360,7 +421,7 @@ async fn handle_naive_h2_request(
         .context("send Naive HTTP/2 CONNECT response")?;
     match remote {
         Some(remote) => {
-            tracing::info!("Naive serving HTTP/2 {}", target_name(&target));
+            tracing::debug!("Naive serving HTTP/2 {}", target_name(&target));
             relay_naive_http2_server_tcp(send, recv, remote, session).await
         }
         None => {
@@ -380,8 +441,13 @@ async fn run_naive_h3_server(config: NaiveServerConfig, runtime: NaiveServerRunt
         endpoint.local_addr()?
     );
     while let Some(connecting) = endpoint.accept().await {
+        let Some(admission) = crate::admission::try_admit(connecting.remote_address()) else {
+            connecting.refuse();
+            continue;
+        };
         let runtime = runtime.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             match connecting.await {
                 Ok(connection) => {
                     if let Err(error) = handle_naive_h3_connection(connection, runtime).await {
@@ -400,24 +466,68 @@ async fn handle_naive_h3_connection(
     runtime: NaiveServerRuntime,
 ) -> Result<()> {
     let peer = connection.remote_address();
-    let mut h3 = h3::server::builder()
-        .build(h3_quinn::Connection::new(connection))
+    // 1 MiB field-section bound (the h3 default is VarInt::MAX)
+    // plus the pre-decode HEADERS byte budget on bidi receive
+    // halves: max_field_section_size is only checked after h3
+    // has buffered the whole HEADERS frame, so the wrapper in
+    // crate::quic bounds accumulation before decode.
+    let mut h3_builder = h3::server::builder();
+    h3_builder.max_field_section_size(crate::quic::H3_HEADERS_BUDGET_BYTES as u64);
+    let mut h3 = h3_builder
+        .build(crate::quic::BudgetedH3Connection::new(connection))
         .await
         .context("initialize Naive HTTP/3 server")?;
+    // Spawn per accepted stream *before* resolving its headers:
+    // resolve_request waits for the peer to send them, so doing it
+    // in the accept loop lets one header-withholding stream block
+    // every later stream on the connection (head-of-line). Each
+    // spawned resolve is bounded by HANDSHAKE_TIMEOUT. The idle
+    // reaper mirrors the HTTP/2 path: it only runs while no stream
+    // task is active, so long-lived streams are never cut, but a
+    // connection that never (or no longer) opens a stream does not
+    // pin its admission permit forever.
+    let mut tasks = JoinSet::new();
     loop {
-        let Some(resolver) = h3.accept().await.context("accept Naive HTTP/3 request")? else {
-            return Ok(());
-        };
-        let (request, stream) = resolver
-            .resolve_request()
-            .await
-            .context("resolve Naive HTTP/3 request")?;
-        let runtime = runtime.clone();
-        tokio::spawn(async move {
-            if let Err(error) = handle_naive_h3_request(request, stream, peer, runtime).await {
-                tracing::warn!("Naive HTTP/3 stream failed: {error:?}");
+        tokio::select! {
+            accepted = h3.accept() => {
+                let Some(resolver) = accepted.context("accept Naive HTTP/3 request")? else {
+                    return Ok(());
+                };
+                let runtime = runtime.clone();
+                tasks.spawn(async move {
+                    let resolved = tokio::time::timeout(
+                        crate::io_util::HANDSHAKE_TIMEOUT,
+                        resolver.resolve_request(),
+                    )
+                    .await;
+                    let (request, stream) = match resolved {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(error)) => {
+                            tracing::warn!("Naive HTTP/3 resolve failed: {error:?}");
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::warn!("Naive HTTP/3 request headers timed out");
+                            return;
+                        }
+                    };
+                    if let Err(error) =
+                        handle_naive_h3_request(request, stream, peer, runtime).await
+                    {
+                        tracing::warn!("Naive HTTP/3 stream failed: {error:?}");
+                    }
+                });
             }
-        });
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = result {
+                    tracing::warn!("Naive HTTP/3 stream task failed: {error:?}");
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(120)), if tasks.is_empty() => {
+                tracing::debug!("closing idle Naive HTTP/3 connection");
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -433,22 +543,17 @@ where
     S::RecvStream: Send + 'static,
 {
     let target = naive_request_target(request.method(), request.uri())?;
-    let credential = if runtime.credentials.is_empty() {
-        None
-    } else {
-        let Some(credential) = naive_auth_credential(
-            request
-                .headers()
-                .get(http::header::PROXY_AUTHORIZATION)
-                .and_then(|value| value.to_str().ok()),
-            &runtime.credentials,
-        ) else {
-            send_h3_status(&mut stream, 407, None).await?;
-            return Ok(());
-        };
-        Some(credential)
+    let Some(credential) = naive_auth_credential(
+        request
+            .headers()
+            .get(http::header::PROXY_AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        &runtime.credentials,
+    ) else {
+        send_h3_status(&mut stream, 407, None).await?;
+        return Ok(());
     };
-    let session = naive_core_session(&runtime, credential.as_deref(), peer).await?;
+    let session = Some(naive_core_session(&runtime, &credential, peer).await?);
     let remote = match connect_naive_target(&runtime, peer, &target).await {
         Ok(remote) => remote,
         Err(error) => {
@@ -474,7 +579,7 @@ where
     let (send, recv) = stream.split();
     match remote {
         Some(remote) => {
-            tracing::info!("Naive serving HTTP/3 {}", target_name(&target));
+            tracing::debug!("Naive serving HTTP/3 {}", target_name(&target));
             relay_naive_http3_server_tcp(send, recv, remote, session).await
         }
         None => {
@@ -616,17 +721,10 @@ fn naive_auth_credential(header: Option<&str>, credentials: &[String]) -> Option
 
 async fn naive_core_session(
     runtime: &NaiveServerRuntime,
-    credential: Option<&str>,
+    credential: &str,
     peer: SocketAddr,
-) -> Result<Option<CoreSession>> {
-    let Some(credential) = credential else {
-        return Ok(None);
-    };
-    runtime
-        .core
-        .authenticate_from(credential, peer)
-        .await
-        .map(Some)
+) -> Result<CoreSession> {
+    runtime.core.authenticate_from(credential, peer).await
 }
 
 async fn record_naive_upload(session: &Option<CoreSession>, bytes: usize) -> Result<()> {
@@ -713,7 +811,7 @@ async fn handle_naive_socks_client(
                 }
             };
             socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
-            tracing::info!("Naive proxying {}", target_name(&target));
+            tracing::debug!("Naive proxying {}", target_name(&target));
             relay_naive_tcp(local, tunnel, session).await
         }
         socks::SocksRequest::UdpAssociate => {
@@ -1070,6 +1168,20 @@ fn naive_quic_transport_config(congestion_control: &str) -> Result<quinn::Transp
         "Naive",
         "quic_congestion_control",
     )?;
+    // Explicit stream budget (was quinn's implicit default):
+    // CONNECT streams are bidi; uni streams only carry H3
+    // control/QPACK, so 64 is generous.
+    transport
+        .stream_receive_window(quinn::VarInt::from_u32(NAIVE_STREAM_RECEIVE_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(NAIVE_CONN_RECEIVE_WINDOW))
+        .send_window(u64::from(NAIVE_CONN_RECEIVE_WINDOW))
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(64))
+        // Naive carries CONNECT streams only — no QUIC
+        // datagrams (no MASQUE/H3-datagram use), so do not
+        // advertise a datagram buffer a peer could fill.
+        .datagram_receive_buffer_size(None)
+        .datagram_send_buffer_size(0);
     Ok(transport)
 }
 
@@ -1094,10 +1206,19 @@ async fn relay_naive_http1_server_tcp(
                 return Ok::<(), anyhow::Error>(());
             }
             record_naive_upload(&session, read).await?;
-            remote_writer
-                .write_all(&buffer[..read])
-                .await
-                .context("write Naive HTTP/1.1 upstream payload")?;
+            match &session {
+                Some(session) => {
+                    crate::relay::write_counted(&mut remote_writer, &buffer[..read], session, true)
+                        .await
+                        .context("write Naive HTTP/1.1 upstream payload")?;
+                }
+                None => {
+                    remote_writer
+                        .write_all(&buffer[..read])
+                        .await
+                        .context("write Naive HTTP/1.1 upstream payload")?;
+                }
+            }
         }
     };
     let download = async {
@@ -1112,7 +1233,14 @@ async fn relay_naive_http1_server_tcp(
                 return Ok::<(), anyhow::Error>(());
             }
             record_naive_download(&session, read).await?;
-            write_naive_h1_data(&mut inbound_writer, &mut state, &buffer[..read]).await?;
+            let written =
+                write_naive_h1_data(&mut inbound_writer, &mut state, &buffer[..read]).await;
+            if written.is_err()
+                && let Some(session) = &session
+            {
+                session.unrecord_download(read);
+            }
+            written?;
         }
     };
     let result = tokio::select! {
@@ -1148,10 +1276,19 @@ async fn relay_naive_http2_server_tcp(
                 return Ok::<(), anyhow::Error>(());
             }
             record_naive_upload(&session, read).await?;
-            remote_writer
-                .write_all(&buffer[..read])
-                .await
-                .context("write Naive HTTP/2 upstream payload")?;
+            match &session {
+                Some(session) => {
+                    crate::relay::write_counted(&mut remote_writer, &buffer[..read], session, true)
+                        .await
+                        .context("write Naive HTTP/2 upstream payload")?;
+                }
+                None => {
+                    remote_writer
+                        .write_all(&buffer[..read])
+                        .await
+                        .context("write Naive HTTP/2 upstream payload")?;
+                }
+            }
         }
     };
     let download = async {
@@ -1166,7 +1303,13 @@ async fn relay_naive_http2_server_tcp(
                 return Ok::<(), anyhow::Error>(());
             }
             record_naive_download(&session, read).await?;
-            send_naive_h2_data(&mut send, &mut state, &buffer[..read]).await?;
+            let written = send_naive_h2_data(&mut send, &mut state, &buffer[..read]).await;
+            if written.is_err()
+                && let Some(session) = &session
+            {
+                session.unrecord_download(read);
+            }
+            written?;
         }
     };
     let result = tokio::select! {
@@ -1202,10 +1345,19 @@ where
                 return Ok::<(), anyhow::Error>(());
             }
             record_naive_upload(&session, read).await?;
-            remote_writer
-                .write_all(&buffer[..read])
-                .await
-                .context("write Naive HTTP/3 upstream payload")?;
+            match &session {
+                Some(session) => {
+                    crate::relay::write_counted(&mut remote_writer, &buffer[..read], session, true)
+                        .await
+                        .context("write Naive HTTP/3 upstream payload")?;
+                }
+                None => {
+                    remote_writer
+                        .write_all(&buffer[..read])
+                        .await
+                        .context("write Naive HTTP/3 upstream payload")?;
+                }
+            }
         }
     };
     let download = async {
@@ -1220,7 +1372,13 @@ where
                 return Ok::<(), anyhow::Error>(());
             }
             record_naive_download(&session, read).await?;
-            send_naive_h3_server_data(&mut send, &mut state, &buffer[..read]).await?;
+            let written = send_naive_h3_server_data(&mut send, &mut state, &buffer[..read]).await;
+            if written.is_err()
+                && let Some(session) = &session
+            {
+                session.unrecord_download(read);
+            }
+            written?;
         }
     };
     let result = tokio::select! {
@@ -1260,25 +1418,22 @@ async fn relay_naive_http1_uot(
             .context("shutdown Naive HTTP/1.1 UOT writer")?;
         Ok::<(), anyhow::Error>(())
     });
-    let mut packet_tasks = JoinSet::new();
+    let mut association = NaiveUotAssociation::start(&request, tx.clone(), session.clone()).await?;
     let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
-        while let Some((destination, payload, connected)) =
+        while let Some((destination, payload, _connected)) =
             take_uot_stream_packet(&request, &mut raw_pending)?
         {
-            spawn_naive_uot_packet(
-                &mut packet_tasks,
-                tx.clone(),
-                destination,
-                payload,
-                connected,
-                session.clone(),
-            );
+            association.enqueue(destination, payload);
         }
         let read = tokio::select! {
             result = writer_tasks.join_next() => {
                 result.context("Naive UOT writer task disappeared")?.context("join Naive UOT writer")??;
                 bail!("Naive UOT writer ended before request EOF");
+            }
+            result = association.wait_failed() => {
+                result?;
+                bail!("Naive UOT association ended before request EOF");
             }
             result = read_naive_h1_data(
             &mut reader,
@@ -1288,7 +1443,7 @@ async fn relay_naive_http1_uot(
         ) => result?,
         };
         if read == 0 {
-            drop(packet_tasks);
+            association.finish().await;
             drop(tx);
             writer_tasks
                 .join_next()
@@ -1329,25 +1484,22 @@ async fn relay_naive_http2_uot(
             .context("finish Naive HTTP/2 UOT response")?;
         Ok::<(), anyhow::Error>(())
     });
-    let mut packet_tasks = JoinSet::new();
+    let mut association = NaiveUotAssociation::start(&request, tx.clone(), session.clone()).await?;
     let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
-        while let Some((destination, payload, connected)) =
+        while let Some((destination, payload, _connected)) =
             take_uot_stream_packet(&request, &mut raw_pending)?
         {
-            spawn_naive_uot_packet(
-                &mut packet_tasks,
-                tx.clone(),
-                destination,
-                payload,
-                connected,
-                session.clone(),
-            );
+            association.enqueue(destination, payload);
         }
         let read = tokio::select! {
             result = writer_tasks.join_next() => {
                 result.context("Naive UOT writer task disappeared")?.context("join Naive UOT writer")??;
                 bail!("Naive UOT writer ended before request EOF");
+            }
+            result = association.wait_failed() => {
+                result?;
+                bail!("Naive UOT association ended before request EOF");
             }
             result = read_naive_h2_data(
             &mut recv,
@@ -1358,7 +1510,7 @@ async fn relay_naive_http2_uot(
         ) => result?,
         };
         if read == 0 {
-            drop(packet_tasks);
+            association.finish().await;
             drop(tx);
             writer_tasks
                 .join_next()
@@ -1397,30 +1549,27 @@ where
             .context("finish Naive HTTP/3 UOT response")?;
         Ok::<(), anyhow::Error>(())
     });
-    let mut packet_tasks = JoinSet::new();
+    let mut association = NaiveUotAssociation::start(&request, tx.clone(), session.clone()).await?;
     let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
-        while let Some((destination, payload, connected)) =
+        while let Some((destination, payload, _connected)) =
             take_uot_stream_packet(&request, &mut raw_pending)?
         {
-            spawn_naive_uot_packet(
-                &mut packet_tasks,
-                tx.clone(),
-                destination,
-                payload,
-                connected,
-                session.clone(),
-            );
+            association.enqueue(destination, payload);
         }
         let read = tokio::select! {
             result = writer_tasks.join_next() => {
                 result.context("Naive UOT writer task disappeared")?.context("join Naive UOT writer")??;
                 bail!("Naive UOT writer ended before request EOF");
             }
+            result = association.wait_failed() => {
+                result?;
+                bail!("Naive UOT association ended before request EOF");
+            }
             result = read_naive_h3_server_data(&mut recv, &mut naive_pending, &mut read_state, &mut buffer) => result?,
         };
         if read == 0 {
-            drop(packet_tasks);
+            association.finish().await;
             drop(tx);
             writer_tasks
                 .join_next()
@@ -1572,67 +1721,346 @@ fn legacy_uot_request() -> uot::UotRequest {
     }
 }
 
-fn spawn_naive_uot_packet(
-    tasks: &mut JoinSet<()>,
-    tx: mpsc::Sender<Vec<u8>>,
-    destination: ProxyTarget,
-    payload: Vec<u8>,
-    connected: bool,
-    session: Option<CoreSession>,
-) {
-    while let Some(result) = tasks.try_join_next() {
-        if let Err(error) = result {
-            tracing::warn!("Naive UOT packet task failed: {error:?}");
-        }
-    }
-    if tasks.len() >= MAX_NAIVE_UOT_PACKETS {
-        tracing::debug!("discard Naive UOT packet: outstanding packet limit reached");
-        return;
-    }
-    tasks.spawn(async move {
-        if let Err(error) =
-            relay_naive_uot_packet(tx, destination, payload, connected, session).await
-        {
-            tracing::warn!("Naive UOT packet failed: {error:?}");
-        }
-    });
+/// One UDP association for a Naive UOT stream: a single routed
+/// socket shared by every packet on the stream, an ordered
+/// bounded uplink queue drained by one sender task, and one
+/// downlink task forwarding replies to the stream writer.
+///
+/// This replaces the previous per-packet shape (a fresh socket
+/// and task per packet, capped at 64 outstanding): that churned
+/// ephemeral source ports, reordered packets through parallel
+/// routing/limiter work, dropped every packet past the 64th
+/// while replies were still outstanding (each task waited up
+/// to 60s for replies), reported the destination as the reply
+/// source even when the reply came from elsewhere, and
+/// discarded in-flight replies when the client half-closed.
+/// The shared-socket shape matches the Shadowsocks/AnyTLS UOT
+/// handlers; reply sources are still filtered against the
+/// destinations the client actually contacted.
+struct NaiveUotAssociation {
+    uplink: Option<mpsc::Sender<(ProxyTarget, Vec<u8>)>>,
+    queued_bytes: Arc<AtomicUsize>,
+    drops: crate::io_util::DropCounter,
+    eof: watch::Sender<bool>,
+    drain_grace: Duration,
+    drain_cap: Duration,
+    uplink_handle: Option<JoinHandle<Result<()>>>,
+    downlink_handle: Option<JoinHandle<Result<()>>>,
 }
 
-async fn relay_naive_uot_packet(
-    tx: mpsc::Sender<Vec<u8>>,
-    destination: ProxyTarget,
-    payload: Vec<u8>,
-    connected: bool,
-    session: Option<CoreSession>,
-) -> Result<()> {
-    let outbound = crate::server_routing::RoutedUdpSocket::bind_dual_stack().await?;
-    let disabled = CoreSession::disabled();
-    let effective = session.as_ref().unwrap_or(&disabled);
-    if !outbound
-        .send_routed_counted(effective, &destination, &payload)
+impl NaiveUotAssociation {
+    async fn start(
+        request: &uot::UotRequest,
+        tx: mpsc::Sender<Vec<u8>>,
+        session: Option<CoreSession>,
+    ) -> Result<Self> {
+        Self::start_with_drain(
+            request,
+            tx,
+            session,
+            NAIVE_UOT_EOF_DRAIN_GRACE,
+            NAIVE_UOT_EOF_DRAIN_CAP,
+        )
         .await
-        .context("send Naive UOT payload")?
-    {
-        return Ok(());
     }
-    while let Ok(received) = tokio::time::timeout(
-        NAIVE_UDP_SESSION_TIMEOUT,
-        outbound.recv_from_expected(&destination),
-    )
-    .await
-    {
-        let (_source, payload) = received.context("receive Naive UOT response")?;
-        record_naive_download(&session, payload.len()).await?;
-        let packet = if connected {
-            uot::encode_connect_packet(&payload)?
-        } else {
-            uot::encode_associate_packet(&destination, &payload)?
+
+    async fn start_with_drain(
+        request: &uot::UotRequest,
+        tx: mpsc::Sender<Vec<u8>>,
+        session: Option<CoreSession>,
+        drain_grace: Duration,
+        drain_cap: Duration,
+    ) -> Result<Self> {
+        let socket = Arc::new(
+            crate::server_routing::RoutedUdpSocket::bind_dual_stack()
+                .await
+                .context("bind Naive UOT UDP socket")?,
+        );
+        let destinations: Arc<StdMutex<VecDeque<ProxyTarget>>> =
+            Arc::new(StdMutex::new(VecDeque::new()));
+        let (uplink, mut uplink_rx) =
+            mpsc::channel::<(ProxyTarget, Vec<u8>)>(NAIVE_UOT_UPLINK_QUEUE);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let (eof, eof_rx) = watch::channel(false);
+
+        let uplink_handle = {
+            let socket = socket.clone();
+            let destinations = destinations.clone();
+            let queued_bytes = queued_bytes.clone();
+            let session = session.clone();
+            let associate = !request.is_connect;
+            tokio::spawn(async move {
+                let disabled = CoreSession::disabled();
+                let effective = session.as_ref().unwrap_or(&disabled);
+                while let Some((destination, payload)) = uplink_rx.recv().await {
+                    crate::io_util::release_queued_bytes(&queued_bytes, payload.len());
+                    if effective.is_cancelled() {
+                        bail!("core session cancelled");
+                    }
+                    if associate {
+                        // Record before sending so a fast reply
+                        // is not filtered out; the destination
+                        // was client-requested either way, and a
+                        // routing-blocked packet never reveals
+                        // our ephemeral port to it.
+                        remember_uot_destination(&destinations, destination.clone());
+                    }
+                    // One destination's resolve/send failure must
+                    // not kill the association for the rest.
+                    if let Err(error) = socket
+                        .send_routed_counted(effective, &destination, &payload)
+                        .await
+                    {
+                        tracing::debug!(
+                            ?error,
+                            destination = %target_name(&destination),
+                            "send Naive UOT payload failed"
+                        );
+                    }
+                }
+                Ok(())
+            })
         };
-        if tx.send(packet).await.is_err() {
-            return Ok(());
+
+        let downlink_handle = {
+            let connect_destination = request.is_connect.then(|| request.destination.clone());
+            tokio::spawn(run_naive_uot_downlink(
+                socket,
+                connect_destination,
+                destinations,
+                tx,
+                session,
+                eof_rx,
+                drain_grace,
+                drain_cap,
+            ))
+        };
+
+        Ok(Self {
+            uplink: Some(uplink),
+            queued_bytes,
+            drops: crate::io_util::DropCounter::new(),
+            eof,
+            drain_grace,
+            drain_cap,
+            uplink_handle: Some(uplink_handle),
+            downlink_handle: Some(downlink_handle),
+        })
+    }
+
+    /// Queue one packet for ordered sending. Overflow (packet
+    /// count or byte budget) drops the packet unbilled.
+    fn enqueue(&self, destination: ProxyTarget, payload: Vec<u8>) {
+        let Some(uplink) = &self.uplink else {
+            return;
+        };
+        if !crate::io_util::try_reserve_queued_bytes(
+            &self.queued_bytes,
+            payload.len(),
+            NAIVE_UOT_UPLINK_QUEUE_BYTES,
+        ) {
+            self.log_drop();
+            return;
+        }
+        let payload_len = payload.len();
+        if uplink.try_send((destination, payload)).is_err() {
+            crate::io_util::release_queued_bytes(&self.queued_bytes, payload_len);
+            self.log_drop();
         }
     }
-    Ok(())
+
+    fn log_drop(&self) {
+        if let Some(total) = self.drops.record() {
+            tracing::debug!(total, "Naive UOT uplink queue full; dropping packets");
+        }
+    }
+
+    /// Resolves when either association task ends (only errors
+    /// and session cancellation end them before stream EOF).
+    async fn wait_failed(&mut self) -> Result<()> {
+        let Self {
+            uplink_handle,
+            downlink_handle,
+            ..
+        } = self;
+        tokio::select! {
+            result = async {
+                match uplink_handle {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            } => result.context("join Naive UOT uplink task")?,
+            result = async {
+                match downlink_handle {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            } => result.context("join Naive UOT downlink task")?,
+        }
+    }
+
+    /// Client half-closed: drain queued uplink packets, then
+    /// keep forwarding replies for a bounded grace period
+    /// instead of discarding them with the request EOF.
+    async fn finish(&mut self) {
+        self.uplink = None;
+        // Bounded waits: a sender stuck in DNS resolution or a
+        // limiter sleep, or a downlink stuck behind a writer
+        // whose client stopped reading, must not pin the stream
+        // (and its admission permit) past the drain budget.
+        if let Some(mut handle) = self.uplink_handle.take()
+            && tokio::time::timeout(self.drain_grace, &mut handle)
+                .await
+                .is_err()
+        {
+            tracing::debug!("Naive UOT uplink drain timed out at EOF; aborting");
+            handle.abort();
+        }
+        let _ = self.eof.send(true);
+        if let Some(mut handle) = self.downlink_handle.take() {
+            let budget = self.drain_cap + self.drain_grace;
+            match tokio::time::timeout(budget, &mut handle).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => {
+                    tracing::debug!(?error, "Naive UOT downlink ended with error at EOF");
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(?error, "Naive UOT downlink task failed at EOF");
+                }
+                Err(_) => {
+                    tracing::debug!("Naive UOT downlink drain timed out at EOF; aborting");
+                    handle.abort();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for NaiveUotAssociation {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.uplink_handle {
+            handle.abort();
+        }
+        if let Some(handle) = &self.downlink_handle {
+            handle.abort();
+        }
+    }
+}
+
+/// Remember a contacted destination for reply filtering,
+/// refreshing its recency and evicting the oldest beyond the
+/// cap.
+fn remember_uot_destination(
+    destinations: &StdMutex<VecDeque<ProxyTarget>>,
+    destination: ProxyTarget,
+) {
+    let mut destinations = destinations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(position) = destinations.iter().position(|known| *known == destination) {
+        destinations.remove(position);
+    }
+    destinations.push_back(destination);
+    while destinations.len() > MAX_NAIVE_UOT_DESTINATIONS {
+        destinations.pop_front();
+    }
+}
+
+async fn run_naive_uot_downlink(
+    socket: Arc<crate::server_routing::RoutedUdpSocket>,
+    connect_destination: Option<ProxyTarget>,
+    destinations: Arc<StdMutex<VecDeque<ProxyTarget>>>,
+    tx: mpsc::Sender<Vec<u8>>,
+    session: Option<CoreSession>,
+    mut eof: watch::Receiver<bool>,
+    drain_grace: Duration,
+    drain_cap: Duration,
+) -> Result<()> {
+    let disabled = CoreSession::disabled();
+    let effective = session.as_ref().unwrap_or(&disabled);
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let mut drain_cap_at = tokio::time::Instant::now();
+    loop {
+        let received = tokio::select! {
+            _ = effective.cancelled() => bail!("core session cancelled"),
+            changed = eof.changed(), if drain_deadline.is_none() => {
+                // Sender dropped (association torn down) also
+                // counts as EOF for draining purposes.
+                let _ = changed;
+                let now = tokio::time::Instant::now();
+                drain_cap_at = now + drain_cap;
+                drain_deadline = Some(now + drain_grace);
+                continue;
+            }
+            _ = async {
+                match drain_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => return Ok(()),
+            received = socket.recv() => received.context("receive Naive UOT response")?,
+        };
+        let (source, payload) = received;
+        let accepted = match &connect_destination {
+            Some(destination) => socket.source_matches_expected(destination, &source),
+            None => {
+                let destinations = destinations
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                destinations
+                    .iter()
+                    .any(|destination| socket.source_matches_expected(destination, &source))
+            }
+        };
+        if !accepted {
+            tracing::debug!(
+                source = %target_name(&source),
+                "dropping Naive UOT reply from uncontacted source"
+            );
+            continue;
+        }
+        // Encode before charging; refund if the writer queue is
+        // gone and the packet is never delivered.
+        let packet = if connect_destination.is_some() {
+            uot::encode_connect_packet(&payload)?
+        } else {
+            uot::encode_associate_packet(&source, &payload)?
+        };
+        record_naive_download(&session, payload.len()).await?;
+        // The writer queue wait must still observe cancellation
+        // and the EOF drain deadline: a client that stopped
+        // reading would otherwise pin this task (and `finish`)
+        // forever behind a full queue.
+        let sent = tokio::select! {
+            _ = effective.cancelled() => {
+                if let Some(session) = &session {
+                    session.unrecord_download(payload.len());
+                }
+                bail!("core session cancelled");
+            }
+            _ = async {
+                match drain_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(session) = &session {
+                    session.unrecord_download(payload.len());
+                }
+                return Ok(());
+            }
+            result = tx.send(packet) => result,
+        };
+        if sent.is_err() {
+            if let Some(session) = &session {
+                session.unrecord_download(payload.len());
+            }
+            return Ok(());
+        }
+        if drain_deadline.is_some() {
+            drain_deadline = Some((tokio::time::Instant::now() + drain_grace).min(drain_cap_at));
+        }
+    }
 }
 
 async fn relay_naive_tcp(
@@ -1889,7 +2317,7 @@ async fn handle_naive_udp_h1(
         let peer = peer.clone();
         let session = session.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, next_peer) = udp
                     .recv_from(&mut buffer)
@@ -1959,7 +2387,7 @@ async fn handle_naive_udp_h2(
         let peer = peer.clone();
         let session = session.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, next_peer) = udp
                     .recv_from(&mut buffer)
@@ -2032,7 +2460,7 @@ async fn handle_naive_udp_h3(
         let peer = peer.clone();
         let session = session.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, next_peer) = udp
                     .recv_from(&mut buffer)

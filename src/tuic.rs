@@ -37,9 +37,18 @@ const DEFAULT_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const TUIC_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
 const TUIC_CONN_RECEIVE_WINDOW: u32 = 20 * 1024 * 1024;
 const TUIC_MAX_INCOMING_STREAMS: u32 = 1024;
-const TUIC_DATAGRAM_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+/// See HY2_DATAGRAM_BUFFER_SIZE: lazy queue cap, 2 MiB queues
+/// ~1400 MTU datagrams; stream/conn windows untouched (BDP).
+const TUIC_DATAGRAM_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 const TUIC_MAX_UNI_COMMAND: usize = u16::MAX as usize + 512;
 const UDP_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Idle TUIC UDP associations are reaped after this long with no
+/// packet in either direction, matching Hysteria/Hysteria2.
+/// Without a reaper, associations (socket + two tasks each) lived
+/// until dissociate or connection close, so a long-lived
+/// connection accumulated them up to the per-connection cap and
+/// then dropped new associations.
+const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const PACKET_COMMAND_FIXED_LEN: usize = 10;
 
 #[derive(Clone, Debug)]
@@ -114,7 +123,8 @@ struct TuicClientInner {
 struct TuicPacket {
     assoc_id: u16,
     target: ProxyTarget,
-    payload: Vec<u8>,
+    /// Slice of the received datagram/command (zero-copy decode).
+    payload: Bytes,
 }
 
 struct TuicFragmentBuffer {
@@ -130,15 +140,62 @@ struct TuicPacketCommand {
     frag_total: u8,
     frag_id: u8,
     target: Option<ProxyTarget>,
-    payload: Vec<u8>,
+    payload: Bytes,
 }
 
 type ServerUdpSessions = Arc<Mutex<HashMap<u16, Arc<ServerUdpSession>>>>;
 type SharedFragments = Arc<Mutex<HashMap<(u16, u16), TuicFragmentBuffer>>>;
 
+/// Bounded per-association outbound queue; see the Hysteria2
+/// `UDP_OUTBOUND_QUEUE` rationale. The datagram dispatch task only
+/// decodes and enqueues, so one slow target cannot stall every
+/// association on the connection. Queue-full drops are never
+/// billed (billing is inside `send_routed_counted`).
+const UDP_OUTBOUND_QUEUE: usize = 128;
+/// Server UDP associations per connection; see Hysteria2
+/// `MAX_SERVER_UDP_SESSIONS`. assoc_id is client-chosen u16, so
+/// without a cap one authenticated client could pin 65536
+/// sockets and task pairs until the idle reaper noticed.
+const MAX_SERVER_UDP_SESSIONS: usize = 1024;
+
+fn udp_session_creation_allowed(current: usize, cap: usize) -> bool {
+    current < cap
+}
+
 struct ServerUdpSession {
-    socket: Arc<crate::server_routing::RoutedUdpSocket>,
+    /// Last packet in either direction; drives the idle reaper.
+    /// Shared with the response task so receive-only flows are
+    /// not reaped while responses are still arriving.
+    last_seen: Arc<StdMutex<Instant>>,
+    drops: crate::io_util::DropCounter,
+    outbound: mpsc::Sender<(ProxyTarget, Bytes)>,
     response_handle: StdMutex<JoinHandle<()>>,
+    send_handle: StdMutex<JoinHandle<()>>,
+}
+
+impl ServerUdpSession {
+    /// See Hysteria2's `ServerUdpSession::is_dead`: a session
+    /// whose response/send task ended must be recreated on the
+    /// next packet, not blackholed until the idle reaper —
+    /// uplink touches would keep it alive indefinitely.
+    fn is_dead(&self) -> bool {
+        let response_dead = match self.response_handle.lock() {
+            Ok(handle) => handle.is_finished(),
+            Err(poisoned) => poisoned.into_inner().is_finished(),
+        };
+        let send_dead = match self.send_handle.lock() {
+            Ok(handle) => handle.is_finished(),
+            Err(poisoned) => poisoned.into_inner().is_finished(),
+        };
+        response_dead || send_dead
+    }
+
+    fn touch(&self) {
+        *self
+            .last_seen
+            .lock()
+            .expect("TUIC UDP session time poisoned") = Instant::now();
+    }
 }
 
 struct TuicAuthState {
@@ -160,6 +217,10 @@ impl Drop for TuicClientInner {
 impl Drop for ServerUdpSession {
     fn drop(&mut self) {
         match self.response_handle.lock() {
+            Ok(handle) => handle.abort(),
+            Err(poisoned) => poisoned.into_inner().abort(),
+        }
+        match self.send_handle.lock() {
             Ok(handle) => handle.abort(),
             Err(poisoned) => poisoned.into_inner().abort(),
         }
@@ -193,6 +254,14 @@ impl TuicAuthState {
     async fn set_error(&self, error: String) {
         *self.error.lock().await = Some(error);
         self.notify.notify_waiters();
+    }
+
+    /// Non-blocking session lookup for the datagram dispatch path:
+    /// a packet that arrives before authentication must be dropped,
+    /// never awaited — awaiting it would stall dispatch for the
+    /// whole connection behind a client that may never auth.
+    async fn try_session(&self) -> Option<CoreSession> {
+        self.session.lock().await.clone()
     }
 
     async fn wait_session(&self) -> Result<CoreSession> {
@@ -312,10 +381,15 @@ pub async fn run_tuic_server_with_core(config: TuicServerConfig, core: ProxyCore
     let endpoint = build_server_endpoint(&config)?;
     tracing::info!("TUIC server listening on {}", endpoint.local_addr()?);
     while let Some(incoming) = endpoint.accept().await {
+        let Some(admission) = crate::admission::try_admit(incoming.remote_address()) else {
+            incoming.refuse();
+            continue;
+        };
         let users = tuic_user_map(&config)?;
         let core = core.clone();
         let udp_enabled = config.udp;
         tokio::spawn(async move {
+            let _admission = admission;
             let peer = incoming.remote_address();
             let started = std::time::Instant::now();
             match incoming.await {
@@ -487,7 +561,7 @@ async fn handle_tuic_socks_client(
                 }
             };
             socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
-            tracing::info!("TUIC proxying {}", target_name(&target));
+            tracing::debug!("TUIC proxying {}", target_name(&target));
             relay_tuic_tcp(local, stream).await
         }
         socks::SocksRequest::UdpAssociate => {
@@ -552,7 +626,7 @@ async fn handle_tuic_udp_associate(mut control: TcpStream, client: TuicClient) -
         let udp = udp.clone();
         let client = client.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, peer) = udp
                     .recv_from(&mut buffer)
@@ -651,11 +725,14 @@ async fn run_client_uni_dispatch(
         };
         tokio::spawn(async move {
             let result = async {
-                let bytes = stream
-                    .read_to_end(TUIC_MAX_UNI_COMMAND)
-                    .await
-                    .context("read TUIC unidirectional command")?;
-                handle_client_packet_bytes(&inner, &bytes).await
+                let bytes = tokio::time::timeout(
+                    crate::io_util::HANDSHAKE_TIMEOUT,
+                    stream.read_to_end(TUIC_MAX_UNI_COMMAND),
+                )
+                .await
+                .context("TUIC unidirectional command timed out")?
+                .context("read TUIC unidirectional command")?;
+                handle_client_packet_bytes(&inner, &Bytes::from(bytes)).await
             }
             .await;
             if let Err(error) = result {
@@ -665,7 +742,7 @@ async fn run_client_uni_dispatch(
     }
 }
 
-async fn handle_client_packet_bytes(inner: &TuicClientInner, bytes: &[u8]) -> Result<()> {
+async fn handle_client_packet_bytes(inner: &TuicClientInner, bytes: &Bytes) -> Result<()> {
     ensure!(bytes.len() >= 2, "TUIC command is too short");
     ensure!(
         bytes[0] == TUIC_VERSION,
@@ -705,6 +782,22 @@ async fn handle_tuic_connection(
 ) -> Result<()> {
     let peer = connection.remote_address();
     let auth = Arc::new(TuicAuthState::new());
+    {
+        // Authentication deadline, consistent with the other
+        // server handshakes: a connection that never
+        // authenticates (heartbeats alone keep QUIC alive)
+        // must not hold its admission permit indefinitely.
+        let connection = connection.clone();
+        let auth = auth.clone();
+        tokio::spawn(async move {
+            if tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, auth.wait_session())
+                .await
+                .is_err()
+            {
+                connection.close(VarInt::from_u32(0), b"auth timeout");
+            }
+        });
+    }
     {
         // User removed at the panel (quota/expire/ban): close the
         // whole QUIC connection once the authenticated session is
@@ -800,13 +893,18 @@ async fn run_server_uni_loop(
         let core = core.clone();
         tokio::spawn(async move {
             let result = async {
-                let bytes = stream
-                    .read_to_end(TUIC_MAX_UNI_COMMAND)
-                    .await
-                    .context("read TUIC server unidirectional command")?;
+                // Preface bound: a uni command stream that never
+                // finishes must not pin this task.
+                let bytes = tokio::time::timeout(
+                    crate::io_util::HANDSHAKE_TIMEOUT,
+                    stream.read_to_end(TUIC_MAX_UNI_COMMAND),
+                )
+                .await
+                .context("TUIC server unidirectional command timed out")?
+                .context("read TUIC server unidirectional command")?;
                 handle_server_command_bytes(
                     &connection,
-                    &bytes,
+                    &Bytes::from(bytes),
                     &users,
                     &auth,
                     &udp_sessions,
@@ -833,8 +931,18 @@ async fn run_server_datagram_loop(
     udp_fragments: SharedFragments,
     udp_enabled: bool,
 ) {
+    // Periodic idle/fragment cleanup, as in Hysteria2's datagram
+    // dispatch. This loop always runs for the connection, so it
+    // also reaps associations created via uni-stream packets.
+    let mut cleanup = tokio::time::interval(UDP_FRAGMENT_TIMEOUT);
     loop {
-        let datagram = match connection.read_datagram().await {
+        let datagram = match tokio::select! {
+            _ = cleanup.tick() => {
+                cleanup_server_udp_state(&udp_sessions, &udp_fragments).await;
+                continue;
+            }
+            datagram = connection.read_datagram() => datagram,
+        } {
             Ok(datagram) => datagram,
             Err(error) => {
                 tracing::debug!("TUIC server datagram receiver stopped: {error:?}");
@@ -859,7 +967,7 @@ async fn run_server_datagram_loop(
 
 async fn handle_server_datagram_bytes(
     connection: &quinn::Connection,
-    bytes: &[u8],
+    bytes: &Bytes,
     auth: &Arc<TuicAuthState>,
     udp_sessions: &ServerUdpSessions,
     udp_fragments: &SharedFragments,
@@ -892,7 +1000,7 @@ async fn handle_server_datagram_bytes(
 
 async fn handle_server_command_bytes(
     connection: &quinn::Connection,
-    bytes: &[u8],
+    bytes: &Bytes,
     users: &HashMap<[u8; 16], TuicUser>,
     auth: &Arc<TuicAuthState>,
     udp_sessions: &ServerUdpSessions,
@@ -921,8 +1029,12 @@ async fn handle_server_command_bytes(
         }
         CMD_PACKET => {
             let _ = parse_packet_command(bytes)?;
-            if auth.wait_session().await.is_err() {
-                return Ok(());
+            // Bounded: a client that never authenticates must not
+            // pin this task (and its buffers) forever.
+            match tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, auth.wait_session()).await
+            {
+                Ok(Ok(_)) => {}
+                _ => return Ok(()),
             }
             handle_server_packet_bytes(
                 connection,
@@ -941,8 +1053,10 @@ async fn handle_server_command_bytes(
                 "TUIC dissociate command length is invalid"
             );
             let _assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
-            if auth.wait_session().await.is_err() {
-                return Ok(());
+            match tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, auth.wait_session()).await
+            {
+                Ok(Ok(_)) => {}
+                _ => return Ok(()),
             }
             udp_sessions.lock().await.remove(&_assoc_id);
             Ok(())
@@ -954,7 +1068,7 @@ async fn handle_server_command_bytes(
 
 async fn handle_server_packet_bytes(
     connection: &quinn::Connection,
-    bytes: &[u8],
+    bytes: &Bytes,
     auth: &Arc<TuicAuthState>,
     udp_sessions: &ServerUdpSessions,
     udp_fragments: &SharedFragments,
@@ -962,7 +1076,15 @@ async fn handle_server_packet_bytes(
     mode: TuicUdpRelayMode,
 ) -> Result<()> {
     ensure!(udp_enabled, "TUIC UDP is disabled by server config");
-    let session = auth.wait_session().await?;
+    // Drop pre-auth packets instead of waiting for auth: this runs
+    // on the connection's single datagram dispatch task, so waiting
+    // here head-of-line blocks every association. The uni-stream
+    // caller waits for auth (bounded) before calling, so legitimate
+    // stream-mode packets still find the session present.
+    let Some(session) = auth.try_session().await else {
+        tracing::debug!("dropping TUIC UDP packet received before authentication");
+        return Ok(());
+    };
     ensure!(!session.is_cancelled(), "core session cancelled");
     let packet = parse_packet_command(bytes)?;
     let packet = {
@@ -972,7 +1094,7 @@ async fn handle_server_packet_bytes(
     let Some(packet) = packet else {
         return Ok(());
     };
-    let udp_session = get_server_udp_session(
+    let Some(udp_session) = get_server_udp_session(
         connection,
         udp_sessions,
         packet.assoc_id,
@@ -980,12 +1102,27 @@ async fn handle_server_packet_bytes(
         false,
         session.clone(),
     )
-    .await?;
-    udp_session
-        .socket
-        .send_routed_counted(&session, &packet.target, &packet.payload)
-        .await
-        .context("send TUIC UDP payload")?;
+    .await?
+    else {
+        tracing::debug!(
+            assoc_id = packet.assoc_id,
+            "TUIC UDP session limit reached; dropping packet"
+        );
+        return Ok(());
+    };
+    if udp_session
+        .outbound
+        .try_send((packet.target, packet.payload))
+        .is_err()
+        && let Some(total) = udp_session.drops.record()
+    {
+        tracing::debug!(
+            assoc_id = packet.assoc_id,
+            total,
+            "TUIC UDP outbound queue full; dropping packets"
+        );
+    }
+    udp_session.touch();
     Ok(())
 }
 
@@ -1022,25 +1159,33 @@ async fn handle_server_bi_stream(
     mut recv: quinn::RecvStream,
     auth: Arc<TuicAuthState>,
 ) -> Result<()> {
-    let mut header = [0u8; 2];
-    recv.read_exact(&mut header)
-        .await
-        .context("read TUIC bidirectional command header")?;
-    ensure!(
-        header[0] == TUIC_VERSION,
-        "unsupported TUIC version {}",
-        header[0]
-    );
-    ensure!(
-        header[1] == CMD_CONNECT,
-        "unexpected TUIC bidirectional command type {}",
-        header[1]
-    );
-    let target = read_tuic_address(&mut recv)
-        .await?
-        .context("TUIC connect target address is none")?;
-    let session = auth.wait_session().await?;
-    ensure!(!session.is_cancelled(), "core session cancelled");
+    // The whole preface (header, target, auth wait) is bounded: a
+    // slow-loris stream or a client that never authenticates must
+    // not pin a task indefinitely.
+    let (target, session) = tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, async {
+        let mut header = [0u8; 2];
+        recv.read_exact(&mut header)
+            .await
+            .context("read TUIC bidirectional command header")?;
+        ensure!(
+            header[0] == TUIC_VERSION,
+            "unsupported TUIC version {}",
+            header[0]
+        );
+        ensure!(
+            header[1] == CMD_CONNECT,
+            "unexpected TUIC bidirectional command type {}",
+            header[1]
+        );
+        let target = read_tuic_address(&mut recv)
+            .await?
+            .context("TUIC connect target address is none")?;
+        let session = auth.wait_session().await?;
+        ensure!(!session.is_cancelled(), "core session cancelled");
+        Ok::<_, anyhow::Error>((target, session))
+    })
+    .await
+    .context("TUIC connect preface timed out")??;
     let remote = match crate::server_routing::dial_tcp_routed(&session, &target, &mut recv).await {
         Ok(remote) => remote,
         Err(error) => {
@@ -1053,6 +1198,56 @@ async fn handle_server_bi_stream(
     relay_split_counted(recv, send, remote_reader, remote_writer, session, "TUIC").await
 }
 
+/// Three-phase get-or-create, mirroring Hysteria2's
+/// `get_or_create_server_udp_session`: check under the lock,
+/// bind/spawn unlocked (a slow bind must not stall every other
+/// association's lookup — the previous form held the sessions
+/// lock across `bind_dual_stack().await`), then relock and
+/// recheck before inserting. A concurrent creator for the same
+/// id wins the insert; the loser's session is dropped, which
+/// aborts its response/send tasks via Drop. The cap is
+/// rechecked at insert so concurrent creators cannot overshoot
+/// it. `Ok(None)` = cap reached; caller drops the packet.
+async fn get_or_create_session<S, F, Fut>(
+    sessions: &Arc<Mutex<HashMap<u16, Arc<S>>>>,
+    assoc_id: u16,
+    cap: usize,
+    is_dead: fn(&S) -> bool,
+    create: F,
+) -> Result<Option<Arc<S>>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<S>>>,
+{
+    {
+        let mut sessions = sessions.lock().await;
+        if let Some(session) = sessions.get(&assoc_id).cloned() {
+            if !is_dead(&session) {
+                return Ok(Some(session));
+            }
+            sessions.remove(&assoc_id);
+        }
+        if !udp_session_creation_allowed(sessions.len(), cap) {
+            return Ok(None);
+        }
+    }
+    let session = create().await?;
+    {
+        let mut sessions = sessions.lock().await;
+        if let Some(existing) = sessions.get(&assoc_id).cloned() {
+            if !is_dead(&existing) {
+                return Ok(Some(existing));
+            }
+            sessions.remove(&assoc_id);
+        }
+        if !udp_session_creation_allowed(sessions.len(), cap) {
+            return Ok(None);
+        }
+        sessions.insert(assoc_id, session.clone());
+    }
+    Ok(Some(session))
+}
+
 async fn get_server_udp_session(
     connection: &quinn::Connection,
     sessions: &ServerUdpSessions,
@@ -1060,34 +1255,62 @@ async fn get_server_udp_session(
     mode: TuicUdpRelayMode,
     _bind_ipv6: bool,
     core: CoreSession,
-) -> Result<Arc<ServerUdpSession>> {
-    let mut sessions = sessions.lock().await;
-    if let Some(session) = sessions.get(&assoc_id).cloned() {
-        return Ok(session);
-    }
-    let socket = Arc::new(crate::server_routing::RoutedUdpSocket::bind_dual_stack().await?);
-    let response_socket = socket.clone();
-    let response_connection = connection.clone();
-    let response_core = core.clone();
-    let response_handle = tokio::spawn(async move {
-        if let Err(error) = run_server_udp_responses(
-            response_connection,
-            assoc_id,
-            response_socket,
-            mode,
-            response_core,
-        )
-        .await
-        {
-            tracing::warn!("TUIC UDP response loop failed: {error:?}");
-        }
-    });
-    let session = Arc::new(ServerUdpSession {
-        socket,
-        response_handle: StdMutex::new(response_handle),
-    });
-    sessions.insert(assoc_id, session.clone());
-    Ok(session)
+) -> Result<Option<Arc<ServerUdpSession>>> {
+    get_or_create_session(
+        sessions,
+        assoc_id,
+        MAX_SERVER_UDP_SESSIONS,
+        ServerUdpSession::is_dead,
+        || async {
+            let socket = Arc::new(crate::server_routing::RoutedUdpSocket::bind_dual_stack().await?);
+            let last_seen = Arc::new(StdMutex::new(Instant::now()));
+            let response_socket = socket.clone();
+            let response_connection = connection.clone();
+            let response_core = core.clone();
+            let response_last_seen = last_seen.clone();
+            let response_handle = tokio::spawn(async move {
+                if let Err(error) = run_server_udp_responses(
+                    response_connection,
+                    assoc_id,
+                    response_socket,
+                    mode,
+                    response_core,
+                    response_last_seen,
+                )
+                .await
+                {
+                    tracing::warn!("TUIC UDP response loop failed: {error:?}");
+                }
+            });
+            let (outbound, mut outbound_rx) =
+                mpsc::channel::<(ProxyTarget, Bytes)>(UDP_OUTBOUND_QUEUE);
+            let send_socket = socket.clone();
+            let send_core = core.clone();
+            let send_handle = tokio::spawn(async move {
+                while let Some((target, payload)) = outbound_rx.recv().await {
+                    if let Err(error) = send_socket
+                        .send_routed_counted(&send_core, &target, &payload)
+                        .await
+                    {
+                        tracing::debug!(
+                            ?error,
+                            assoc_id,
+                            target = %target_name(&target),
+                            "send TUIC UDP payload failed"
+                        );
+                    }
+                }
+            });
+            Ok(Arc::new(ServerUdpSession {
+                last_seen,
+                drops: crate::io_util::DropCounter::new(),
+                outbound,
+                response_handle: StdMutex::new(response_handle),
+                send_handle: StdMutex::new(send_handle),
+            }))
+        },
+    )
+    .await
 }
 
 async fn run_server_udp_responses(
@@ -1096,6 +1319,7 @@ async fn run_server_udp_responses(
     socket: Arc<crate::server_routing::RoutedUdpSocket>,
     mode: TuicUdpRelayMode,
     core: CoreSession,
+    last_seen: Arc<StdMutex<Instant>>,
 ) -> Result<()> {
     let mut packet_id = 1u16;
     loop {
@@ -1105,10 +1329,49 @@ async fn run_server_udp_responses(
                 result.context("receive TUIC UDP response")?
             }
         };
+        *last_seen.lock().expect("TUIC UDP session time poisoned") = Instant::now();
         core.record_download(payload.len()).await?;
-        send_packet_commands(&connection, mode, assoc_id, packet_id, &source, &payload).await?;
+        let sent =
+            send_packet_commands(&connection, mode, assoc_id, packet_id, &source, &payload).await;
+        if sent.is_err() {
+            // Charged before sending (quota/limiter gate); a
+            // failed send must not bill an undelivered packet.
+            // Fragmented sends may have delivered a prefix, but
+            // the association is unusable after this error and
+            // the refund is bounded by one packet.
+            core.unrecord_download(payload.len());
+        }
+        sent?;
         packet_id = packet_id.wrapping_add(1);
     }
+}
+
+/// Reap idle UDP associations and stale fragment buffers.
+/// Dropping a session aborts its response/send tasks via Drop.
+async fn cleanup_server_udp_state(sessions: &ServerUdpSessions, fragments: &SharedFragments) {
+    let now = Instant::now();
+    fragments
+        .lock()
+        .await
+        .retain(|_, buffer| now.duration_since(buffer.created_at) <= UDP_FRAGMENT_TIMEOUT);
+    let expired = {
+        let mut guard = sessions.lock().await;
+        let ids = guard
+            .iter()
+            .filter_map(|(id, session)| {
+                let last_seen = *session
+                    .last_seen
+                    .lock()
+                    .expect("TUIC UDP session time poisoned");
+                (now.saturating_duration_since(last_seen) >= UDP_SESSION_IDLE_TIMEOUT)
+                    .then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|id| guard.remove(&id))
+            .collect::<Vec<_>>()
+    };
+    drop(expired);
 }
 
 async fn send_packet_commands(
@@ -1238,7 +1501,7 @@ fn encode_packet_command(
     Ok(bytes)
 }
 
-fn parse_packet_command(bytes: &[u8]) -> Result<TuicPacketCommand> {
+fn parse_packet_command(bytes: &Bytes) -> Result<TuicPacketCommand> {
     ensure!(
         bytes.len() >= PACKET_COMMAND_FIXED_LEN,
         "TUIC packet command is too short"
@@ -1288,7 +1551,7 @@ fn parse_packet_command(bytes: &[u8]) -> Result<TuicPacketCommand> {
         frag_total,
         frag_id,
         target,
-        payload: bytes[payload_offset..payload_offset + size].to_vec(),
+        payload: bytes.slice(payload_offset..payload_offset + size),
     })
 }
 
@@ -1331,7 +1594,10 @@ fn push_fragment(
     if packet.frag_id == 0 {
         buffer.target = packet.target;
     }
-    let Some(payload) = buffer.fragments.insert(packet.frag_id, packet.payload)? else {
+    let Some(payload) = buffer
+        .fragments
+        .insert(packet.frag_id, packet.payload.to_vec())?
+    else {
         return Ok(None);
     };
     let target = buffer
@@ -1342,7 +1608,7 @@ fn push_fragment(
     Ok(Some(TuicPacket {
         assoc_id: key.0,
         target,
-        payload,
+        payload: Bytes::from(payload),
     }))
 }
 

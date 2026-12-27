@@ -66,6 +66,38 @@ const SESSION_CLEAN_INTERVAL: Duration = Duration::from_secs(5);
 const PACKET_TX_COUNT_LIMIT: u8 = 20;
 const PACKET_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 const MAX_PACKET_PEERS: usize = 1024;
+/// Sessions per session table (one TCP underlay, the shared UDP
+/// packet-server table, or a client underlay). Session ids are
+/// client-chosen u32, so without a cap one authenticated
+/// client could pin unbounded sockets/tasks/buffers.
+const MAX_MIERU_SESSIONS: usize = 1024;
+
+fn mieru_session_table_full(current: usize) -> bool {
+    current >= MAX_MIERU_SESSIONS
+}
+/// Bounded per-session outbound command queue. Data commands
+/// are already capped by the session send-budget semaphore
+/// (8 permits, held until the output task sends), but Ack
+/// commands are generated per received segment: a peer
+/// flooding data/acks behind a stalled writer queued them
+/// without limit. Capacity leaves ample room above the Data
+/// cap plus Close/SendSegment; Ack commands additionally drop
+/// once the queue is SESSION_OUTBOUND_ACK_DEPTH deep (below),
+/// so they can never crowd Data/Close out.
+const SESSION_OUTBOUND_QUEUE: usize = 64;
+const SESSION_OUTBOUND_ACK_DEPTH: usize = 32;
+
+/// Enqueue an Ack-class command, dropping it when the outbound
+/// queue is already deep. Acks are cumulative and superseded
+/// by the next one (and by the window fields on Data/heartbeat
+/// segments), so dropping under congestion is safe; queueing
+/// them unboundedly behind a stalled writer is not.
+fn try_send_ack_command(tx: &mpsc::Sender<SessionCommand>, command: SessionCommand) {
+    let depth = tx.max_capacity().saturating_sub(tx.capacity());
+    if depth < SESSION_OUTBOUND_ACK_DEPTH {
+        let _ = tx.try_send(command);
+    }
+}
 const PACKET_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_RECEIVE_BYTES: usize = 1024 * 1024;
 const RECEIVE_ITEM_OVERHEAD: usize = std::mem::size_of::<ReceivedPayload>() + 64;
@@ -187,8 +219,11 @@ enum MieruAnyWriter {
 }
 
 pub struct MieruSession {
+    // Inbound stays unbounded-channel but byte-bounded by the
+    // ReceiveFlow semaphore: every queued payload holds a
+    // permit against SESSION_RECEIVE_BYTES.
     inbound: mpsc::UnboundedReceiver<ReceivedPayload>,
-    outbound: mpsc::UnboundedSender<SessionCommand>,
+    outbound: mpsc::Sender<SessionCommand>,
     read_buffer: Vec<u8>,
     read_pos: usize,
     read_permit: Option<OwnedSemaphorePermit>,
@@ -199,6 +234,23 @@ pub struct MieruSession {
         Pin<
             Box<
                 dyn Future<Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>> + Send,
+            >,
+        >,
+    >,
+    /// Send-budget permit held while waiting for an outbound
+    /// queue slot, and that slot reservation itself: Data must
+    /// backpressure (Pending), never drop or error, when the
+    /// bounded outbound queue is momentarily full.
+    send_budget_permit: Option<OwnedSemaphorePermit>,
+    send_reserve: Option<
+        Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            mpsc::OwnedPermit<SessionCommand>,
+                            mpsc::error::SendError<()>,
+                        >,
+                    > + Send,
             >,
         >,
     >,
@@ -228,14 +280,33 @@ struct SharedMieruClientSession {
     underlay: Mutex<Option<ClientUnderlay>>,
 }
 
+/// Authenticated identity a server session is bound to: username plus the
+/// hashed password the packet was authenticated with. Session IDs are only
+/// 32 bits and chosen by the client, so routing by ID alone would let any
+/// authenticated user inject into, close, or redirect another user's UDP
+/// session by guessing its ID. `None` marks client-side entries, whose map
+/// is private to one underlay.
+type MieruSessionOwner = (Arc<str>, [u8; KEY_LEN]);
+
 #[derive(Clone)]
 struct MieruSessionEntry {
     inbound: mpsc::UnboundedSender<ReceivedPayload>,
-    outbound: mpsc::UnboundedSender<SessionCommand>,
+    outbound: mpsc::Sender<SessionCommand>,
     ordered: bool,
     recv: Arc<Mutex<MieruReceiveState>>,
     flow: Arc<ReceiveFlow>,
     writer: Arc<Mutex<MieruAnyWriter>>,
+    owner: Option<MieruSessionOwner>,
+}
+
+impl MieruSessionEntry {
+    fn is_owned_by(&self, user: &MieruUserSecret) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|(username, hashed_password)| {
+                username.as_ref() == user.username && *hashed_password == user.hashed_password
+            })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -367,6 +438,10 @@ impl MieruUser {
 }
 
 impl MieruUserSecret {
+    fn owner_key(&self) -> MieruSessionOwner {
+        (Arc::from(self.username.as_str()), self.hashed_password)
+    }
+
     fn core_credential(&self) -> String {
         if self.password.is_empty() {
             hex::encode(self.hashed_password)
@@ -666,7 +741,7 @@ impl MieruAnyWriter {
 impl MieruSession {
     fn new(
         inbound: mpsc::UnboundedReceiver<ReceivedPayload>,
-        outbound: mpsc::UnboundedSender<SessionCommand>,
+        outbound: mpsc::Sender<SessionCommand>,
     ) -> Self {
         Self {
             inbound,
@@ -678,6 +753,8 @@ impl MieruSession {
             close_sent: false,
             send_budget: Arc::new(Semaphore::new(8)),
             send_permit: None,
+            send_budget_permit: None,
+            send_reserve: None,
         }
     }
 
@@ -695,10 +772,13 @@ impl MieruSession {
             if previous == 0 && window > 0 {
                 // Reopen a zero window without waiting for traffic from a
                 // sender that is correctly waiting for receive credit.
-                let _ = self.outbound.send(SessionCommand::SendAck {
-                    protocol: *protocol,
-                    immediate: false,
-                });
+                try_send_ack_command(
+                    &self.outbound,
+                    SessionCommand::SendAck {
+                        protocol: *protocol,
+                        immediate: false,
+                    },
+                );
             }
         }
     }
@@ -756,24 +836,46 @@ impl AsyncWrite for MieruSession {
                 "Mieru session output closed",
             )));
         }
-        if self.send_permit.is_none() {
-            self.send_permit = Some(Box::pin(self.send_budget.clone().acquire_owned()));
+        if self.send_budget_permit.is_none() {
+            if self.send_permit.is_none() {
+                self.send_permit = Some(Box::pin(self.send_budget.clone().acquire_owned()));
+            }
+            let permit = match self.send_permit.as_mut().unwrap().as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(result) => {
+                    self.send_permit = None;
+                    result.map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "Mieru send budget closed")
+                    })?
+                }
+            };
+            self.send_budget_permit = Some(permit);
         }
-        let permit = match self.send_permit.as_mut().unwrap().as_mut().poll(cx) {
+        if self.send_reserve.is_none() {
+            self.send_reserve = Some(Box::pin(self.outbound.clone().reserve_owned()));
+        }
+        let slot = match self.send_reserve.as_mut().unwrap().as_mut().poll(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(result) => {
-                self.send_permit = None;
-                result.map_err(|_| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "Mieru send budget closed")
-                })?
+                self.send_reserve = None;
+                match result {
+                    Ok(slot) => slot,
+                    Err(_) => {
+                        self.send_budget_permit = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "Mieru session output closed",
+                        )));
+                    }
+                }
             }
         };
         let n = buf.len().min(MAX_PDU);
-        self.outbound
-            .send(SessionCommand::Data(buf[..n].to_vec(), permit))
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "Mieru session output closed")
-            })?;
+        let permit = self
+            .send_budget_permit
+            .take()
+            .expect("send budget permit held while reserving");
+        slot.send(SessionCommand::Data(buf[..n].to_vec(), permit));
         Poll::Ready(Ok(n))
     }
 
@@ -783,7 +885,10 @@ impl AsyncWrite for MieruSession {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if !self.close_sent {
-            let _ = self.outbound.send(SessionCommand::Close);
+            // Close must not be lost to a full queue: Ack depth is
+            // capped well below capacity and Data by its semaphore,
+            // so a slot is available in practice.
+            let _ = self.outbound.try_send(SessionCommand::Close);
             self.close_sent = true;
         }
         Poll::Ready(Ok(()))
@@ -793,7 +898,10 @@ impl AsyncWrite for MieruSession {
 impl Drop for MieruSession {
     fn drop(&mut self) {
         if !self.close_sent {
-            let _ = self.outbound.send(SessionCommand::Close);
+            // Close must not be lost to a full queue: Ack depth is
+            // capped well below capacity and Data by its semaphore,
+            // so a slot is available in practice.
+            let _ = self.outbound.try_send(SessionCommand::Close);
             self.close_sent = true;
         }
     }
@@ -877,6 +985,9 @@ pub async fn run_mieru_server_listener_with_core(
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept Mieru client")?;
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         let users = users.clone();
         let core = core.clone();
         let mtu = config.mtu();
@@ -884,6 +995,7 @@ pub async fn run_mieru_server_listener_with_core(
         let traffic_pattern = config.traffic_pattern.clone();
         let replay = replay.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             if let Err(error) = handle_mieru_underlay_server(
                 stream,
                 users,
@@ -1035,7 +1147,7 @@ async fn handle_mieru_client_udp(
         let peer = peer.clone();
         let session_writer = session_writer.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, source) = match udp.recv_from(&mut buffer).await {
                     Ok(received) => received,
@@ -1055,7 +1167,7 @@ async fn handle_mieru_client_udp(
         let udp = udp.clone();
         let peer = peer.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let read = read_packet_over_stream(&mut session_reader, &mut buffer).await?;
                 let peer = (*peer.lock().await).context("SOCKS UDP peer is not known yet")?;
@@ -1229,7 +1341,7 @@ impl ClientUnderlay {
             session_id = random_u32()?;
         }
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        let (outbound_tx, outbound_rx) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
         let flow = ReceiveFlow::new(mtu);
         let receive_flow = flow.clone();
         let entry = MieruSessionEntry {
@@ -1239,10 +1351,18 @@ impl ClientUnderlay {
             recv: Arc::new(Mutex::new(MieruReceiveState::default())),
             flow,
             writer: self.writer.clone(),
+            owner: None,
         };
         let session = MieruSession::new(inbound_rx, outbound_tx)
             .with_receive_flow(&entry, ACK_CLIENT_TO_SERVER);
-        self.sessions.lock().await.insert(session_id, entry);
+        {
+            let mut sessions = self.sessions.lock().await;
+            ensure!(
+                !mieru_session_table_full(sessions.len()),
+                "Mieru session table exceeds {MAX_MIERU_SESSIONS} sessions"
+            );
+            sessions.insert(session_id, entry);
+        }
         self.had_session.store(true, Ordering::Relaxed);
         tokio::spawn(run_mieru_session_output(
             session_id,
@@ -1255,6 +1375,7 @@ impl ClientUnderlay {
             receive_flow,
             self.sessions.clone(),
             Some(self.abort.clone()),
+            None,
         ));
         Ok(session)
     }
@@ -1460,7 +1581,7 @@ async fn run_mieru_packet_client_read_loop(
     abort: Arc<TaskAbort>,
 ) {
     let result: Result<()> = async {
-        let mut buffer = vec![0u8; u16::MAX as usize];
+        let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize);
         loop {
             tokio::select! {
                 _ = abort.cancelled() => {
@@ -1570,7 +1691,7 @@ async fn run_mieru_packet_server(
         abort,
         Arc::new(AtomicBool::new(false)),
     ));
-    let mut buffer = vec![0u8; u16::MAX as usize];
+    let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize);
     let mut peers = HashMap::<SocketAddr, MieruPacketPeer>::new();
     let mut clean_at = Instant::now() + SESSION_CLEAN_INTERVAL;
     loop {
@@ -1626,17 +1747,21 @@ async fn run_mieru_packet_server(
             }
         };
         let session_id = segment.metadata.session_id();
-        let existing = {
-            let sessions = sessions.lock().await;
-            let entry: Option<&MieruSessionEntry> = sessions.get(&session_id);
-            entry.map(|entry| entry.writer.clone())
-        };
-        let existing = existing.or_else(|| {
-            peers
-                .get(&peer)
-                .filter(|cached| cached.user.hashed_password == user.hashed_password)
-                .map(|cached| cached.writer.clone())
-        });
+        // Rebinding an existing session's writer to this peer/cipher is what
+        // lets a client roam, so it must only happen for the session's owner:
+        // otherwise any authenticated user who guesses a session ID could
+        // redirect that session's downstream traffic to themselves.
+        let existing = owned_session_writer(&sessions, session_id, &user)
+            .await
+            .or_else(|| {
+                peers
+                    .get(&peer)
+                    .filter(|cached| {
+                        cached.user.username == user.username
+                            && cached.user.hashed_password == user.hashed_password
+                    })
+                    .map(|cached| cached.writer.clone())
+            });
         let writer = if let Some(existing) = existing {
             {
                 let mut writer = existing.lock().await;
@@ -1694,20 +1819,56 @@ async fn handle_server_segment(
     abort: Option<Arc<TaskAbort>>,
     had_session: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
+    // A segment may only touch an existing session owned by the user it
+    // authenticated as. Drop cross-user segments silently: no payload
+    // injection, no ACK/window manipulation, no close, and no response that
+    // would confirm the guessed session ID exists.
+    {
+        let session_id = segment.metadata.session_id();
+        let sessions = sessions.lock().await;
+        if let Some(entry) = sessions.get(&session_id)
+            && !entry.is_owned_by(&user)
+        {
+            tracing::debug!(
+                "drop Mieru segment for session {session_id} from non-owner {}",
+                user.username
+            );
+            return Ok(());
+        }
+    }
     match segment.metadata.protocol() {
         OPEN_SESSION_REQUEST => {
             let session_id = segment.metadata.session_id();
             ensure!(session_id != 0, "Mieru session ID 0 is reserved");
-            if sessions.lock().await.contains_key(&session_id) {
-                route_session_segment(&sessions, segment, reliable.then_some(ACK_SERVER_TO_CLIENT))
+            {
+                let locked = sessions.lock().await;
+                if locked.contains_key(&session_id) {
+                    drop(locked);
+                    route_session_segment(
+                        &sessions,
+                        segment,
+                        reliable.then_some(ACK_SERVER_TO_CLIENT),
+                    )
                     .await?;
-                return Ok(());
+                    return Ok(());
+                }
+                if mieru_session_table_full(locked.len()) {
+                    // Drop the open request rather than erroring:
+                    // an error here would tear down the whole
+                    // underlay and every other session on it. The
+                    // client sees no open response and retries.
+                    tracing::debug!(
+                        session_id,
+                        "Mieru session table full ({MAX_MIERU_SESSIONS}); dropping open request"
+                    );
+                    return Ok(());
+                }
             }
             let core_session = core
                 .authenticate_from(&user.core_credential(), peer)
                 .await?;
             let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-            let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+            let (outbound_tx, outbound_rx) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
             let flow = ReceiveFlow::new(mtu);
             let receive_flow = flow.clone();
             let entry = MieruSessionEntry {
@@ -1717,10 +1878,41 @@ async fn handle_server_segment(
                 recv: Arc::new(Mutex::new(MieruReceiveState::default())),
                 flow,
                 writer: writer.clone(),
+                owner: Some(user.owner_key()),
             };
             let session = MieruSession::new(inbound_rx, outbound_tx.clone())
                 .with_receive_flow(&entry, ACK_SERVER_TO_CLIENT);
-            sessions.lock().await.insert(session_id, entry);
+            {
+                // Check-and-insert under one lock: a session that appeared
+                // while authenticating must not be overwritten.
+                let mut locked = sessions.lock().await;
+                if let Some(existing) = locked.get(&session_id) {
+                    let owned = existing.is_owned_by(&user);
+                    drop(locked);
+                    if owned {
+                        route_session_segment(
+                            &sessions,
+                            segment,
+                            reliable.then_some(ACK_SERVER_TO_CLIENT),
+                        )
+                        .await?;
+                    }
+                    return Ok(());
+                }
+                // Recheck at insert: concurrent opens all passed
+                // the pre-auth check below the cap. Dropping the
+                // entry/session here (output not yet spawned)
+                // refuses this open without tearing down the
+                // underlay.
+                if mieru_session_table_full(locked.len()) {
+                    tracing::debug!(
+                        session_id,
+                        "Mieru session table full ({MAX_MIERU_SESSIONS}); dropping open request"
+                    );
+                    return Ok(());
+                }
+                locked.insert(session_id, entry);
+            }
             if let Some(had_session) = had_session.as_ref() {
                 had_session.store(true, Ordering::Relaxed);
             }
@@ -1735,9 +1927,10 @@ async fn handle_server_segment(
                 receive_flow,
                 sessions.clone(),
                 abort,
+                Some(user.owner_key()),
             ));
             if outbound_tx
-                .send(SessionCommand::SendSegment(MieruSegment {
+                .try_send(SessionCommand::SendSegment(MieruSegment {
                     metadata: MieruMetadata::Session(MieruSessionMetadata {
                         protocol: OPEN_SESSION_RESPONSE,
                         session_id,
@@ -1776,10 +1969,13 @@ async fn handle_server_segment(
         CLOSE_SESSION_REQUEST => {
             let session_id = segment.metadata.session_id();
             write_close_response(&writer, session_id).await?;
-            close_mieru_session_entry(&sessions, session_id).await;
+            let owner = user.owner_key();
+            close_owned_mieru_session_entry(&sessions, session_id, Some(&owner)).await;
         }
         CLOSE_SESSION_RESPONSE => {
-            close_mieru_session_entry(&sessions, segment.metadata.session_id()).await;
+            let owner = user.owner_key();
+            close_owned_mieru_session_entry(&sessions, segment.metadata.session_id(), Some(&owner))
+                .await;
         }
         ACK_CLIENT_TO_SERVER => {
             ack_session_segments(
@@ -1930,12 +2126,13 @@ async fn run_mieru_session_output(
     is_client: bool,
     close_underlay_on_close: bool,
     writer: Arc<Mutex<MieruAnyWriter>>,
-    mut outbound: mpsc::UnboundedReceiver<SessionCommand>,
+    mut outbound: mpsc::Receiver<SessionCommand>,
     reliable: bool,
     mtu: usize,
     receive_flow: Arc<ReceiveFlow>,
     sessions: MieruSessionMap,
     abort: Option<Arc<TaskAbort>>,
+    owner: Option<MieruSessionOwner>,
 ) {
     let mut flow = PacketSendWindow::default();
     let (mut data_packets, mut ack_packets, mut fast_retransmits, mut timeout_retransmits) =
@@ -2125,7 +2322,9 @@ async fn run_mieru_session_output(
             "Mieru UDP transport stats"
         );
     }
-    close_mieru_session_entry(&sessions, session_id).await;
+    // Only remove our own entry: a successor session reusing this ID (same
+    // or another user) must survive this task's late exit.
+    close_owned_mieru_session_entry(&sessions, session_id, owner.as_ref()).await;
     if let Err(error) = result {
         tracing::debug!("Mieru session {session_id} output stopped: {error:?}");
         if !reliable {
@@ -2207,6 +2406,39 @@ async fn close_mieru_session_entry(sessions: &MieruSessionMap, session_id: u32) 
     sessions.lock().await.remove(&session_id);
 }
 
+/// Remove a session only if it still belongs to `owner` (`None` matches
+/// client-side entries). A stale close must not evict a successor session
+/// that reused the ID.
+async fn close_owned_mieru_session_entry(
+    sessions: &MieruSessionMap,
+    session_id: u32,
+    owner: Option<&MieruSessionOwner>,
+) {
+    let mut sessions = sessions.lock().await;
+    if sessions
+        .get(&session_id)
+        .is_some_and(|entry| entry.owner.as_ref() == owner)
+    {
+        sessions.remove(&session_id);
+    }
+}
+
+/// Writer of an existing session, but only for its authenticated owner.
+/// This is the roaming/redirect path: handing another user's writer to the
+/// caller would let them rebind its peer and cipher to themselves.
+async fn owned_session_writer(
+    sessions: &MieruSessionMap,
+    session_id: u32,
+    user: &MieruUserSecret,
+) -> Option<Arc<Mutex<MieruAnyWriter>>> {
+    sessions
+        .lock()
+        .await
+        .get(&session_id)
+        .filter(|entry| entry.is_owned_by(user))
+        .map(|entry| entry.writer.clone())
+}
+
 fn jittered_heartbeat_interval_ms() -> Result<u64> {
     let jitter_ms = random_heartbeat_jitter_ms()?;
     Ok((SESSION_HEARTBEAT_INTERVAL.as_millis() as i64 + i64::from(jitter_ms)) as u64)
@@ -2274,10 +2506,13 @@ async fn route_session_segment(
         };
         entry.flow.un_ack_seq.store(un_ack_seq, Ordering::Relaxed);
         if let Some(protocol) = ack_protocol {
-            let _ = entry.outbound.send(SessionCommand::SendAck {
-                protocol,
-                immediate,
-            });
+            try_send_ack_command(
+                &entry.outbound,
+                SessionCommand::SendAck {
+                    protocol,
+                    immediate,
+                },
+            );
         }
     }
     Ok(())
@@ -2300,10 +2535,13 @@ async fn ack_session_segments(
 ) {
     let entry = sessions.lock().await.get(&session_id).cloned();
     if let Some(entry) = entry {
-        let _ = entry.outbound.send(SessionCommand::PeerAck {
-            un_ack_seq,
-            window_size,
-        });
+        try_send_ack_command(
+            &entry.outbound,
+            SessionCommand::PeerAck {
+                un_ack_seq,
+                window_size,
+            },
+        );
     }
 }
 
@@ -2354,7 +2592,7 @@ async fn handle_mieru_server_socks_session(
                 };
             let bind = unspecified_v4();
             write_socks_reply_with_bind(&mut session, 0, bind).await?;
-            tracing::info!("Mieru opened {}", target_name(&target));
+            tracing::debug!("Mieru opened {}", target_name(&target));
             relay_bidirectional_counted(&mut session, &mut remote, core_session, "Mieru").await
         }
         SocksRequest::UdpAssociate => handle_mieru_server_udp(session, core_session).await,
@@ -2377,7 +2615,7 @@ async fn handle_mieru_server_udp(
         let udp = udp.clone();
         let core_session = core_session.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let read = read_packet_over_stream(&mut reader, &mut buffer).await?;
                 let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
@@ -2403,9 +2641,13 @@ async fn handle_mieru_server_udp(
                     }
                     Err(error) => return Err(error),
                 };
-                core_session.record_download(payload.len()).await?;
                 let packet = uot::encode_socks_udp_packet(&source, &payload)?;
-                write_packet_over_stream(&mut *writer.lock().await, &packet).await?;
+                core_session.record_download(payload.len()).await?;
+                let written = write_packet_over_stream(&mut *writer.lock().await, &packet).await;
+                if written.is_err() {
+                    core_session.unrecord_download(payload.len());
+                }
+                written?;
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())

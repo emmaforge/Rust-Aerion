@@ -1193,3 +1193,246 @@ async fn mux_client_udp_echo() {
     assert_eq!(source, ProxyTarget::Ip(echo_addr));
     assert_eq!(payload, b"mux-udp");
 }
+
+fn client_ctx(protocol: FrameProtocol) -> Arc<FrameCtx> {
+    let (frame_tx, _frame_rx) = mpsc::channel::<Bytes>(16);
+    let (control_tx, _control_rx) = mpsc::channel::<Bytes>(16);
+    Arc::new(FrameCtx {
+        protocol,
+        smux_version: AtomicU8::new(2),
+        frame_tx,
+        control_tx,
+        writer_closed: AtomicBool::new(false),
+        writer_closed_notify: Notify::new(),
+        streams: Mutex::new(HashMap::new()),
+        queued_bytes: AtomicUsize::new(0),
+        queued_notify: Notify::new(),
+        write_notify_arc: Arc::new(Notify::new()),
+        write_waiters: Mutex::new(Vec::new()),
+    })
+}
+
+fn client_ctx_with_stream(protocol: FrameProtocol, id: u32) -> Arc<FrameCtx> {
+    let ctx = client_ctx(protocol);
+    let (data_tx, _data_rx) = mpsc::unbounded_channel();
+    ctx.lock_streams().insert(
+        id,
+        Arc::new(StreamShared {
+            id,
+            state: Mutex::new(FlowState::new()),
+            notify_arc: Arc::new(Notify::new()),
+            data_tx,
+            ctx: Arc::downgrade(&ctx),
+        }),
+    );
+    ctx
+}
+
+/// Client reader mirrors the server: smux FIN/NOP with payload,
+/// UPD claiming more consumed than written, and yamux window
+/// overflow are protocol violations that end the session
+/// (clean disconnect) instead of desynchronising it.
+#[tokio::test]
+async fn client_reader_rejects_frame_violations() {
+    // smux FIN with payload
+    let ctx = client_ctx(FrameProtocol::Smux);
+    let frame = encode_smux_frame(2, 1, 1, b"x");
+    let mut reader = std::io::Cursor::new(frame.to_vec());
+    assert!(client_frame_reader_loop(&mut reader, &ctx).await.is_err());
+    // smux NOP with payload
+    let ctx = client_ctx(FrameProtocol::Smux);
+    let frame = encode_smux_frame(2, 3, 0, b"xyz");
+    let mut reader = std::io::Cursor::new(frame.to_vec());
+    assert!(client_frame_reader_loop(&mut reader, &ctx).await.is_err());
+    // smux UPD: consumed (10) > written (0)
+    let ctx = client_ctx_with_stream(FrameProtocol::Smux, 1);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&10u32.to_le_bytes());
+    payload.extend_from_slice(&1024u32.to_le_bytes());
+    let frame = encode_smux_frame(2, 4, 1, &payload);
+    let mut reader = std::io::Cursor::new(frame.to_vec());
+    assert!(client_frame_reader_loop(&mut reader, &ctx).await.is_err());
+    // yamux window update overflowing the send window
+    let ctx = client_ctx_with_stream(FrameProtocol::Yamux, 1);
+    let frame = encode_yamux_header(1, 0, 1, MAX_PEER_WINDOW as u32, &[]);
+    let mut reader = std::io::Cursor::new(frame.to_vec());
+    assert!(client_frame_reader_loop(&mut reader, &ctx).await.is_err());
+    // yamux SYN from the server
+    let ctx = client_ctx(FrameProtocol::Yamux);
+    let frame = encode_yamux_header(0, 1, 2, 0, &[]);
+    let mut reader = std::io::Cursor::new(frame.to_vec());
+    assert!(client_frame_reader_loop(&mut reader, &ctx).await.is_err());
+    // A clean FIN/NOP sequence ends at EOF without error.
+    let ctx = client_ctx_with_stream(FrameProtocol::Smux, 1);
+    let mut bytes = encode_smux_frame(2, 3, 0, &[]).to_vec();
+    bytes.extend_from_slice(&encode_smux_frame(2, 1, 1, &[]));
+    let mut reader = std::io::Cursor::new(bytes);
+    assert!(client_frame_reader_loop(&mut reader, &ctx).await.is_ok());
+}
+
+#[tokio::test]
+async fn try_reserve_slot_is_atomic_under_concurrency() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for _ in 0..100 {
+        let counter = counter.clone();
+        tasks.push(tokio::spawn(async move { try_reserve_slot(&counter, 10) }));
+    }
+    let mut granted = 0;
+    for task in tasks {
+        if task.await.unwrap() {
+            granted += 1;
+        }
+    }
+    assert_eq!(granted, 10);
+    assert_eq!(counter.load(Ordering::Relaxed), 10);
+}
+
+#[tokio::test]
+async fn mux_client_pool_capacity_holds_under_concurrent_opens() {
+    // One session, two stream slots: of six concurrent opens,
+    // exactly two may complete while their streams are held; the
+    // rest must wait for a slot instead of overshooting capacity.
+    let echo = spawn_echo().await;
+    let server = spawn_mux_server(enabled()).await;
+    let dialer: MuxDialer = Arc::new(move || {
+        Box::pin(async move {
+            let stream = TcpStream::connect(server).await?;
+            Ok(Box::new(stream) as BoxedTransportStream)
+        })
+    });
+    let pool = MuxClientPool::new(
+        MultiplexClientOptions {
+            enabled: true,
+            protocol: MuxProtocol::Smux,
+            max_connections: 1,
+            max_streams: 2,
+            ..Default::default()
+        },
+        dialer,
+    )
+    .unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let pool = pool.clone();
+        tasks.push(tokio::spawn(async move {
+            pool.open_tcp(&ProxyTarget::Ip(echo)).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let finished = tasks.iter().filter(|task| task.is_finished()).count();
+    assert_eq!(finished, 2, "capacity overshoot under concurrent opens");
+    // Release the two held streams; two more opens may proceed.
+    let mut held = Vec::new();
+    let mut pending = Vec::new();
+    for task in tasks {
+        if task.is_finished() {
+            held.push(task.await.unwrap().unwrap());
+        } else {
+            pending.push(task);
+        }
+    }
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let finished = pending.iter().filter(|task| task.is_finished()).count();
+    assert_eq!(finished, 2, "slots must be released on stream drop");
+    for task in pending {
+        task.abort();
+    }
+}
+
+/// Stream-id reuse race: a stream finishes, its id is
+/// re-registered by a new stream, and only then do the old
+/// stream's lagging teardown paths run (FrameStream drop,
+/// reset, dead-handler data delivery). None of them may evict
+/// the new stream from the table — removal is ptr_eq-only.
+#[tokio::test]
+async fn stale_stream_teardown_cannot_evict_reused_id() {
+    let ctx = client_ctx(FrameProtocol::Yamux);
+    let make_shared = |ctx: &Arc<FrameCtx>, id: u32| {
+        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(StreamShared {
+                id,
+                state: Mutex::new(FlowState::new()),
+                notify_arc: Arc::new(Notify::new()),
+                data_tx,
+                ctx: Arc::downgrade(ctx),
+            }),
+            data_rx,
+        )
+    };
+    let (old, old_rx) = make_shared(&ctx, 7);
+    ctx.lock_streams().insert(7, old.clone());
+    let old_stream = FrameStream {
+        shared: old.clone(),
+        rx: old_rx,
+        current: Bytes::new(),
+        current_pos: 0,
+        read_eof: false,
+        count_guard: None,
+    };
+    // Id 7 is reused by a new stream before the old teardown runs.
+    let (new, _new_rx) = make_shared(&ctx, 7);
+    ctx.lock_streams().insert(7, new.clone());
+    let current_is_new = |ctx: &Arc<FrameCtx>| {
+        ctx.lock_streams()
+            .get(&7)
+            .is_some_and(|current| Arc::ptr_eq(current, &new))
+    };
+    assert!(current_is_new(&ctx));
+    // Lagging drop of the old FrameStream.
+    drop(old_stream);
+    assert!(current_is_new(&ctx), "old drop evicted the reused id");
+    // Lagging reset of the old stream.
+    reset_stream(&ctx, &old).await;
+    assert!(current_is_new(&ctx), "old reset evicted the reused id");
+    // Data delivery to the old (now receiver-less) stream.
+    deliver_data(&ctx, &old, Bytes::from_static(b"late"))
+        .await
+        .unwrap();
+    assert!(
+        current_is_new(&ctx),
+        "old dead-handler delivery evicted the reused id"
+    );
+    // Direct stale removal is refused; removing the current
+    // stream works exactly once.
+    assert!(!ctx.remove_stream_if_current(&old));
+    assert!(current_is_new(&ctx));
+    assert!(ctx.remove_stream_if_current(&new));
+    assert!(ctx.lock_streams().is_empty());
+    assert!(!ctx.remove_stream_if_current(&new));
+}
+
+#[tokio::test]
+async fn h2mux_oversized_header_list_is_rejected() {
+    let server = spawn_mux_server(enabled()).await;
+    let mut stream = TcpStream::connect(server).await.unwrap();
+    stream.write_all(&[0, PROTO_H2MUX]).await.unwrap();
+    let (mut send_request, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("https://localhost")
+        .header("x-pad", "a".repeat(H2_MAX_HEADER_LIST_SIZE as usize + 1024))
+        .body(())
+        .unwrap();
+    send_request = send_request.ready().await.unwrap();
+    let (response, _send_stream) = send_request.send_request(request, true).unwrap();
+    // Over the 1 MiB header-list cap the h2 layer answers 431
+    // (or resets the stream), never the 200 that opens a mux
+    // stream.
+    let outcome = tokio::time::timeout(Duration::from_secs(10), response)
+        .await
+        .expect("h2mux oversized-header response timeout");
+    match outcome {
+        Ok(response) => assert_ne!(
+            response.status(),
+            http::StatusCode::OK,
+            "oversized header list must not open a mux stream"
+        ),
+        Err(_) => {}
+    }
+}

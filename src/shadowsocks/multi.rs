@@ -23,9 +23,10 @@ use shadowsocks::crypto::CipherKind;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
 use super::ShadowsocksServerRuntime;
 use crate::core::CoreSession;
@@ -108,12 +109,12 @@ pub(super) fn trial_tcp_user(
     for (index, user) in users.iter().enumerate() {
         let plain = match kind {
             MultiKind::Legacy => {
-                let subkey = legacy_subkey(&user.key, salt);
-                aead_decrypt(method, &subkey, &zero_nonce(method), chunk)
+                let (subkey, len) = legacy_subkey(&user.key, salt);
+                aead_decrypt(method, &subkey[..len], zero_nonce(method), chunk)
             }
             MultiKind::Chacha2022 => {
-                let subkey = session_subkey(&user.key, salt);
-                aead_decrypt(method, &subkey, &zero_nonce(method), chunk)
+                let (subkey, len) = session_subkey(&user.key, salt);
+                aead_decrypt(method, &subkey[..len], zero_nonce(method), chunk)
             }
         };
         let Some(plain) = plain else { continue };
@@ -130,8 +131,11 @@ pub(super) fn trial_tcp_user(
     None
 }
 
-fn zero_nonce(method: CipherKind) -> Vec<u8> {
-    vec![0u8; nonce_len(method)]
+fn zero_nonce(method: CipherKind) -> &'static [u8] {
+    // Trial decryption runs per user per packet; the zero nonce
+    // never needed a heap allocation.
+    static ZERO: [u8; 24] = [0u8; 24];
+    &ZERO[..nonce_len(method)]
 }
 
 fn nonce_len(method: CipherKind) -> usize {
@@ -141,19 +145,29 @@ fn nonce_len(method: CipherKind) -> usize {
     }
 }
 
-fn legacy_subkey(master_key: &[u8], salt: &[u8]) -> Vec<u8> {
+/// Subkey on the stack (keys are at most 32 bytes): trial
+/// decryption derives one per candidate user per packet.
+fn legacy_subkey(master_key: &[u8], salt: &[u8]) -> ([u8; 32], usize) {
     let hkdf = hkdf::Hkdf::<sha1::Sha1>::new(Some(salt), master_key);
-    let mut subkey = vec![0u8; master_key.len()];
-    hkdf.expand(b"ss-subkey", &mut subkey)
+    let mut subkey = [0u8; 32];
+    hkdf.expand(b"ss-subkey", &mut subkey[..master_key.len()])
         .expect("HKDF-SHA1 expand within length limits");
-    subkey
+    (subkey, master_key.len())
 }
 
-fn session_subkey(psk: &[u8], salt: &[u8]) -> Vec<u8> {
-    let mut material = Vec::with_capacity(psk.len() + salt.len());
-    material.extend_from_slice(psk);
-    material.extend_from_slice(salt);
-    blake3::derive_key("shadowsocks 2022 session subkey", &material).to_vec()
+fn session_subkey(psk: &[u8], salt: &[u8]) -> ([u8; 32], usize) {
+    // blake3 derive_key needs contiguous material; psk+salt is
+    // at most 64 bytes, so stack it instead of allocating.
+    let mut material = [0u8; 64];
+    material[..psk.len()].copy_from_slice(psk);
+    material[psk.len()..psk.len() + salt.len()].copy_from_slice(salt);
+    (
+        blake3::derive_key(
+            "shadowsocks 2022 session subkey",
+            &material[..psk.len() + salt.len()],
+        ),
+        32,
+    )
 }
 
 fn aead_decrypt(
@@ -226,7 +240,18 @@ fn aead_encrypt(method: CipherKind, key: &[u8], nonce: &[u8], plaintext: &[u8]) 
 // ------------------------------------------------------------ UDP relay
 
 const MAX_UDP_NAT: usize = 1024;
-const REPLAY_CACHE_CAP: usize = 8192;
+/// Per-user NAT quota: one authenticated user must not fill the
+/// shared NAT table and lock every other user out of UDP.
+const MAX_UDP_NAT_PER_USER: usize = 256;
+/// Concurrent packet handlers. Each handler trial-decrypts
+/// against O(users) keys, so an unauthenticated flood must not
+/// spawn unbounded tasks (memory + CPU): excess packets are
+/// dropped at receive time, which UDP clients already tolerate.
+/// The per-IP sub-limit keeps one flooding source from taking
+/// every slot; 128 concurrent handlers per source IP is far
+/// above any legitimate burst (handlers live ~milliseconds).
+const MAX_CONCURRENT_UDP_PACKETS: usize = 512;
+const MAX_CONCURRENT_UDP_PACKETS_PER_IP: usize = 128;
 const UDP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const TIMESTAMP_MAX_DIFF_SECS: u64 = 30;
 
@@ -235,32 +260,184 @@ struct NatEntry {
     server_session_id: u64,
     packet_id: std::sync::atomic::AtomicU64,
     last_seen: std::sync::Mutex<std::time::Instant>,
+    /// Ordered uplink queue, mirroring the single-user path
+    /// (`SsUdpNat::uplink`): packet handlers used to send
+    /// directly from their per-packet tasks, so parallel
+    /// routing/limiter/send work reordered a flow. One worker
+    /// per NAT session sends in enqueue order; the queue is
+    /// bounded by packet count and bytes and drops on overflow
+    /// (never billed — recording is in the worker's send path).
+    /// Enqueue order is decode-completion order: trial
+    /// decryption stays concurrent (it is the unauthenticated
+    /// CPU surface and must not serialize the receive loop),
+    /// so this removes send-path reordering, which was the
+    /// measured bulk of it, without claiming wire order. The
+    /// queue restarts its worker on the next packet if it
+    /// panicked, instead of blackholing the session until the
+    /// idle reaper; socket/downlink/session id survive.
+    uplink: crate::io_util::RestartableQueue<MultiUdpUplink>,
+    queued_bytes: Arc<AtomicUsize>,
+    drops: crate::io_util::DropCounter,
+}
+
+struct MultiUdpUplink {
+    target: ProxyTarget,
+    payload: Vec<u8>,
+    session: CoreSession,
+    /// Dual (per-session + runtime-global) byte reservation;
+    /// released on worker dequeue, or on drop if the packet
+    /// never gets sent (try_send failure, dead worker's queue).
+    reservation: crate::io_util::QueuedBytesReservation,
 }
 
 type NatTable = Arc<Mutex<HashMap<(usize, SocketAddr, u64), Arc<NatEntry>>>>;
 
-/// Bounded replay cache: (user index, salt-or-session/packet key).
+/// Replay protection, partitioned per user.
+///
+/// The previous single FIFO cache (8192 entries shared by all
+/// users) could be flushed by anyone holding one valid account:
+/// send 8192 own packets, the victim's entry is evicted, then
+/// replay a captured victim packet and have it relayed/billed
+/// as the victim. Partitioning makes cross-user flushing
+/// impossible — a user's packets only ever cycle their own
+/// partition, and replaying your own evicted packet gains
+/// nothing you could not send fresh with your own key.
+///
+/// Partitions are still FIFO (not fail-closed): legacy packets
+/// carry no timestamp, so a TTL would guarantee replayability
+/// after expiry, and a fail-closed cap would throttle a
+/// legitimate high-pps UDP user (QUIC-over-SS) to cap/TTL.
+/// Instead the window is made large: a total budget of
+/// ~1M entries split across users, clamped per user. A
+/// captured legacy packet only becomes replayable after the
+/// victim themselves sends a full partition of newer packets
+/// (up to 262144); 2022 packets additionally die with their
+/// ±30s timestamp window. This mirrors upstream practice
+/// (shadowsocks-libev's ~1M-entry ping-pong bloom filter).
+/// Keys are compact u64 hashes: a hash collision falsely
+/// rejects one packet (birthday probability ~2e-9 at a full
+/// 262144-entry partition), and crafted collisions can only
+/// ever hit the crafter's own partition.
+const REPLAY_TOTAL_BUDGET: usize = 1_048_576;
+const REPLAY_PER_USER_MIN: usize = 4096;
+const REPLAY_PER_USER_MAX: usize = 262_144;
+
+fn replay_cap_per_user(users: usize) -> usize {
+    (REPLAY_TOTAL_BUDGET / users.max(1)).clamp(REPLAY_PER_USER_MIN, REPLAY_PER_USER_MAX)
+}
+
 #[derive(Default)]
+struct ReplayPartition {
+    seen: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
 struct ReplayCache {
-    seen: HashSet<(usize, u64, u64)>,
-    order: VecDeque<(usize, u64, u64)>,
+    partitions: Vec<std::sync::Mutex<ReplayPartition>>,
+    per_user_cap: usize,
 }
 
 impl ReplayCache {
+    fn new(users: usize) -> Self {
+        Self::with_cap(users, replay_cap_per_user(users))
+    }
+
+    fn with_cap(users: usize, per_user_cap: usize) -> Self {
+        Self {
+            partitions: (0..users.max(1))
+                .map(|_| std::sync::Mutex::new(ReplayPartition::default()))
+                .collect(),
+            per_user_cap: per_user_cap.max(1),
+        }
+    }
+
     /// Returns false when this packet was already seen.
-    fn check_and_insert(&mut self, key: (usize, u64, u64)) -> bool {
-        if self.seen.contains(&key) {
+    fn check_and_insert(&self, user_index: usize, key: u64) -> bool {
+        let Some(partition) = self.partitions.get(user_index) else {
+            return false;
+        };
+        let mut partition = partition
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if partition.seen.contains(&key) {
             return false;
         }
-        if self.order.len() >= REPLAY_CACHE_CAP {
-            if let Some(oldest) = self.order.pop_front() {
-                self.seen.remove(&oldest);
+        if partition.order.len() >= self.per_user_cap {
+            if let Some(oldest) = partition.order.pop_front() {
+                partition.seen.remove(&oldest);
             }
         }
-        self.seen.insert(key);
-        self.order.push_back(key);
+        partition.seen.insert(key);
+        partition.order.push_back(key);
         true
     }
+}
+
+/// SplitMix64 finalizer: strong avalanche for combining the
+/// 2022 (session_id, packet_id) pair into one replay key.
+fn mix64(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn replay_key_2022(session_id: u64, packet_id: u64) -> u64 {
+    mix64(session_id ^ mix64(packet_id))
+}
+
+/// Smallest packet that can possibly authenticate; anything
+/// shorter is dropped in the receive loop without spawning.
+fn min_udp_packet_len(method: CipherKind, kind: MultiKind) -> usize {
+    match kind {
+        MultiKind::Legacy => method.salt_len() + method.tag_len() + 1,
+        // 24-byte nonce + tag + at least one plaintext byte.
+        MultiKind::Chacha2022 => 24 + 16 + 1,
+    }
+}
+
+/// Last user index that successfully decrypted a packet from
+/// each peer. Trial decryption is O(users) AEAD attempts per
+/// packet; a peer's packets overwhelmingly belong to one user,
+/// so trying that user first makes the common case one attempt.
+/// This is only an ordering hint — every candidate is still
+/// AEAD-verified, a shared NAT peer simply misses the hint and
+/// falls through to the full scan, and billing attribution
+/// still comes from the key that actually decrypts. Bounded:
+/// the map clears rather than growing without limit.
+#[derive(Default)]
+struct PeerUserHint {
+    map: std::sync::Mutex<HashMap<SocketAddr, usize>>,
+}
+
+const PEER_HINT_CAP: usize = 4096;
+
+impl PeerUserHint {
+    fn get(&self, peer: SocketAddr, users: usize) -> Option<usize> {
+        self.map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&peer)
+            .copied()
+            .filter(|index| *index < users)
+    }
+
+    fn put(&self, peer: SocketAddr, index: usize) {
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() >= PEER_HINT_CAP && !map.contains_key(&peer) {
+            map.clear();
+        }
+        map.insert(peer, index);
+    }
+}
+
+/// Candidate order: hinted user first, then everyone else in
+/// table order.
+fn candidate_order(hint: Option<usize>, users: usize) -> impl Iterator<Item = usize> {
+    hint.into_iter()
+        .chain((0..users).filter(move |index| Some(*index) != hint))
 }
 
 struct DecodedUdp {
@@ -286,22 +463,42 @@ pub(super) async fn run_multi_udp_server(runtime: ShadowsocksServerRuntime) -> R
         socket.local_addr()?
     );
     let nat: NatTable = Arc::new(Mutex::new(HashMap::new()));
-    let replay = Arc::new(Mutex::new(ReplayCache::default()));
-    let mut buffer = vec![0u8; u16::MAX as usize + 1024];
+    let replay = Arc::new(ReplayCache::new(multi.users.len()));
+    let hint = Arc::new(PeerUserHint::default());
+    // Local admission pool (not the process-wide connection
+    // pool, which a UDP flood must not starve for TCP).
+    let packet_admission =
+        crate::admission::AdmissionControl::new(crate::admission::AdmissionLimits {
+            global: MAX_CONCURRENT_UDP_PACKETS,
+            per_ip: MAX_CONCURRENT_UDP_PACKETS_PER_IP,
+        });
+    let min_packet_len = min_udp_packet_len(runtime.method, multi.kind);
+    let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 1024);
     loop {
         let (read, peer) = socket
             .recv_from(&mut buffer)
             .await
             .context("receive Shadowsocks multi-user UDP packet")?;
+        if read < min_packet_len {
+            continue;
+        }
+        let Some(packet_permit) = packet_admission.try_admit(peer) else {
+            // Handler pool saturated (flood): drop rather than
+            // queue unbounded trial-decryption work.
+            continue;
+        };
         let packet = buffer[..read].to_vec();
         let runtime = runtime.clone();
         let multi = multi.clone();
         let socket = socket.clone();
         let nat = nat.clone();
         let replay = replay.clone();
+        let hint = hint.clone();
         tokio::spawn(async move {
+            let _packet_permit = packet_permit;
             if let Err(error) =
-                handle_multi_udp_packet(runtime, multi, socket, nat, replay, peer, packet).await
+                handle_multi_udp_packet(runtime, multi, socket, nat, replay, hint, peer, packet)
+                    .await
             {
                 tracing::debug!(?error, %peer, "discard Shadowsocks multi-user UDP packet");
             }
@@ -309,16 +506,18 @@ pub(super) async fn run_multi_udp_server(runtime: ShadowsocksServerRuntime) -> R
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_multi_udp_packet(
     runtime: ShadowsocksServerRuntime,
     multi: MultiRuntime,
     socket: Arc<UdpSocket>,
     nat: NatTable,
-    replay: Arc<Mutex<ReplayCache>>,
+    replay: Arc<ReplayCache>,
+    hint: Arc<PeerUserHint>,
     peer: SocketAddr,
     packet: Vec<u8>,
 ) -> Result<()> {
-    let decoded = decode_udp_packet(runtime.method, &multi, &packet, &replay).await?;
+    let decoded = decode_udp_packet(runtime.method, &multi, peer, &packet, &replay, &hint)?;
     let user = &multi.users[decoded.user_index];
     let session = runtime
         .core
@@ -336,20 +535,51 @@ async fn handle_multi_udp_packet(
     )
     .await?;
     *entry.last_seen.lock().expect("SS NAT time poisoned") = std::time::Instant::now();
-    entry
-        .socket
-        .send_routed_counted(&session, &decoded.target, &decoded.payload)
-        .await
-        .context("send Shadowsocks UDP payload")?;
+    let payload_len = decoded.payload.len();
+    // Dual reserve (session + runtime-global, shared with the
+    // single-user path) with rollback; on try_send failure the
+    // packet in the error is dropped and its reservation
+    // releases both budgets. A dropped packet is never billed
+    // (recording is in the worker). sender() also restarts a
+    // panicked uplink worker here, on the lookup hit.
+    let queued = crate::io_util::QueuedBytesReservation::try_new(
+        &entry.queued_bytes,
+        super::SS_UDP_UPLINK_QUEUE_BYTES,
+        &runtime.udp_queued_bytes,
+        super::SS_UDP_GLOBAL_QUEUE_BYTES,
+        payload_len,
+    )
+    .is_some_and(|reservation| {
+        entry
+            .uplink
+            .sender()
+            .try_send(MultiUdpUplink {
+                target: decoded.target,
+                payload: decoded.payload,
+                session,
+                reservation,
+            })
+            .is_ok()
+    });
+    if !queued && let Some(total) = entry.drops.record() {
+        tracing::debug!(
+            total,
+            %peer,
+            "Shadowsocks multi-user UDP uplink queue full; dropping packets"
+        );
+    }
     Ok(())
 }
 
-async fn decode_udp_packet(
+fn decode_udp_packet(
     method: CipherKind,
     multi: &MultiRuntime,
+    peer: SocketAddr,
     packet: &[u8],
-    replay: &Arc<Mutex<ReplayCache>>,
+    replay: &ReplayCache,
+    hint: &PeerUserHint,
 ) -> Result<DecodedUdp> {
+    let hinted = hint.get(peer, multi.users.len());
     match multi.kind {
         MultiKind::Legacy => {
             let salt_len = method.salt_len();
@@ -358,18 +588,21 @@ async fn decode_udp_packet(
                 "Shadowsocks UDP packet too short"
             );
             let (salt, ciphertext) = packet.split_at(salt_len);
-            for (index, user) in multi.users.iter().enumerate() {
-                let subkey = legacy_subkey(&user.key, salt);
-                let Some(plain) = aead_decrypt(method, &subkey, &zero_nonce(method), ciphertext)
+            for index in candidate_order(hinted, multi.users.len()) {
+                let user = &multi.users[index];
+                let (subkey, len) = legacy_subkey(&user.key, salt);
+                let Some(plain) =
+                    aead_decrypt(method, &subkey[..len], zero_nonce(method), ciphertext)
                 else {
                     continue;
                 };
                 let (target, payload) = parse_socks_address(&plain)?;
                 // Replay: same user + salt must not bill twice.
                 let salt_key = hash_bytes(salt);
-                if !replay.lock().await.check_and_insert((index, salt_key, 0)) {
+                if !replay.check_and_insert(index, salt_key) {
                     bail!("replayed Shadowsocks UDP packet");
                 }
+                hint.put(peer, index);
                 return Ok(DecodedUdp {
                     user_index: index,
                     client_session_id: 0,
@@ -386,7 +619,8 @@ async fn decode_udp_packet(
                 "Shadowsocks 2022 UDP packet too short"
             );
             let (nonce, ciphertext) = packet.split_at(24);
-            for (index, user) in multi.users.iter().enumerate() {
+            for index in candidate_order(hinted, multi.users.len()) {
+                let user = &multi.users[index];
                 let plain: Option<Vec<u8>> = match method {
                     CipherKind::AEAD2022_BLAKE3_CHACHA8_POLY1305 => {
                         use chacha20poly1305::aead::{Aead, KeyInit as _};
@@ -416,17 +650,18 @@ async fn decode_udp_packet(
                     }
                 };
                 let Some(plain) = plain else { continue };
-                return parse_2022_udp_plain(index, &plain, replay).await;
+                hint.put(peer, index);
+                return parse_2022_udp_plain(index, &plain, replay);
             }
             bail!("Shadowsocks 2022 UDP packet matches no user")
         }
     }
 }
 
-async fn parse_2022_udp_plain(
+fn parse_2022_udp_plain(
     user_index: usize,
     plain: &[u8],
-    replay: &Arc<Mutex<ReplayCache>>,
+    replay: &ReplayCache,
 ) -> Result<DecodedUdp> {
     // session_id u64 + packet_id u64 + type u8 + timestamp u64 +
     // padding_len u16 + padding + address + payload
@@ -449,11 +684,7 @@ async fn parse_2022_udp_plain(
         now.abs_diff(timestamp) <= TIMESTAMP_MAX_DIFF_SECS,
         "Shadowsocks 2022 UDP timestamp out of range"
     );
-    if !replay
-        .lock()
-        .await
-        .check_and_insert((user_index, client_session_id, packet_id))
-    {
+    if !replay.check_and_insert(user_index, replay_key_2022(client_session_id, packet_id)) {
         bail!("replayed Shadowsocks 2022 UDP packet");
     }
     let padding_len = usize::from(u16::from_be_bytes([plain[25], plain[26]]));
@@ -480,6 +711,28 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Global + per-user NAT capacity. The per-user count scans
+/// the table, but only on session creation (table ≤1024),
+/// never per packet.
+fn ensure_nat_capacity(
+    table: &HashMap<(usize, SocketAddr, u64), Arc<NatEntry>>,
+    user_index: usize,
+) -> Result<()> {
+    ensure!(
+        table.len() < MAX_UDP_NAT,
+        "Shadowsocks UDP NAT table exceeds {MAX_UDP_NAT} sessions"
+    );
+    let user_sessions = table
+        .keys()
+        .filter(|(user, _, _)| *user == user_index)
+        .count();
+    ensure!(
+        user_sessions < MAX_UDP_NAT_PER_USER,
+        "Shadowsocks UDP NAT per-user limit exceeds {MAX_UDP_NAT_PER_USER} sessions"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn get_or_create_nat(
     runtime: &ShadowsocksServerRuntime,
@@ -497,10 +750,7 @@ async fn get_or_create_nat(
         if let Some(entry) = table.get(&key) {
             return Ok(entry.clone());
         }
-        ensure!(
-            table.len() < MAX_UDP_NAT,
-            "Shadowsocks UDP NAT table exceeds {MAX_UDP_NAT} sessions"
-        );
+        ensure_nat_capacity(&table, user_index)?;
     }
     let outbound = Arc::new(
         crate::server_routing::RoutedUdpSocket::bind_dual_stack()
@@ -509,17 +759,54 @@ async fn get_or_create_nat(
     );
     let mut session_id_buf = [0u8; 8];
     getrandom::fill(&mut session_id_buf).context("generate Shadowsocks UDP server session id")?;
+    // Uplink worker: sole sender for this NAT session, in
+    // queue order. Holds the socket, not the entry, so the
+    // channel closes when the table drops the entry and
+    // in-flight clones are gone; queued packets then drain.
+    // If it panics, the next packet restarts it in place (see
+    // RestartableQueue), preserving socket/downlink/session id.
+    let uplink_socket = outbound.clone();
+    let uplink = crate::io_util::RestartableQueue::new(
+        super::SS_UDP_UPLINK_QUEUE,
+        move |mut uplink_rx: mpsc::Receiver<MultiUdpUplink>| {
+            let uplink_socket = uplink_socket.clone();
+            tokio::spawn(async move {
+                while let Some(packet) = uplink_rx.recv().await {
+                    let MultiUdpUplink {
+                        target,
+                        payload,
+                        session,
+                        reservation,
+                    } = packet;
+                    reservation.release();
+                    if let Err(error) = uplink_socket
+                        .send_routed_counted(&session, &target, &payload)
+                        .await
+                    {
+                        tracing::debug!(?error, "send Shadowsocks multi-user UDP payload failed");
+                    }
+                }
+            })
+        },
+    );
     let entry = Arc::new(NatEntry {
         socket: outbound.clone(),
         server_session_id: u64::from_be_bytes(session_id_buf),
         packet_id: std::sync::atomic::AtomicU64::new(0),
         last_seen: std::sync::Mutex::new(std::time::Instant::now()),
+        uplink,
+        queued_bytes: Arc::new(AtomicUsize::new(0)),
+        drops: crate::io_util::DropCounter::new(),
     });
     {
         let mut table = nat.lock().await;
         if let Some(existing) = table.get(&key) {
             return Ok(existing.clone());
         }
+        // Re-check under the insert lock: concurrent creators
+        // all passed the pre-bind check while the table was
+        // below the cap, so without this the cap is advisory.
+        ensure_nat_capacity(&table, user_index)?;
         table.insert(key, entry.clone());
     }
     let method = runtime.method;
@@ -615,10 +902,10 @@ fn encode_udp_response(
         MultiKind::Legacy => {
             let mut salt = vec![0u8; method.salt_len()];
             getrandom::fill(&mut salt).context("generate Shadowsocks UDP salt")?;
-            let subkey = legacy_subkey(&user.key, &salt);
+            let (subkey, len) = legacy_subkey(&user.key, &salt);
             let mut plain = address;
             plain.extend_from_slice(payload);
-            let ciphertext = aead_encrypt(method, &subkey, &zero_nonce(method), &plain)
+            let ciphertext = aead_encrypt(method, &subkey[..len], zero_nonce(method), &plain)
                 .context("encrypt Shadowsocks UDP response")?;
             let mut packet = salt;
             packet.extend_from_slice(&ciphertext);
@@ -750,6 +1037,23 @@ mod tests {
     }
 
     #[test]
+    fn peer_hint_orders_candidates_and_stays_bounded() {
+        assert_eq!(candidate_order(None, 3).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(
+            candidate_order(Some(2), 3).collect::<Vec<_>>(),
+            vec![2, 0, 1]
+        );
+        assert_eq!(candidate_order(Some(0), 1).collect::<Vec<_>>(), vec![0]);
+        let hint = PeerUserHint::default();
+        let peer: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        assert_eq!(hint.get(peer, 3), None);
+        hint.put(peer, 2);
+        assert_eq!(hint.get(peer, 3), Some(2));
+        // Stale index past a shrunk user table is ignored.
+        assert_eq!(hint.get(peer, 2), None);
+    }
+
+    #[test]
     fn multi_kind_matrix() {
         assert_eq!(
             multi_kind(CipherKind::AES_256_GCM).unwrap(),
@@ -771,9 +1075,14 @@ mod tests {
         let method = CipherKind::CHACHA20_POLY1305;
         let users = vec![legacy_user("alice"), legacy_user("bob")];
         let salt = [9u8; 32];
-        let subkey = legacy_subkey(&users[1].key, &salt);
-        let chunk = aead_encrypt(method, &subkey, &zero_nonce(method), &42u16.to_be_bytes())
-            .expect("encrypt");
+        let (subkey, len) = legacy_subkey(&users[1].key, &salt);
+        let chunk = aead_encrypt(
+            method,
+            &subkey[..len],
+            zero_nonce(method),
+            &42u16.to_be_bytes(),
+        )
+        .expect("encrypt");
         let mut prefix = salt.to_vec();
         prefix.extend_from_slice(&chunk);
         assert_eq!(
@@ -788,10 +1097,61 @@ mod tests {
     }
 
     #[test]
-    fn replay_cache_bounds_and_dedups() {
-        let mut cache = ReplayCache::default();
-        assert!(cache.check_and_insert((0, 1, 1)));
-        assert!(!cache.check_and_insert((0, 1, 1)));
-        assert!(cache.check_and_insert((1, 1, 1)));
+    fn replay_cache_dedups_per_user() {
+        let cache = ReplayCache::with_cap(2, 4);
+        assert!(cache.check_and_insert(0, 1));
+        assert!(!cache.check_and_insert(0, 1));
+        // Same key under another user is a different packet.
+        assert!(cache.check_and_insert(1, 1));
+        // Unknown user index never authenticates a packet.
+        assert!(!cache.check_and_insert(2, 1));
+    }
+
+    #[test]
+    fn replay_cache_cannot_be_flushed_by_another_user() {
+        // Regression: the old shared 8192-entry FIFO let one
+        // account evict a victim's entry with its own packets
+        // and then replay a captured victim packet.
+        let cache = ReplayCache::with_cap(2, 4);
+        assert!(cache.check_and_insert(0, 42));
+        for key in 0..100 {
+            assert!(cache.check_and_insert(1, key));
+        }
+        assert!(
+            !cache.check_and_insert(0, 42),
+            "victim entry must survive another user's flood"
+        );
+    }
+
+    #[test]
+    fn replay_cache_evicts_only_own_oldest() {
+        let cache = ReplayCache::with_cap(1, 3);
+        for key in 1..=3 {
+            assert!(cache.check_and_insert(0, key));
+        }
+        assert!(cache.check_and_insert(0, 4));
+        // 1 was evicted by the same user's newer packets; the
+        // rest of the window is still protected.
+        assert!(cache.check_and_insert(0, 1));
+        assert!(!cache.check_and_insert(0, 3));
+        assert!(!cache.check_and_insert(0, 4));
+    }
+
+    #[test]
+    fn replay_cap_scales_with_user_count() {
+        assert_eq!(replay_cap_per_user(1), REPLAY_PER_USER_MAX);
+        assert_eq!(replay_cap_per_user(4), REPLAY_PER_USER_MAX);
+        assert_eq!(replay_cap_per_user(32), 32_768);
+        assert_eq!(replay_cap_per_user(128), 8192);
+        assert_eq!(replay_cap_per_user(10_000), REPLAY_PER_USER_MIN);
+        assert_eq!(replay_cap_per_user(0), REPLAY_PER_USER_MAX);
+    }
+
+    #[test]
+    fn replay_key_2022_distinguishes_session_and_packet() {
+        assert_ne!(replay_key_2022(1, 2), replay_key_2022(2, 1));
+        assert_ne!(replay_key_2022(1, 1), replay_key_2022(1, 2));
+        assert_ne!(replay_key_2022(1, 1), replay_key_2022(2, 1));
+        assert_eq!(replay_key_2022(7, 9), replay_key_2022(7, 9));
     }
 }

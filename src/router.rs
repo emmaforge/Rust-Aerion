@@ -178,6 +178,9 @@ impl RouteProxyState {
     }
 
     pub fn try_decide(&self, target: &ProxyTarget, network: RouteNetwork) -> Result<RouteDecision> {
+        // Validate before deciding on both TCP and UDP paths, so
+        // an invalid domain is never routed to an outbound.
+        target.validate()?;
         self.routes.try_decide(target, network)
     }
 
@@ -208,7 +211,7 @@ async fn handle_route_client(mut local: TcpStream, state: RouteProxyState) -> Re
                         }
                     };
                     socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
-                    tracing::info!("routing {} direct", target_name(&target));
+                    tracing::debug!("routing {} direct", target_name(&target));
                     let relay_res = if let Some(session) = session {
                         relay_bidirectional_counted(&mut local, &mut remote, session, "route")
                             .await
@@ -248,7 +251,7 @@ async fn handle_route_client(mut local: TcpStream, state: RouteProxyState) -> Re
                         }
                     };
                     socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
-                    tracing::info!("routing {} via {tag}", target_name(&target));
+                    tracing::debug!("routing {} via {tag}", target_name(&target));
                     let relay_res = if let Some(session) = session {
                         relay_bidirectional_counted(&mut local, &mut remote, session, "route")
                             .await
@@ -291,7 +294,7 @@ async fn handle_udp_associate(mut control: TcpStream, state: RouteProxyState) ->
     tracing::info!("route UDP associate listening on {}", udp.local_addr()?);
 
     let mut sessions = BTreeMap::<String, mpsc::Sender<UdpCommand>>::new();
-    let mut packet = vec![0u8; u16::MAX as usize + 512];
+    let mut packet = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
     let mut control_probe = [0u8; 1];
     let mut sweep_counter = 0u32;
 
@@ -339,7 +342,7 @@ async fn handle_udp_associate(mut control: TcpStream, state: RouteProxyState) ->
                         }
                     }
                     RouteDecision::Block => {
-                        tracing::info!("blocking UDP {}", target_name(&target));
+                        tracing::debug!("blocking UDP {}", target_name(&target));
                     }
                     RouteDecision::Proxy(tag) => {
                         let upstream = state
@@ -429,7 +432,7 @@ async fn run_direct_udp_session(
     };
     let socket = socket_protect::bind_udp(bind).await?;
     let mut peer = None;
-    let mut buffer = vec![0u8; u16::MAX as usize];
+    let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize);
     let idle_sleep = tokio::time::sleep(ROUTE_UDP_SESSION_IDLE_TIMEOUT);
     tokio::pin!(idle_sleep);
     loop {
@@ -481,7 +484,7 @@ async fn run_proxy_udp_session(
     let socket = association.udp;
     let bind = association.bind;
     let mut peer = None;
-    let mut buffer = vec![0u8; u16::MAX as usize + 512];
+    let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
     let idle_sleep = tokio::time::sleep(ROUTE_UDP_SESSION_IDLE_TIMEOUT);
     tokio::pin!(idle_sleep);
     loop {

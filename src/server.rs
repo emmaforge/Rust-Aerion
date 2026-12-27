@@ -170,11 +170,15 @@ pub async fn run_server_listener_with_core(
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept Aerion client")?;
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         let acceptor = acceptor.clone();
         let padding = padding.clone();
         let core = core.clone();
         let heartbeat_interval_secs = config.heartbeat_interval_secs;
         tokio::spawn(async move {
+            let _admission = admission;
             if let Err(error) = handle_client(
                 stream,
                 acceptor,
@@ -476,7 +480,7 @@ async fn run_tcp_stream(
         write_frame(&mut *writer, CMD_SYNACK, stream_id, &[]).await?;
     }
     let (mut remote_reader, mut remote_writer) = tokio::io::split(remote);
-    tracing::info!("opened stream {stream_id} to {}", target_name(&target));
+    tracing::debug!("opened stream {stream_id} to {}", target_name(&target));
 
     let sent_fin = Arc::new(AtomicBool::new(false));
     let downlink_writer = writer.clone();
@@ -521,7 +525,12 @@ async fn run_tcp_stream(
                     };
                     // A stream FIN cannot cancel a partially written mux frame.
                     // Only closing the whole TLS connection may interrupt it.
-                    write_payload_chunks(&mut *writer, stream_id, &buffer[..read]).await?;
+                    let written =
+                        write_payload_chunks(&mut *writer, stream_id, &buffer[..read]).await;
+                    if written.is_err() {
+                        downlink_session.unrecord_download(read);
+                    }
+                    written?;
                 }
             }
             } => result,
@@ -540,10 +549,14 @@ async fn run_tcp_stream(
         result = async {
         while let Some(payload) = receiver.recv().await {
             uplink_session.record_upload(payload.len()).await?;
-            remote_writer
-                .write_all(&payload)
-                .await
-                .context("write target payload")?;
+            crate::relay::write_counted(
+                &mut remote_writer,
+                &payload,
+                &uplink_session,
+                true,
+            )
+            .await
+            .context("write target payload")?;
         }
         Ok::<(), anyhow::Error>(())
         } => result,
@@ -582,7 +595,7 @@ async fn open_uot_stream(
     let udp = Arc::new(udp);
     let (sender, mut receiver) = mpsc::channel::<Vec<u8>>(32);
     let abort = Arc::new(TaskAbort::new());
-    tracing::info!("opened UOT stream {stream_id}");
+    tracing::debug!("opened UOT stream {stream_id}");
     let is_connect = request.is_connect;
     let downlink_destination = request.destination.clone();
 
@@ -682,7 +695,11 @@ async fn open_uot_stream(
                         _ = downlink_abort.cancelled() => return Ok(()),
                         writer = downlink_writer.lock() => writer,
                     };
-                    write_payload_chunks(&mut *writer, stream_id, &packet).await?;
+                    let written = write_payload_chunks(&mut *writer, stream_id, &packet).await;
+                    if written.is_err() {
+                        downlink_session.unrecord_download(read);
+                    }
+                    written?;
                 }
             }
             } => result,

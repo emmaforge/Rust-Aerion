@@ -134,9 +134,17 @@ struct GlobalDevices {
 /// device-limit gate before falling back to local-only counting.
 pub const GLOBAL_DEVICES_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[derive(Debug, Default)]
+/// Precomputed UUID bytes -> credential map for VLESS.
+pub(crate) type UuidCredentials = Arc<HashMap<[u8; 16], Arc<str>>>;
+/// Precomputed Trojan SHA224 hex -> credential map.
+pub(crate) type TrojanCredentials = Arc<HashMap<[u8; 56], Arc<str>>>;
+
+#[derive(Debug)]
 struct CredentialIndex {
-    users: HashMap<String, String>,
+    /// Credential (interned, so a session can hold it as an Arc
+    /// clone instead of a fresh String allocation per connection
+    /// — and per UDP packet on the Shadowsocks path) -> user id.
+    users: HashMap<Arc<str>, String>,
     password_hashes: HashMap<[u8; 32], String>,
     /// Cached credential list for `known_credentials`: protocol
     /// servers ask for it per unauthenticated connection (Hy2/Hy1
@@ -144,21 +152,93 @@ struct CredentialIndex {
     /// Vec<String> rebuild an attacker can amplify. Rebuilt
     /// whenever `users` changes.
     snapshot: Arc<[String]>,
+    /// Derived per-credential forms, rebuilt with the snapshot:
+    /// VLESS UUID bytes and Trojan SHA224 hex, as hash maps so
+    /// the accept path is O(1) instead of an O(users) scan an
+    /// unauthenticated client could amplify (and whose
+    /// short-circuit timing leaked the matching user's position
+    /// in the table). Timing: the map keys are fixed-size
+    /// derived forms — a UUID, or a hash of the password — and
+    /// HashMap's per-instance random hash seed prevents
+    /// precomputed collision attacks; a lookup's timing can at
+    /// most reveal whether the presented credential exists,
+    /// which the auth success/failure response already reveals.
+    /// `uuid_snapshot` carries the parse error instead of a
+    /// table when any credential is not a UUID, so VLESS keeps
+    /// failing closed exactly as before.
+    uuid_snapshot: Result<UuidCredentials, Arc<str>>,
+    trojan_snapshot: TrojanCredentials,
+}
+
+impl Default for CredentialIndex {
+    fn default() -> Self {
+        Self {
+            users: HashMap::new(),
+            password_hashes: HashMap::new(),
+            snapshot: Arc::from([]),
+            uuid_snapshot: Ok(Arc::new(HashMap::new())),
+            trojan_snapshot: Arc::new(HashMap::new()),
+        }
+    }
 }
 
 impl CredentialIndex {
     fn refresh_snapshot(&mut self) {
-        self.snapshot = self.users.keys().cloned().collect::<Vec<_>>().into();
+        self.snapshot = self
+            .users
+            .keys()
+            .map(|credential| credential.to_string())
+            .collect::<Vec<_>>()
+            .into();
+        let mut uuids = HashMap::with_capacity(self.users.len());
+        let mut uuid_error = None;
+        let mut trojan = HashMap::with_capacity(self.users.len());
+        for credential in self.users.keys() {
+            match crate::protocol::parse_uuid(credential) {
+                Ok(uuid) => {
+                    uuids.insert(uuid, credential.clone());
+                }
+                Err(error) => {
+                    if uuid_error.is_none() {
+                        uuid_error = Some(Arc::from(format!("{error:#}")));
+                    }
+                }
+            }
+            trojan.insert(
+                crate::protocol::trojan_auth_hex(credential),
+                credential.clone(),
+            );
+        }
+        self.uuid_snapshot = match uuid_error {
+            Some(error) => Err(error),
+            None => Ok(Arc::new(uuids)),
+        };
+        self.trojan_snapshot = Arc::new(trojan);
     }
 }
 
 #[derive(Debug)]
 struct UserState {
     id: String,
-    credentials: RwLock<HashSet<String>>,
+    credentials: RwLock<HashSet<Arc<str>>>,
     upload: AtomicU64,
     download: AtomicU64,
     total: AtomicU64,
+    /// High-water marks already handed to the traffic flush
+    /// (`take_traffic_snapshot`). The consumer diffs cumulative
+    /// counters and reads any decrease as a counter reset
+    /// (remove + re-add), re-billing the whole current value —
+    /// so a write-failure refund (`unrecord_traffic`) must never
+    /// push a counter below what was already reported. A chunk
+    /// recorded before a flush but refunded after it is simply
+    /// billed (bounded by one chunk, the pre-refund behaviour);
+    /// a refund before the flush still un-bills exactly.
+    /// `accounting_lock` serializes flush-snapshot vs refund so
+    /// the watermark store and the clamp cannot interleave;
+    /// recording itself stays lock-free.
+    reported_upload: AtomicU64,
+    reported_download: AtomicU64,
+    accounting_lock: Mutex<()>,
     online: AtomicU64,
     online_ips: AtomicU64,
     limits: RwLock<CoreUserLimits>,
@@ -218,12 +298,15 @@ struct SessionControl {
 #[derive(Clone, Debug)]
 struct SessionSlot {
     control: Arc<SessionControl>,
-    source_ip: Option<String>,
+    /// Normalized device address (IPv6 collapsed to /64). Stored
+    /// as an address, not a String: session open/close runs per
+    /// UDP packet on the Shadowsocks path and must not allocate.
+    source_ip: Option<IpAddr>,
     /// Credential this session authenticated with, when known.
     /// Credential rotation cancels only sessions whose credential is
     /// no longer in the user's set, so a session opened with the new
     /// credential racing the rotation survives.
-    credential: Option<String>,
+    credential: Option<Arc<str>>,
 }
 
 impl Default for CoreInner {
@@ -329,7 +412,7 @@ impl ProxyCore {
             .expect("core replace lock poisoned");
         let mut credentials = HashSet::new();
         let mut users_by_id: HashMap<String, CoreUser> = HashMap::new();
-        let mut credentials_by_id = HashMap::<String, HashSet<String>>::new();
+        let mut credentials_by_id = HashMap::<String, HashSet<Arc<str>>>::new();
         let mut credential_map = HashMap::new();
         let mut password_hashes = HashMap::new();
         let mut event_user_ids = Vec::new();
@@ -344,7 +427,8 @@ impl ProxyCore {
                 "duplicate core credential for user {}",
                 user.id
             );
-            credential_map.insert(user.credential.clone(), user.id.clone());
+            let credential: Arc<str> = Arc::from(user.credential.as_str());
+            credential_map.insert(credential.clone(), user.id.clone());
             password_hashes.insert(
                 crate::protocol::password_hash(&user.credential),
                 user.credential.clone(),
@@ -352,7 +436,7 @@ impl ProxyCore {
             credentials_by_id
                 .entry(user.id.clone())
                 .or_default()
-                .insert(user.credential.clone());
+                .insert(credential);
             if let Some(existing) = users_by_id.get(&user.id) {
                 ensure!(
                     existing.limits() == user.limits(),
@@ -413,7 +497,7 @@ impl ProxyCore {
             let mut index = CredentialIndex {
                 users: credential_map,
                 password_hashes,
-                snapshot: Arc::from([]),
+                ..CredentialIndex::default()
             };
             index.refresh_snapshot();
             index
@@ -456,16 +540,16 @@ impl ProxyCore {
         source: Option<SocketAddr>,
     ) -> Result<CoreSession> {
         let credential = credential.trim();
-        let user_id = self
+        let (credential, user_id) = self
             .inner
             .credentials
             .read()
             .expect("core credentials lock poisoned")
             .users
-            .get(credential)
-            .cloned()
+            .get_key_value(credential)
+            .map(|(credential, user_id)| (credential.clone(), user_id.clone()))
             .ok_or_else(|| anyhow::anyhow!("core authentication failed"))?;
-        self.open_session_with_credential(&user_id, source, Some(credential.to_string()))
+        self.open_session_with_credential(&user_id, source, Some(credential))
             .await
     }
 
@@ -522,6 +606,29 @@ impl ProxyCore {
             .clone()
     }
 
+    /// Precomputed VLESS UUID table (Arc clone; safe per
+    /// connection). Err when any live credential is not a UUID.
+    pub(crate) fn uuid_credentials(&self) -> Result<UuidCredentials> {
+        self.inner
+            .credentials
+            .read()
+            .expect("core credentials lock poisoned")
+            .uuid_snapshot
+            .clone()
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    /// Precomputed Trojan SHA224-hex table (Arc clone; safe per
+    /// connection).
+    pub(crate) fn trojan_credentials(&self) -> TrojanCredentials {
+        self.inner
+            .credentials
+            .read()
+            .expect("core credentials lock poisoned")
+            .trojan_snapshot
+            .clone()
+    }
+
     async fn open_session_with_source(
         &self,
         user_id: &str,
@@ -535,7 +642,7 @@ impl ProxyCore {
         &self,
         user_id: &str,
         source: Option<SocketAddr>,
-        credential: Option<String>,
+        credential: Option<Arc<str>>,
     ) -> Result<CoreSession> {
         let user = self
             .inner
@@ -545,7 +652,9 @@ impl ProxyCore {
             .get(user_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("core user not found: {user_id}"))?;
-        let session_id = self.inner.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // Relaxed: uniqueness comes from the RMW itself; no
+        // ordering with other data is required.
+        let session_id = self.inner.session_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let control = user.open_session(session_id, source.map(|addr| addr.ip()), credential)?;
         Ok(CoreSession {
             inner: Some(Arc::new(ActiveSession {
@@ -604,7 +713,11 @@ impl ProxyCore {
                 .write()
                 .expect("core credentials lock poisoned");
             index.users.retain(|_, id| !remove.contains(id.as_str()));
-            let live_credentials = index.users.keys().cloned().collect::<HashSet<_>>();
+            let live_credentials = index
+                .users
+                .keys()
+                .map(|credential| credential.to_string())
+                .collect::<HashSet<_>>();
             index
                 .password_hashes
                 .retain(|_, credential| live_credentials.contains(credential));
@@ -690,7 +803,7 @@ impl ProxyCore {
         };
         let mut snapshots = Vec::with_capacity(users.len() + retired.len());
         for user in retired.iter().chain(users.iter()) {
-            snapshots.push(user.snapshot());
+            snapshots.push(user.snapshot(take_retired));
         }
         snapshots.sort_by(|left, right| left.user_id.cmp(&right.user_id));
         snapshots
@@ -699,7 +812,7 @@ impl ProxyCore {
     /// Total sessions ever opened on this core (metrics
     /// `total_connections`).
     pub fn total_sessions(&self) -> u64 {
-        self.inner.session_seq.load(Ordering::SeqCst)
+        self.inner.session_seq.load(Ordering::Relaxed)
     }
 
     /// Device-limit gate rejections since start (metrics
@@ -769,8 +882,19 @@ impl ProxyCore {
         global.updated_at = None;
     }
 
-    pub fn subscribe_events(&self) -> mpsc::UnboundedReceiver<CoreEvent> {
+    /// Subscribe to core events. Each subscriber has a bounded
+    /// queue (1024); a subscriber that falls a full queue
+    /// behind is evicted — its receiver drains the queued
+    /// events and then closes — rather than pinning unbounded
+    /// memory or silently missing critical events. On close,
+    /// resync from `snapshot()` and resubscribe.
+    pub fn subscribe_events(&self) -> mpsc::Receiver<CoreEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// Event subscribers evicted so far for falling behind.
+    pub fn evicted_event_subscribers(&self) -> u64 {
+        self.inner.events.evicted()
     }
 }
 
@@ -818,6 +942,25 @@ impl CoreSession {
         match &self.inner {
             Some(inner) => inner.control.cancelled().await,
             None => std::future::pending().await,
+        }
+    }
+
+    /// Whether recording in this direction may wait on a rate
+    /// limiter. The relay uses this to decide whether a flush may
+    /// be deferred past a full chunk: deferred bytes must never
+    /// sit in a buffered writer while the next chunk waits for
+    /// tokens.
+    pub(crate) fn rate_limited(&self, upload: bool) -> bool {
+        match &self.inner {
+            Some(inner) => {
+                inner.user.shared_limiter.is_enabled()
+                    || if upload {
+                        inner.user.upload_limiter.is_enabled()
+                    } else {
+                        inner.user.download_limiter.is_enabled()
+                    }
+            }
+            None => false,
         }
     }
 
@@ -883,7 +1026,7 @@ impl Drop for ActiveSession {
 impl UserState {
     fn new(
         user: &CoreUser,
-        credentials: HashSet<String>,
+        credentials: HashSet<Arc<str>>,
         events: Arc<CoreEventBus>,
         core: Weak<CoreInner>,
     ) -> Self {
@@ -893,6 +1036,9 @@ impl UserState {
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
             total: AtomicU64::new(0),
+            reported_upload: AtomicU64::new(0),
+            reported_download: AtomicU64::new(0),
+            accounting_lock: Mutex::new(()),
             online: AtomicU64::new(0),
             online_ips: AtomicU64::new(0),
             limits: RwLock::new(user.limits()),
@@ -906,7 +1052,7 @@ impl UserState {
         }
     }
 
-    fn apply_user_update(&self, user: &CoreUser, credentials: HashSet<String>) {
+    fn apply_user_update(&self, user: &CoreUser, credentials: HashSet<Arc<str>>) {
         // The user survived the replacement: clear any revocation
         // latch a previous removal set on this state, then cancel
         // only the sessions whose credential is no longer valid.
@@ -921,7 +1067,7 @@ impl UserState {
                 .filter(|(_, slot)| {
                     slot.credential
                         .as_ref()
-                        .is_none_or(|credential| !credentials.contains(credential))
+                        .is_none_or(|credential| !credentials.contains(&**credential))
                 })
                 .map(|(session_id, _)| *session_id)
                 .collect::<Vec<_>>();
@@ -947,13 +1093,21 @@ impl UserState {
                 }
             }
             self.update_online_counts(&guard.sessions);
+            // Publish the new credential set while still holding
+            // the registry lock: `open_session` revalidates its
+            // credential under the same lock, so a registration
+            // racing this rotation either lands before the sweep
+            // (and is cancelled as stale) or observes the new set
+            // (and is rejected). Publishing after unlocking left
+            // a window where a pre-rotation authentication could
+            // register a session that survived the rotation.
+            *self
+                .credentials
+                .write()
+                .expect("core credentials lock poisoned") = credentials;
             stale
         };
         self.notify_cancelled(stale);
-        *self
-            .credentials
-            .write()
-            .expect("core credentials lock poisoned") = credentials;
         self.publish_limits(user.limits());
     }
 
@@ -964,7 +1118,7 @@ impl UserState {
     /// goes stale.
     fn publish_limits(&self, limits: CoreUserLimits) {
         self.quota_bytes
-            .store(limits.quota_bytes.unwrap_or(u64::MAX), Ordering::SeqCst);
+            .store(limits.quota_bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
         *self.limits.write().expect("core limits lock poisoned") = limits;
         self.shared_limiter.set_rate(limits.speed_limit_bps);
         self.upload_limiter.set_rate(limits.upload_limit_bps);
@@ -982,10 +1136,28 @@ impl UserState {
         &self,
         session_id: u64,
         source_ip: Option<IpAddr>,
-        credential: Option<String>,
+        credential: Option<Arc<str>>,
     ) -> Result<Arc<SessionControl>> {
         let mut guard = self.sessions.lock().expect("core sessions lock poisoned");
         ensure!(!guard.revoked, "core user {} has been removed", self.id);
+        // Revalidate the credential against the state's current
+        // set under the registry lock. Authentication resolves the
+        // credential through the core index first; if a rotation
+        // lands between that lookup and this registration, the
+        // stale sweep in `apply_user_update` has already passed
+        // and only this check prevents a session opened with the
+        // rotated-out credential from surviving. (Sessions opened
+        // by id carry no credential and are internal.)
+        if let Some(credential) = &credential {
+            ensure!(
+                self.credentials
+                    .read()
+                    .expect("core credentials lock poisoned")
+                    .contains(&**credential),
+                "core credential for user {} is no longer valid",
+                self.id
+            );
+        }
         // Limits are read under the registry lock so a quota lowered
         // by a concurrent replacement is honoured by this open
         // instead of admitting a session that dies on its first
@@ -1009,9 +1181,9 @@ impl UserState {
                 self.id
             );
         }
-        let source_ip = source_ip.map(normalize_ip);
+        let source_ip = source_ip.map(normalize_device_addr);
         if let (Some(limit), Some(source_ip)) =
-            (limits.max_online_ips.filter(|limit| *limit > 0), &source_ip)
+            (limits.max_online_ips.filter(|limit| *limit > 0), source_ip)
             && !self.device_gate_admits(&guard.sessions, source_ip, limit)
         {
             if let Some(core) = self.core.upgrade() {
@@ -1024,15 +1196,17 @@ impl UserState {
             session_id,
             SessionSlot {
                 control: control.clone(),
-                source_ip: source_ip.clone(),
+                source_ip,
                 credential,
             },
         );
         self.update_online_counts(&guard.sessions);
-        self.events.send(CoreEvent::SessionOpened {
+        // Lazy: no event (and no id/IP String clones) when nobody
+        // subscribes — session open is a per-packet path for UDP.
+        self.events.dispatch(|| CoreEvent::SessionOpened {
             user_id: self.id.clone(),
             session_id,
-            source_ip,
+            source_ip: source_ip.map(|ip| ip.to_string()),
         });
         Ok(control)
     }
@@ -1047,12 +1221,17 @@ impl UserState {
     fn device_gate_admits(
         &self,
         sessions: &HashMap<u64, SessionSlot>,
-        source_ip: &str,
+        source_ip: IpAddr,
         limit: u64,
     ) -> bool {
-        let local: HashSet<&str> = sessions
+        // Only reached when an IP limit is configured, so the
+        // String form (needed to merge panel global state) is
+        // built here, not on every session open.
+        let source_ip = source_ip.to_string();
+        let source_ip = source_ip.as_str();
+        let local: HashSet<String> = sessions
             .values()
-            .filter_map(|slot| slot.source_ip.as_deref())
+            .filter_map(|slot| slot.source_ip.map(|ip| ip.to_string()))
             .collect();
         if local.contains(source_ip) {
             return true;
@@ -1077,7 +1256,7 @@ impl UserState {
         if global_ips.contains(source_ip) {
             return true;
         }
-        let mut merged: HashSet<&str> = local;
+        let mut merged: HashSet<&str> = local.iter().map(String::as_str).collect();
         merged.extend(global_ips.iter().map(String::as_str));
         // Dual-stack pairing admission: one device's v4+v6 pair
         // counts once (max of the two stack counts), matching the
@@ -1093,10 +1272,10 @@ impl UserState {
         let slot = guard.sessions.remove(&session_id);
         self.update_online_counts(&guard.sessions);
         if let Some(slot) = slot {
-            self.events.send(CoreEvent::SessionClosed {
+            self.events.dispatch(|| CoreEvent::SessionClosed {
                 user_id: self.id.clone(),
                 session_id,
-                source_ip: slot.source_ip,
+                source_ip: slot.source_ip.map(|ip| ip.to_string()),
             });
         }
     }
@@ -1131,25 +1310,41 @@ impl UserState {
 
     fn notify_cancelled(&self, cancelled: Vec<(u64, SessionSlot)>) {
         for (session_id, slot) in cancelled {
-            self.events.send(CoreEvent::SessionCancelled {
+            self.events.dispatch(|| CoreEvent::SessionCancelled {
                 user_id: self.id.clone(),
                 session_id,
-                source_ip: slot.source_ip,
+                source_ip: slot.source_ip.map(|ip| ip.to_string()),
             });
             slot.control.cancel();
         }
     }
 
     fn update_online_counts(&self, sessions: &HashMap<u64, SessionSlot>) {
-        self.online.store(sessions.len() as u64, Ordering::SeqCst);
-        self.online_ips.store(
+        self.online.store(sessions.len() as u64, Ordering::Relaxed);
+        // Distinct device count. This runs on every session
+        // open/close (per UDP packet for Shadowsocks), so the
+        // common small-session case counts in place with no
+        // HashSet allocation; only large registries pay for one.
+        let distinct = if sessions.len() <= 32 {
+            let mut seen = [None::<IpAddr>; 32];
+            let mut count = 0usize;
+            for slot in sessions.values() {
+                if let Some(ip) = slot.source_ip
+                    && !seen[..count].contains(&Some(ip))
+                {
+                    seen[count] = Some(ip);
+                    count += 1;
+                }
+            }
+            count
+        } else {
             sessions
                 .values()
-                .filter_map(|slot| slot.source_ip.as_deref())
+                .filter_map(|slot| slot.source_ip)
                 .collect::<HashSet<_>>()
-                .len() as u64,
-            Ordering::SeqCst,
-        );
+                .len()
+        };
+        self.online_ips.store(distinct as u64, Ordering::Relaxed);
     }
 
     async fn record_traffic(
@@ -1187,7 +1382,7 @@ impl UserState {
         // a plain fetch_add; quota users keep the checked CAS
         // reservation so concurrent chunks cannot overshoot.
         let bytes_u64 = bytes as u64;
-        let quota = self.quota_bytes.load(Ordering::SeqCst);
+        let quota = self.quota_bytes.load(Ordering::Relaxed);
         let total_after = if quota != u64::MAX {
             // try_update returns the previous total.
             let reserved = self
@@ -1213,7 +1408,7 @@ impl UserState {
         // sessions cancelled by a chunk that merely reached the
         // old quota, and a quota lowered in between must cancel
         // now instead of lingering until the next byte.
-        let current_quota = self.quota_bytes.load(Ordering::SeqCst);
+        let current_quota = self.quota_bytes.load(Ordering::Relaxed);
         let quota_exhausted = current_quota != u64::MAX && total_after >= current_quota;
         // Directional counters always advance (snapshot reads
         // them); the opposite direction is only loaded when an
@@ -1254,32 +1449,53 @@ impl UserState {
 
     fn unrecord_traffic(&self, direction: TrafficDirection, bytes: usize) {
         let bytes = bytes as u64;
-        let _ = self
-            .total
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                Some(used.saturating_sub(bytes))
-            });
-        match direction {
-            TrafficDirection::Upload => {
-                let _ = self
-                    .upload
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                        Some(used.saturating_sub(bytes))
-                    });
-            }
-            TrafficDirection::Download => {
-                let _ = self
-                    .download
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                        Some(used.saturating_sub(bytes))
-                    });
-            }
+        // Clamp at the reported watermark (see field docs): the
+        // refundable part is only what no flush has seen yet.
+        // Total is refunded by the same actual amount so quota
+        // accounting stays consistent with billed bytes.
+        let _guard = self
+            .accounting_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (counter, reported) = match direction {
+            TrafficDirection::Upload => (&self.upload, &self.reported_upload),
+            TrafficDirection::Download => (&self.download, &self.reported_download),
+        };
+        let floor = reported.load(Ordering::Relaxed);
+        let mut refunded = 0u64;
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            let next = used.saturating_sub(bytes).max(floor.min(used));
+            refunded = used - next;
+            Some(next)
+        });
+        if refunded > 0 {
+            let _ = self
+                .total
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    Some(used.saturating_sub(refunded))
+                });
         }
     }
 
-    fn snapshot(&self) -> TrafficSnapshot {
+    fn snapshot(&self, for_flush: bool) -> TrafficSnapshot {
+        // For a flush, read + watermark under the accounting lock
+        // so a concurrent refund either lands before the read
+        // (snapshot shows the refunded value) or after the
+        // watermark store (refund clamps at it). Non-flush
+        // snapshots must not move the watermark: alive/metrics
+        // readers do not bill, and blocking refunds for them
+        // would reintroduce over-billing undelivered bytes.
+        let _guard = for_flush.then(|| {
+            self.accounting_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
         let upload = self.upload.load(Ordering::Relaxed);
         let download = self.download.load(Ordering::Relaxed);
+        if for_flush {
+            self.reported_upload.store(upload, Ordering::Relaxed);
+            self.reported_download.store(download, Ordering::Relaxed);
+        }
         let limits = *self.limits.read().expect("core limits lock poisoned");
         let online_ip_list = self.online_ip_list();
         TrafficSnapshot {
@@ -1303,7 +1519,7 @@ impl UserState {
         let mut ips = guard
             .sessions
             .values()
-            .filter_map(|slot| slot.source_ip.clone())
+            .filter_map(|slot| slot.source_ip.map(|ip| ip.to_string()))
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -1393,8 +1609,19 @@ fn dual_stack_device_count<'a>(canonical_ips: impl IntoIterator<Item = &'a str>)
     v4.max(v6)
 }
 
-fn normalize_ip(ip: IpAddr) -> String {
-    normalize_device_ip(ip)
+/// Address form of [`normalize_device_ip`] (no String alloc).
+fn normalize_device_addr(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        }
+    }
 }
 
 #[cfg(test)]

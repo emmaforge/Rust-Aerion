@@ -262,3 +262,57 @@ async fn stream_chunk_roundtrip_aes_gcm() -> Result<()> {
     assert_eq!(output, b"encrypted-body");
     Ok(())
 }
+
+/// Billing refund basis: `write_all_plain_counted` reports
+/// plaintext in completed frames only; a frame that fails
+/// part-way counts as undelivered.
+#[tokio::test]
+async fn counted_write_reports_completed_frames_only() -> Result<()> {
+    struct FailAfter {
+        remaining: usize,
+    }
+    impl tokio::io::AsyncWrite for FailAfter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.remaining == 0 {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+            let n = self.remaining.min(buf.len());
+            self.remaining -= n;
+            std::task::Poll::Ready(Ok(n))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    let options = RequestOptions::new(REQUEST_OPTION_CHUNK_STREAM);
+    let config = BodyConfig::new_request(SecurityType::Aes128Gcm, options, [0x11; 16], [0x22; 16])?;
+    // Two chunks of MAX_CHUNK_PLAIN_LEN; allow the first frame
+    // (plaintext + overhead) through, fail inside the second.
+    let data = vec![7u8; MAX_CHUNK_PLAIN_LEN * 2];
+    let mut probe = BodyWriter::new(Vec::new(), config);
+    probe.write_all_plain(&data[..MAX_CHUNK_PLAIN_LEN]).await?;
+    let first_frame_len = probe.inner.len();
+    let mut writer = BodyWriter::new(
+        FailAfter {
+            remaining: first_frame_len + 10,
+        },
+        config,
+    );
+    let (delivered, result) = writer.write_all_plain_counted(&data).await;
+    assert!(result.is_err());
+    assert_eq!(delivered, MAX_CHUNK_PLAIN_LEN);
+    Ok(())
+}

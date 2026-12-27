@@ -29,14 +29,138 @@ const MAX_VERSION: u8 = 4;
 /// stacks) decompress to a few MiB; 64 MiB leaves generous headroom
 /// while stopping zlib bombs.
 const MAX_DECOMPRESSED: u64 = 64 * 1024 * 1024;
-const MAX_RULES: u64 = 100_000;
 const MAX_ITEMS_PER_RULE: usize = 64;
 const MAX_STRINGS_PER_ITEM: u64 = 1_000_000;
 const MAX_STRING_LEN: u64 = 4096;
-const MAX_IP_RANGES: u64 = 2_000_000;
 const MAX_LOGICAL_DEPTH: usize = 8;
 const MAX_TRIE_WORDS: u64 = 8_000_000;
 const MAX_TRIE_LABELS: u64 = 32_000_000;
+
+// Global amplification budget for one whole `.srs` file. The
+// per-item caps above alone multiply: 100k top-level rules could
+// each nest 100k logical children, carry 64 items, and each item
+// could declare 1M strings / 2M IP ranges / a 32M-label trie, so a
+// small compressed file could force allocations and regex compiles
+// orders of magnitude beyond its decompressed size. Every count
+// below is therefore charged against a single file-wide budget
+// *before* the allocation it describes, across all nesting levels
+// and items. Caps stay generous for legitimate geo data: real
+// geosite/geoip/ad-block rule-sets are typically one default rule
+// holding one trie (a few million labels at most) or well under a
+// million IP ranges, with at most a few thousand regexes.
+const MAX_TOTAL_RULES: u64 = 100_000;
+/// Rules + items + strings + u16s + IP ranges + trie words/labels.
+const MAX_TOTAL_ENTRIES: u64 = 32_000_000;
+const MAX_TOTAL_ITEMS: u64 = 1_000_000;
+const MAX_TOTAL_STRING_ENTRIES: u64 = 1_000_000;
+const MAX_TOTAL_STRING_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TOTAL_REGEX_ENTRIES: u64 = 10_000;
+const MAX_TOTAL_U16_ENTRIES: u64 = 1_000_000;
+const MAX_TOTAL_IP_RANGES: u64 = 2_000_000;
+/// Trie words (leaves + label bitmap) plus label bytes, all tries.
+const MAX_TOTAL_TRIE_ENTRIES: u64 = 24_000_000;
+/// Per-match work budget (label inspections + AdGuard recursive
+/// calls, shared across the suffix-label retries). A real trie has
+/// at most ~alphabet-size siblings per level and a domain is at
+/// most 253 bytes, so legitimate matches use a few thousand steps;
+/// a crafted trie (huge sibling list, chained `*` wildcards) stops
+/// here and fails safe as "no match" instead of pinning a packet
+/// handler in exponential wildcard backtracking.
+const MAX_MATCH_STEPS: usize = 262_144;
+
+/// File-wide counters charged before each allocation they bound.
+#[derive(Default)]
+struct Budget {
+    rules: u64,
+    entries: u64,
+    items: u64,
+    string_entries: u64,
+    string_bytes: u64,
+    regex_entries: u64,
+    u16_entries: u64,
+    ip_ranges: u64,
+    trie_entries: u64,
+}
+
+impl Budget {
+    fn charge(counter: &mut u64, count: u64, cap: u64, what: &str) -> Result<()> {
+        *counter = counter
+            .checked_add(count)
+            .with_context(|| format!("srs {what} budget overflow"))?;
+        ensure!(
+            *counter <= cap,
+            "srs total {what} budget exceeded ({counter} > {cap})"
+        );
+        Ok(())
+    }
+
+    fn charge_entries(&mut self, count: u64) -> Result<()> {
+        Self::charge(&mut self.entries, count, MAX_TOTAL_ENTRIES, "entries")
+    }
+
+    fn charge_rules(&mut self, count: u64) -> Result<()> {
+        Self::charge(&mut self.rules, count, MAX_TOTAL_RULES, "rules")?;
+        self.charge_entries(count)
+    }
+
+    fn charge_item(&mut self) -> Result<()> {
+        Self::charge(&mut self.items, 1, MAX_TOTAL_ITEMS, "items")?;
+        self.charge_entries(1)
+    }
+
+    fn charge_string_entries(&mut self, count: u64) -> Result<()> {
+        Self::charge(
+            &mut self.string_entries,
+            count,
+            MAX_TOTAL_STRING_ENTRIES,
+            "string entries",
+        )?;
+        self.charge_entries(count)
+    }
+
+    fn charge_string_bytes(&mut self, count: u64) -> Result<()> {
+        Self::charge(
+            &mut self.string_bytes,
+            count,
+            MAX_TOTAL_STRING_BYTES,
+            "string bytes",
+        )
+    }
+
+    fn charge_regex_entries(&mut self, count: u64) -> Result<()> {
+        Self::charge(
+            &mut self.regex_entries,
+            count,
+            MAX_TOTAL_REGEX_ENTRIES,
+            "regex entries",
+        )
+    }
+
+    fn charge_u16_entries(&mut self, count: u64) -> Result<()> {
+        Self::charge(
+            &mut self.u16_entries,
+            count,
+            MAX_TOTAL_U16_ENTRIES,
+            "u16 entries",
+        )?;
+        self.charge_entries(count)
+    }
+
+    fn charge_ip_ranges(&mut self, count: u64) -> Result<()> {
+        Self::charge(&mut self.ip_ranges, count, MAX_TOTAL_IP_RANGES, "IP ranges")?;
+        self.charge_entries(count)
+    }
+
+    fn charge_trie_entries(&mut self, count: u64) -> Result<()> {
+        Self::charge(
+            &mut self.trie_entries,
+            count,
+            MAX_TOTAL_TRIE_ENTRIES,
+            "trie entries",
+        )?;
+        self.charge_entries(count)
+    }
+}
 
 const ITEM_QUERY_TYPE: u8 = 0;
 const ITEM_NETWORK: u8 = 1;
@@ -83,11 +207,17 @@ pub fn parse_srs(bytes: &[u8]) -> Result<Vec<HeadlessRule>> {
         "srs payload exceeds {MAX_DECOMPRESSED} bytes"
     );
     let mut reader = Reader::new(&payload);
+    let mut budget = Budget::default();
     let count = reader.uvarint()?;
-    ensure!(count <= MAX_RULES, "srs rule count {count} is too large");
-    let mut rules = Vec::with_capacity(count as usize);
+    // Charged up front: nested logical children draw from the same
+    // pool, so declaration alone cannot reserve past the cap.
+    budget.charge_rules(count)?;
+    let mut rules = Vec::with_capacity(reader.capacity(count, 2));
     for index in 0..count {
-        rules.push(read_rule(&mut reader, 0).with_context(|| format!("read srs rule[{index}]"))?);
+        rules.push(
+            read_rule(&mut reader, 0, &mut budget)
+                .with_context(|| format!("read srs rule[{index}]"))?,
+        );
     }
     ensure!(
         reader.remaining() == 0,
@@ -109,6 +239,16 @@ impl<'a> Reader<'a> {
 
     fn remaining(&self) -> usize {
         self.data.len() - self.pos
+    }
+
+    /// Pre-allocation capacity for a peer-declared `count`:
+    /// never reserve more slots than the remaining payload could
+    /// possibly fill (`min_item_bytes` per entry), so a tiny
+    /// file declaring a huge count cannot force a huge
+    /// allocation before the first short read fails.
+    fn capacity(&self, count: u64, min_item_bytes: usize) -> usize {
+        let possible = self.remaining() / min_item_bytes.max(1) + 1;
+        (count as usize).min(possible)
     }
 
     fn byte(&mut self) -> Result<u8> {
@@ -154,32 +294,35 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn string_list(&mut self) -> Result<Vec<String>> {
+    fn string_list(&mut self, budget: &mut Budget) -> Result<Vec<String>> {
         let count = self.uvarint()?;
         ensure!(
             count <= MAX_STRINGS_PER_ITEM,
             "srs string list of {count} is too large"
         );
-        let mut strings = Vec::with_capacity(count as usize);
+        budget.charge_string_entries(count)?;
+        let mut strings = Vec::with_capacity(self.capacity(count, 1));
         for _ in 0..count {
             let len = self.uvarint()?;
             ensure!(
                 len <= MAX_STRING_LEN,
                 "srs string of {len} bytes is too long"
             );
+            budget.charge_string_bytes(len)?;
             let raw = self.bytes(len as usize)?;
             strings.push(String::from_utf8(raw.to_vec()).context("srs string is not valid UTF-8")?);
         }
         Ok(strings)
     }
 
-    fn u16_list(&mut self) -> Result<Vec<u16>> {
+    fn u16_list(&mut self, budget: &mut Budget) -> Result<Vec<u16>> {
         let count = self.uvarint()?;
         ensure!(
             count <= MAX_STRINGS_PER_ITEM,
             "srs u16 list of {count} is too large"
         );
-        let mut values = Vec::with_capacity(count as usize);
+        budget.charge_u16_entries(count)?;
+        let mut values = Vec::with_capacity(self.capacity(count, 2));
         for _ in 0..count {
             let raw = self.bytes(2)?;
             values.push(u16::from_be_bytes([raw[0], raw[1]]));
@@ -188,13 +331,13 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn read_rule(reader: &mut Reader<'_>, depth: usize) -> Result<HeadlessRule> {
+fn read_rule(reader: &mut Reader<'_>, depth: usize, budget: &mut Budget) -> Result<HeadlessRule> {
     ensure!(
         depth <= MAX_LOGICAL_DEPTH,
         "srs logical rules nest too deep"
     );
     match reader.byte()? {
-        0 => read_default_rule(reader),
+        0 => read_default_rule(reader, budget),
         1 => {
             let or_mode = match reader.byte()? {
                 0 => false,
@@ -202,10 +345,10 @@ fn read_rule(reader: &mut Reader<'_>, depth: usize) -> Result<HeadlessRule> {
                 other => bail!("unknown srs logical mode {other}"),
             };
             let count = reader.uvarint()?;
-            ensure!(count <= MAX_RULES, "srs logical rule has {count} children");
-            let mut rules = Vec::with_capacity(count as usize);
+            budget.charge_rules(count)?;
+            let mut rules = Vec::with_capacity(reader.capacity(count, 2));
             for _ in 0..count {
-                rules.push(read_rule(reader, depth + 1)?);
+                rules.push(read_rule(reader, depth + 1, budget)?);
             }
             let invert = reader.bool_byte()?;
             Ok(HeadlessRule::Logical {
@@ -218,61 +361,69 @@ fn read_rule(reader: &mut Reader<'_>, depth: usize) -> Result<HeadlessRule> {
     }
 }
 
-fn read_default_rule(reader: &mut Reader<'_>) -> Result<HeadlessRule> {
+fn read_default_rule(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<HeadlessRule> {
     let mut rule = HeadlessDefaultRule::default();
     for _ in 0..MAX_ITEMS_PER_RULE {
         let item = reader.byte()?;
+        if item != ITEM_FINAL {
+            budget.charge_item()?;
+        }
         match item {
             ITEM_FINAL => {
                 rule.invert = reader.bool_byte()?;
                 return Ok(HeadlessRule::Default(Box::new(rule)));
             }
             ITEM_NETWORK => {
-                for value in reader.string_list()? {
+                for value in reader.string_list(budget)? {
                     rule.networks.push(RouteNetwork::parse(&value)?);
                 }
             }
             ITEM_DOMAIN => {
-                let set = SuccinctSet::read(reader)?;
+                let set = SuccinctSet::read(reader, budget)?;
                 rule.domain_sets.push(Arc::new(DomainTrieMatcher { set }));
             }
             ITEM_ADGUARD_DOMAIN => {
-                let set = SuccinctSet::read(reader)?;
+                let set = SuccinctSet::read(reader, budget)?;
                 rule.domain_sets.push(Arc::new(AdGuardTrieMatcher { set }));
             }
             ITEM_DOMAIN_KEYWORD => {
-                for value in reader.string_list()? {
+                for value in reader.string_list(budget)? {
                     rule.domains.push(DomainMatcher::keyword(&value));
                 }
             }
             ITEM_DOMAIN_REGEX => {
-                for value in reader.string_list()? {
-                    rule.domains.push(DomainMatcher::regex(&value)?);
+                let values = reader.string_list(budget)?;
+                // Regex compilation is the expensive step; charge
+                // the whole list before compiling the first one.
+                budget.charge_regex_entries(values.len() as u64)?;
+                for value in &values {
+                    rule.domains.push(DomainMatcher::regex(value)?);
                 }
             }
             ITEM_IP_CIDR => {
-                rule.ip_sets.push(Arc::new(read_ip_set(reader)?));
+                rule.ip_sets.push(Arc::new(read_ip_set(reader, budget)?));
             }
             ITEM_SOURCE_IP_CIDR => {
-                rule.source_ip_sets.push(Arc::new(read_ip_set(reader)?));
+                rule.source_ip_sets
+                    .push(Arc::new(read_ip_set(reader, budget)?));
             }
             ITEM_PORT => {
-                for port in reader.u16_list()? {
+                for port in reader.u16_list(budget)? {
                     rule.ports.push(PortRange::parse(&port.to_string())?);
                 }
             }
             ITEM_SOURCE_PORT => {
-                for port in reader.u16_list()? {
+                for port in reader.u16_list(budget)? {
                     rule.source_ports.push(PortRange::parse(&port.to_string())?);
                 }
             }
             ITEM_PORT_RANGE => {
-                for value in reader.string_list()? {
+                for value in reader.string_list(budget)? {
                     rule.ports.push(PortRange::parse(&value)?);
                 }
             }
             ITEM_SOURCE_PORT_RANGE => {
-                for value in reader.string_list()? {
+                for value in reader.string_list(budget)? {
                     rule.source_ports.push(PortRange::parse(&value)?);
                 }
             }
@@ -300,67 +451,112 @@ fn read_default_rule(reader: &mut Reader<'_>) -> Result<HeadlessRule> {
     bail!("srs default rule has more than {MAX_ITEMS_PER_RULE} items")
 }
 
-/// Sorted inclusive address ranges, as written by sing-box's IP set.
+/// Sorted inclusive address ranges, as written by sing-box's IP
+/// set. Stored split by family as plain integers: an
+/// `(IpAddr, IpAddr)` pair is 64 bytes, a `(u32, u32)` IPv4
+/// range is 8 — geoip sets are mostly IPv4 and are binary
+/// searched per packet, so the compact form is both smaller
+/// and more cache-friendly (data-oriented design).
 #[derive(Debug)]
 pub struct IpRangeSet {
-    ranges: Vec<(IpAddr, IpAddr)>,
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
 }
 
 impl IpRangeSet {
-    pub fn new(mut ranges: Vec<(IpAddr, IpAddr)>) -> Result<Self> {
-        for (from, to) in &ranges {
+    pub fn new(ranges: Vec<(IpAddr, IpAddr)>) -> Result<Self> {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for (from, to) in ranges {
             ensure!(
                 from.is_ipv4() == to.is_ipv4() && from <= to,
                 "invalid IP range {from}-{to}"
             );
+            match (from, to) {
+                (IpAddr::V4(from), IpAddr::V4(to)) => v4.push((u32::from(from), u32::from(to))),
+                (IpAddr::V6(from), IpAddr::V6(to)) => v6.push((u128::from(from), u128::from(to))),
+                _ => unreachable!("family checked above"),
+            }
         }
-        ranges.sort();
-        Ok(Self { ranges })
+        v4.sort_unstable();
+        v6.sort_unstable();
+        // Coalesce overlapping/adjacent ranges. The matcher
+        // binary-searches the last range starting at or before
+        // the address, which is only correct when ranges are
+        // disjoint: with [0,100] and [50,60] an address at 70
+        // would check [50,60] and miss, even though [0,100]
+        // contains it. sing-box writes disjoint ranges, but a
+        // hand-built or merged set must not silently under-match
+        // (these sets back private-IP / geoip routing rules).
+        fn coalesce<T: Copy + Ord + std::ops::Add<Output = T> + From<u8>>(
+            ranges: Vec<(T, T)>,
+        ) -> Vec<(T, T)> {
+            let mut merged: Vec<(T, T)> = Vec::with_capacity(ranges.len());
+            for (from, to) in ranges {
+                match merged.last_mut() {
+                    // Overlap or adjacency (from <= last_to + 1),
+                    // written without overflow at the top of the
+                    // address space: if last_to is max, from <=
+                    // last_to already holds.
+                    Some((_, last_to)) if from <= *last_to || from == *last_to + T::from(1) => {
+                        *last_to = (*last_to).max(to);
+                    }
+                    _ => merged.push((from, to)),
+                }
+            }
+            merged
+        }
+        Ok(Self {
+            v4: coalesce(v4),
+            v6: coalesce(v6),
+        })
     }
 
     pub fn len(&self) -> usize {
-        self.ranges.len()
+        self.v4.len() + self.v6.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
+        self.v4.is_empty() && self.v6.is_empty()
     }
 }
 
 impl IpSetMatcher for IpRangeSet {
     fn matches_ip(&self, ip: IpAddr) -> bool {
-        let ip = canonical_ip(ip);
-        // Ranges are sorted by start; find the last range starting at
-        // or before ip (within the same family) and check its end.
-        let index = self.ranges.partition_point(|(from, _)| *from <= ip);
-        if index == 0 {
-            return false;
+        // Ranges are sorted by start; find the last range starting
+        // at or before ip and check its end.
+        match canonical_ip(ip) {
+            IpAddr::V4(ip) => {
+                let ip = u32::from(ip);
+                let index = self.v4.partition_point(|(from, _)| *from <= ip);
+                index > 0 && ip <= self.v4[index - 1].1
+            }
+            IpAddr::V6(ip) => {
+                let ip = u128::from(ip);
+                let index = self.v6.partition_point(|(from, _)| *from <= ip);
+                index > 0 && ip <= self.v6[index - 1].1
+            }
         }
-        let (from, to) = self.ranges[index - 1];
-        from.is_ipv4() == ip.is_ipv4() && ip <= to
     }
 }
 
 pub fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => ip,
-        },
-        IpAddr::V4(_) => ip,
-    }
+    // Delegate to the protocol canonicalisation, which also
+    // unwraps Shadowrocket's `::ffff:0:a.b.c.d` form (extra zero
+    // group). Routing and rule-set matching must see the same
+    // address the dialer sees, or that form bypasses every IPv4
+    // CIDR rule — including the private-IP block.
+    crate::protocol::canonical_ip(ip)
 }
 
-fn read_ip_set(reader: &mut Reader<'_>) -> Result<IpRangeSet> {
+fn read_ip_set(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<IpRangeSet> {
     let version = reader.byte()?;
     ensure!(version == 1, "unsupported srs IP set version {version}");
     let raw = reader.bytes(8)?;
     let count = u64::from_be_bytes(raw.try_into().expect("8 bytes"));
-    ensure!(
-        count <= MAX_IP_RANGES,
-        "srs IP set of {count} ranges is too large"
-    );
-    let mut ranges = Vec::with_capacity(count as usize);
+    budget.charge_ip_ranges(count)?;
+    // Each range is two length-prefixed addresses (>= 5 bytes each).
+    let mut ranges = Vec::with_capacity(reader.capacity(count, 10));
     for _ in 0..count {
         let from = read_ip_addr(reader)?;
         let to = read_ip_addr(reader)?;
@@ -397,16 +593,19 @@ struct SuccinctSet {
     leaves: Vec<u64>,
     label_bitmap: Vec<u64>,
     labels: Vec<u8>,
-    ranks: Vec<i64>,
-    selects: Vec<i64>,
+    /// Rank/select indexes as u32: the bitmap is capped at
+    /// MAX_TRIE_WORDS (8M words = 512M bits), far below u32::MAX,
+    /// so i64 entries were double the necessary footprint.
+    ranks: Vec<u32>,
+    selects: Vec<u32>,
 }
 
 impl SuccinctSet {
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<Self> {
         let _version = reader.byte()?;
-        let leaves = read_u64_slice(reader)?;
-        let label_bitmap = read_u64_slice(reader)?;
-        let labels = read_byte_slice(reader)?;
+        let leaves = read_u64_slice(reader, budget)?;
+        let label_bitmap = read_u64_slice(reader, budget)?;
+        let labels = read_byte_slice(reader, budget)?;
         // Structural validation so matching can rely on indices:
         // every zero bit in the bitmap (within the used region) is a
         // label, and the bitmap must contain at least one node
@@ -431,21 +630,28 @@ impl SuccinctSet {
     fn init(&mut self) {
         let words = self.label_bitmap.len();
         let mut ranks = Vec::with_capacity(words + 1);
-        let mut total: i64 = 0;
+        let mut total: u32 = 0;
         for word in &self.label_bitmap {
             ranks.push(total);
-            total += i64::from(word.count_ones());
+            total += word.count_ones();
         }
         ranks.push(total);
         self.ranks = ranks;
-        let mut selects = Vec::new();
-        let mut seen: i64 = -1;
-        for index in 0..words * 64 {
-            if self.bit(&self.label_bitmap, index) != 0 {
-                seen += 1;
+        // Word-wise scan: O(words + ones), not O(words * 64). The
+        // old bit-at-a-time loop turned a maximal bitmap into
+        // ~512M iterations at load time. `selects` holds the
+        // position of every 32nd one bit, so its size is bounded
+        // by total/32 + 1 entries.
+        let mut selects = Vec::with_capacity((total / 32 + 1) as usize);
+        let mut seen: u32 = 0;
+        for (word_index, &word) in self.label_bitmap.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
                 if seen % 32 == 0 {
-                    selects.push(index as i64);
+                    selects.push((word_index * 64 + bits.trailing_zeros() as usize) as u32);
                 }
+                seen += 1;
+                bits &= bits - 1;
             }
         }
         self.selects = selects;
@@ -462,7 +668,7 @@ impl SuccinctSet {
         let word = index >> 6;
         let rank = *self.ranks.get(word)?;
         let masked = self.label_bitmap.get(word)? & ((1u64 << (index & 63)) - 1);
-        Some((rank + i64::from(masked.count_ones())) as usize)
+        Some(rank as usize + masked.count_ones() as usize)
     }
 
     /// Number of zero bits before `index` = node id reached there.
@@ -472,22 +678,30 @@ impl SuccinctSet {
 
     /// Position of the i-th one bit (0-based), sing-box select32R64.
     fn select_one(&self, i: usize) -> Option<usize> {
-        // selects[] holds the position of every 32nd one; start there
-        // and scan forward. Bounded by the bitmap size.
+        // selects[] holds the position of every 32nd one; start
+        // there and scan forward word-wise (at most 32 one bits
+        // away), never bit-at-a-time across the whole bitmap.
         let start = *self.selects.get(i / 32)? as usize;
-        let mut remaining = i - (i / 32) * 32;
-        let mut index = start;
+        let mut remaining = i % 32;
+        let mut word_index = start >> 6;
+        let offset = start & 63;
+        let mut word = *self.label_bitmap.get(word_index)?
+            & if offset == 0 {
+                u64::MAX
+            } else {
+                u64::MAX << offset
+            };
         loop {
-            if index >= self.label_bitmap.len() * 64 {
-                return None;
-            }
-            if self.bit(&self.label_bitmap, index) != 0 {
-                if remaining == 0 {
-                    return Some(index);
+            let ones = word.count_ones() as usize;
+            if remaining < ones {
+                for _ in 0..remaining {
+                    word &= word - 1;
                 }
-                remaining -= 1;
+                return Some(word_index * 64 + word.trailing_zeros() as usize);
             }
-            index += 1;
+            remaining -= ones;
+            word_index += 1;
+            word = *self.label_bitmap.get(word_index)?;
         }
     }
 
@@ -496,13 +710,14 @@ impl SuccinctSet {
     }
 }
 
-fn read_u64_slice(reader: &mut Reader<'_>) -> Result<Vec<u64>> {
+fn read_u64_slice(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<Vec<u64>> {
     let count = reader.uvarint()?;
     ensure!(
         count <= MAX_TRIE_WORDS,
         "srs trie slice of {count} words is too large"
     );
-    let mut values = Vec::with_capacity(count as usize);
+    budget.charge_trie_entries(count)?;
+    let mut values = Vec::with_capacity(reader.capacity(count, 8));
     for _ in 0..count {
         let raw = reader.bytes(8)?;
         values.push(u64::from_be_bytes(raw.try_into().expect("8 bytes")));
@@ -510,24 +725,67 @@ fn read_u64_slice(reader: &mut Reader<'_>) -> Result<Vec<u64>> {
     Ok(values)
 }
 
-fn read_byte_slice(reader: &mut Reader<'_>) -> Result<Vec<u8>> {
+fn read_byte_slice(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<Vec<u8>> {
     let count = reader.uvarint()?;
     ensure!(
         count <= MAX_TRIE_LABELS,
         "srs trie labels of {count} bytes are too large"
     );
+    budget.charge_trie_entries(count)?;
     Ok(reader.bytes(count as usize)?.to_vec())
 }
 
-fn reverse_domain(domain: &str) -> Vec<u8> {
+/// Reversed domain key for the trie, in a stack buffer for the
+/// common case (a valid domain is at most 253 bytes): matching
+/// runs per UDP packet and previously heap-allocated the key
+/// every time.
+#[allow(clippy::large_enum_variant)] // stack buffer is the point
+enum ReversedDomain {
+    Stack { buf: [u8; 256], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl std::ops::Deref for ReversedDomain {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
+fn reverse_domain(domain: &str) -> ReversedDomain {
     // sing-box reverses by rune; domains here are ASCII after
     // normalisation in practice, but keep rune semantics for safety.
+    if domain.len() <= 256 {
+        let mut buf = [0u8; 256];
+        let mut len = 0;
+        for ch in domain.chars().rev() {
+            // Encode via a scratch buffer: slicing
+            // `buf[len..len + 4]` panics for 253-256 byte domains
+            // once len passes 252, even when the char itself fits.
+            let mut scratch = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut scratch).as_bytes();
+            buf[len..len + encoded.len()].copy_from_slice(encoded);
+            len += encoded.len();
+        }
+        return ReversedDomain::Stack { buf, len };
+    }
     let mut reversed = Vec::with_capacity(domain.len());
     for ch in domain.chars().rev() {
         let mut buf = [0u8; 4];
         reversed.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
     }
-    reversed
+    ReversedDomain::Heap(reversed)
+}
+
+fn spend_step(budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    true
 }
 
 /// Exact + suffix domain matcher from a `.srs` domain item.
@@ -537,12 +795,15 @@ pub struct DomainTrieMatcher {
 }
 
 impl DomainTrieMatcher {
-    fn has(&self, key: &[u8]) -> bool {
+    fn has(&self, key: &[u8], budget: &mut usize) -> bool {
         let set = &self.set;
         let mut node_id = 0usize;
         let mut bm_index = 0usize;
         for &current in key {
             loop {
+                if !spend_step(budget) {
+                    return false;
+                }
                 if set.bit(&set.label_bitmap, bm_index) != 0 {
                     return false;
                 }
@@ -584,6 +845,9 @@ impl DomainTrieMatcher {
             return true;
         }
         loop {
+            if !spend_step(budget) {
+                return false;
+            }
             if set.bit(&set.label_bitmap, bm_index) != 0 {
                 return false;
             }
@@ -603,7 +867,15 @@ impl DomainTrieMatcher {
 
 impl DomainSetMatcher for DomainTrieMatcher {
     fn matches_domain(&self, domain: &str) -> bool {
-        self.has(&reverse_domain(&normalize_domain_cow(domain)))
+        let key = reverse_domain(&normalize_domain_cow(domain));
+        // A valid domain is at most 253 bytes; anything far beyond
+        // that cannot match a real entry and must not turn matching
+        // into per-byte work over an attacker-sized string.
+        if key.len() > 1024 {
+            return false;
+        }
+        let mut budget = MAX_MATCH_STEPS;
+        self.has(&key, &mut budget)
     }
 }
 
@@ -614,9 +886,20 @@ pub struct AdGuardTrieMatcher {
 }
 
 impl AdGuardTrieMatcher {
-    fn has(&self, key: &[u8], node_id: usize, bm_index: usize, depth: usize) -> bool {
+    fn has(
+        &self,
+        key: &[u8],
+        node_id: usize,
+        bm_index: usize,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
         const MAX_DEPTH: usize = 100;
-        if depth > MAX_DEPTH {
+        // Total call/step budget shared by the whole match
+        // (including suffix-label retries): chained `*`/`\x08`
+        // wildcards otherwise branch over every key position at
+        // every level — exponential in the domain length.
+        if depth > MAX_DEPTH || !spend_step(budget) {
             return false;
         }
         let set = &self.set;
@@ -624,6 +907,9 @@ impl AdGuardTrieMatcher {
         let mut bm_index = bm_index;
         for (i, &current) in key.iter().enumerate() {
             loop {
+                if !spend_step(budget) {
+                    return false;
+                }
                 if set.bit(&set.label_bitmap, bm_index) != 0 {
                     return false;
                 }
@@ -656,7 +942,7 @@ impl AdGuardTrieMatcher {
                     };
                     let next_bm = selected + 1;
                     for j in i..=key.len() {
-                        if self.has(&key[j..], next_node, next_bm, depth + 1) {
+                        if self.has(&key[j..], next_node, next_bm, depth + 1, budget) {
                             return true;
                         }
                     }
@@ -682,6 +968,9 @@ impl AdGuardTrieMatcher {
             return true;
         }
         loop {
+            if !spend_step(budget) {
+                return false;
+            }
             if set.bit(&set.label_bitmap, bm_index) != 0 {
                 return false;
             }
@@ -701,7 +990,7 @@ impl AdGuardTrieMatcher {
                 let Some(selected) = set.select_one(next_node - 1) else {
                     return false;
                 };
-                return self.has(&[], next_node, selected + 1, depth + 1);
+                return self.has(&[], next_node, selected + 1, depth + 1, budget);
             }
             bm_index += 1;
             if bm_index > set.label_bitmap.len() * 64 {
@@ -714,7 +1003,11 @@ impl AdGuardTrieMatcher {
 impl DomainSetMatcher for AdGuardTrieMatcher {
     fn matches_domain(&self, domain: &str) -> bool {
         let key = reverse_domain(&normalize_domain_cow(domain));
-        if self.has(&key, 0, 0, 0) {
+        if key.len() > 1024 {
+            return false;
+        }
+        let mut budget = MAX_MATCH_STEPS;
+        if self.has(&key, 0, 0, 0, &mut budget) {
             return true;
         }
         // sing-box retries with a suffix label at each label boundary.
@@ -723,7 +1016,7 @@ impl DomainSetMatcher for AdGuardTrieMatcher {
             let mut candidate = Vec::with_capacity(key.len() - offset + 1);
             candidate.push(SUFFIX_LABEL);
             candidate.extend_from_slice(&key[offset..]);
-            if self.has(&candidate, 0, 0, 0) {
+            if self.has(&candidate, 0, 0, 0, &mut budget) {
                 return true;
             }
             match key[offset..].iter().position(|b| *b == b'.') {

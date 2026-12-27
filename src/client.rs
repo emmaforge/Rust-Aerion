@@ -521,7 +521,7 @@ async fn handle_socks_client(
                 CoreSession::disabled()
             };
             socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
-            tracing::info!("proxying {}", target_name(&target));
+            tracing::debug!("proxying {}", target_name(&target));
             let result = relay_tcp_counted(local, stream, core_session).await;
             shared.release(session).await;
             result
@@ -625,7 +625,7 @@ async fn handle_udp_associate_counted(
         let writer = stream.writer.clone();
         let core_session = core_session.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, peer) = udp
                     .recv_from(&mut buffer)

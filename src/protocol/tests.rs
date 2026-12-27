@@ -157,3 +157,46 @@ fn encodes_ipv4_mapped_ipv6_as_ipv4() {
     assert_eq!(decoded, ProxyTarget::Ip("127.0.0.1:8080".parse().unwrap()));
     assert!(tail.is_empty());
 }
+
+#[test]
+fn domain_target_validation_policy() {
+    for ok in [
+        "example.com",
+        "example.com.",
+        "_dmarc.example.com",
+        "_BrutalBwExchange",
+        "sp.mux.sing-box.arpa",
+        "localhost",
+        "a-b.c-d.example",
+        "xn--nxasmq6b.example",
+    ] {
+        assert!(validate_domain_target(ok).is_ok(), "{ok} must pass");
+    }
+    for bad in [
+        "",
+        ".",
+        ".example.com",
+        "example..com",
+        "exa mple.com",
+        "example.com\r\nInjected: x",
+        "example.com\n",
+        "user@example.com",
+        "example.com/path",
+        "example.com?x=1",
+        "example.com#frag",
+        "example.com:443",
+        "[::1]",
+        "exam_ple!.com",
+        "-example.com",
+        "example-.com",
+        "2130706433",
+        "127.0.0.1.1",
+        "0x7f000001",
+        "example.123",
+    ] {
+        assert!(validate_domain_target(bad).is_err(), "{bad:?} must fail");
+    }
+    // Log escaping neutralises CR/LF in target names.
+    let name = target_name(&ProxyTarget::Domain("a.com\r\nfake log".into(), 443));
+    assert!(!name.contains('\r') && !name.contains('\n'), "{name}");
+}

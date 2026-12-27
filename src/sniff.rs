@@ -134,7 +134,15 @@ fn is_dht(data: &[u8]) -> bool {
     if data.len() < 20 || data[0] != b'd' || !data.ends_with(b"e") {
         return false;
     }
-    let has = |needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
+    // First-byte-filtered substring search: `windows().any()`
+    // compared the full needle at every offset of a packet that
+    // can be 64 KiB; DHT markers start with rare bytes.
+    let has = |needle: &[u8]| {
+        data.iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == needle[0])
+            .any(|(index, _)| data[index..].starts_with(needle))
+    };
     has(b"1:ad2:id20:") && has(b"1:t") && (has(b"1:q") || has(b"1:r") || has(b"1:y1:"))
 }
 
@@ -153,7 +161,11 @@ fn parse_dns_query_name(data: &[u8]) -> Option<String> {
         return None;
     }
     let mut offset = 12usize;
-    let mut labels = Vec::new();
+    // One allocation for the whole name (was one per label plus
+    // the join): sniffing runs per UDP packet when domain rules
+    // apply to bare-IP destinations.
+    let mut name = String::new();
+    let mut labels = 0usize;
     loop {
         let length = usize::from(*data.get(offset)?);
         offset += 1;
@@ -170,17 +182,26 @@ fn parse_dns_query_name(data: &[u8]) -> Option<String> {
         {
             return None;
         }
-        labels.push(std::str::from_utf8(label).ok()?.to_ascii_lowercase());
+        if labels > 0 {
+            name.push('.');
+        }
+        name.extend(
+            std::str::from_utf8(label)
+                .ok()?
+                .chars()
+                .map(|ch| ch.to_ascii_lowercase()),
+        );
+        labels += 1;
         offset += length;
-        if labels.len() > 32 || offset > data.len() {
+        if labels > 32 || offset > data.len() {
             return None;
         }
     }
     // qtype + qclass must follow.
-    if offset + 4 > data.len() || labels.is_empty() {
+    if offset + 4 > data.len() || labels == 0 {
         return None;
     }
-    Some(labels.join("."))
+    Some(name)
 }
 
 fn sniff_tls(data: &[u8]) -> (SniffOutcome, SniffResult) {

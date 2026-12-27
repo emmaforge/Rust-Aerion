@@ -33,7 +33,9 @@ const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
 const QUIC_STREAM_WINDOW: u32 = 32 * 1024 * 1024;
 const QUIC_CONN_WINDOW: u32 = 48 * 1024 * 1024;
-const QUIC_DATAGRAM_BUF: usize = 8 * 1024 * 1024;
+/// Lazy datagram queue cap per connection (see
+/// HY2_DATAGRAM_BUFFER_SIZE in hysteria2.rs).
+const QUIC_DATAGRAM_BUF: usize = 2 * 1024 * 1024;
 const FRAME_IO_BUF_CAP: usize = 64 * 1024;
 
 pub struct FluxChannelGuard {
@@ -283,7 +285,13 @@ fn build_quic_transport_config(
 ) -> Result<quinn::TransportConfig> {
     let mut cfg =
         quic::transport_config_with_idle_timeout(QUIC_IDLE_TIMEOUT, "build Flux QUIC timeout")?;
-    cfg.stream_receive_window(VarInt::from_u32(QUIC_STREAM_WINDOW))
+    // Explicit stream budget (was quinn's implicit default): a
+    // Flux QUIC connection carries exactly one bidi channel stream
+    // and no uni streams; 16 each leaves reconnect headroom while
+    // bounding stream-open floods.
+    cfg.max_concurrent_bidi_streams(VarInt::from_u32(16))
+        .max_concurrent_uni_streams(VarInt::from_u32(16))
+        .stream_receive_window(VarInt::from_u32(QUIC_STREAM_WINDOW))
         .receive_window(VarInt::from_u32(QUIC_CONN_WINDOW))
         .send_window(u64::from(QUIC_CONN_WINDOW))
         .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUF))
@@ -532,13 +540,15 @@ impl PreparedStreamListener {
         F: FnMut(BoxedTransportStream, Option<[u8; 32]>) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
+        let peer = stream.peer_addr().ok();
         match self.config.security {
             FluxSecurityMode::Tls => {
                 if self.config.cert_mode == FluxCertMode::OriginPlain {
                     let mut inner_handler = handler;
-                    vless_transport::serve_server_transport(
+                    vless_transport::serve_server_transport_from(
                         stream,
                         &self.vless_transport,
+                        peer,
                         move |outer| inner_handler(outer, None),
                     )
                     .await
@@ -553,9 +563,10 @@ impl PreparedStreamListener {
                         .export_keying_material(&mut binding, b"EXPORTER-Flux-v2", b"")
                         .context("export Flux server TLS channel binding")?;
                     let mut inner_handler = handler;
-                    vless_transport::serve_server_transport(
+                    vless_transport::serve_server_transport_from(
                         tls_stream,
                         &self.vless_transport,
+                        peer,
                         move |outer| inner_handler(outer, Some(binding)),
                     )
                     .await
@@ -573,9 +584,10 @@ impl PreparedStreamListener {
                     .clone()
                     .context("missing Flux server obfs replay")?;
                 let inner_handler = handler;
-                vless_transport::serve_server_transport(
+                vless_transport::serve_server_transport_from(
                     stream,
                     &self.vless_transport,
+                    peer,
                     move |outer| {
                         let replay = replay.clone();
                         let mut next = inner_handler.clone();

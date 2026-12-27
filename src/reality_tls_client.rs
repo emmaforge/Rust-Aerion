@@ -37,7 +37,9 @@ use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
 };
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{
+    Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
+};
 use tokio::task::JoinHandle;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -60,6 +62,11 @@ const TLS_SIGNATURE_SCHEME_ED25519: u16 = 0x0807;
 const TLS13_LABEL_PREFIX: &[u8] = b"tls13 ";
 const TLS13_SERVER_CERT_VERIFY_CONTEXT: &[u8] = b"TLS 1.3, server CertificateVerify";
 const REALITY_PIPE_CAPACITY: usize = 256 * 1024;
+/// Bounded inbound->outbound control queue. It was unbounded:
+/// a peer flooding KeyUpdate(request_update=1) records behind
+/// a stalled outbound pump queued one command per record
+/// without limit. KeyUpdate commands coalesce (see
+/// `try_send_control`), so 8 is generous headroom.
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -246,7 +253,7 @@ fn spawn_reality_stream(
     let (inbound_sink, reader) = duplex(REALITY_PIPE_CAPACITY);
     let (writer, outbound_source) = duplex(REALITY_PIPE_CAPACITY);
     let (stream_reader, stream_writer) = stream.into_split();
-    let (control_tx, control_rx) = unbounded_channel();
+    let (control_tx, control_rx) = channel(CONTROL_QUEUE);
     let (permit_tx, permit_rx) = unbounded_channel();
     let read_vision = vision.clone();
     let read_task = tokio::spawn(async move {
@@ -292,7 +299,7 @@ async fn pump_inbound(
     mut stream: tokio::net::tcp::OwnedReadHalf,
     mut sink: DuplexStream,
     mut cipher: RecordCipher,
-    control: UnboundedSender<OutboundControl>,
+    control: Sender<OutboundControl>,
     vision: Option<Arc<VisionControl>>,
     mut permit: UnboundedReceiver<()>,
 ) -> Result<()> {
@@ -306,7 +313,7 @@ async fn pump_inbound(
         let Some(record_content_type) =
             read_tls_record_into(&mut stream, &mut record_payload).await?
         else {
-            let _ = control.send(OutboundControl::CloseNotify);
+            try_send_control(&control, OutboundControl::CloseNotify);
             sink.shutdown().await.ok();
             return Ok(());
         };
@@ -319,7 +326,7 @@ async fn pump_inbound(
             }
             TLS_CONTENT_TYPE_ALERT => {
                 if record_payload.len() == 2 && record_payload[1] == TLS_ALERT_CLOSE_NOTIFY {
-                    let _ = control.send(OutboundControl::CloseNotify);
+                    try_send_control(&control, OutboundControl::CloseNotify);
                     sink.shutdown().await.ok();
                     return Ok(());
                 }
@@ -341,7 +348,7 @@ async fn pump_inbound(
                     TLS_CONTENT_TYPE_ALERT => {
                         if record_payload.len() == 2 && record_payload[1] == TLS_ALERT_CLOSE_NOTIFY
                         {
-                            let _ = control.send(OutboundControl::CloseNotify);
+                            try_send_control(&control, OutboundControl::CloseNotify);
                             sink.shutdown().await.ok();
                             return Ok(());
                         }
@@ -367,7 +374,7 @@ async fn pump_outbound(
     mut stream: tokio::net::tcp::OwnedWriteHalf,
     mut source: DuplexStream,
     mut cipher: RecordCipher,
-    mut control: UnboundedReceiver<OutboundControl>,
+    mut control: Receiver<OutboundControl>,
     vision: Option<Arc<VisionControl>>,
     progress: &WriteProgress,
 ) -> Result<()> {
@@ -470,7 +477,7 @@ fn try_read_duplex(source: &mut DuplexStream, buffer: &mut [u8]) -> std::io::Res
 fn handle_post_handshake_message(
     cipher: &mut RecordCipher,
     bytes: &[u8],
-    control: &UnboundedSender<OutboundControl>,
+    control: &Sender<OutboundControl>,
 ) -> Result<usize> {
     ensure!(
         bytes.len() >= 4,
@@ -495,7 +502,7 @@ fn handle_post_handshake_message(
                 .update_key()
                 .context("update REALITY application traffic key")?;
             if request_update == 1 {
-                let _ = control.send(OutboundControl::KeyUpdate);
+                try_send_control(control, OutboundControl::KeyUpdate);
             }
         }
         other => bail!("unsupported REALITY post-handshake message type {other}"),
@@ -1121,6 +1128,26 @@ struct RecordCipher {
     sequence: u64,
 }
 
+const CONTROL_QUEUE: usize = 8;
+
+/// Enqueue a control command without ever blocking the inbound
+/// pump. KeyUpdate coalesces: if anything is already queued,
+/// another KeyUpdate adds nothing the outbound pump will not
+/// already do (it rekeys once per command, and the peer's
+/// request is satisfied by the queued one), so extras drop.
+/// That also guarantees a later CloseNotify always finds a
+/// slot — the queue can hold at most one KeyUpdate plus the
+/// CloseNotify. CloseNotify itself try_sends and drops only
+/// if the outbound pump is already gone, in which case the
+/// stream is closing anyway.
+fn try_send_control(control: &Sender<OutboundControl>, command: OutboundControl) {
+    if matches!(command, OutboundControl::KeyUpdate) && control.capacity() < CONTROL_QUEUE {
+        return;
+    }
+    let _ = control.try_send(command);
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum OutboundControl {
     KeyUpdate,
     CloseNotify,

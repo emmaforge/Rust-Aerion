@@ -2,6 +2,7 @@
 /// Rust-RsNode; rsnode pins a specific core version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod admission;
 pub mod client;
 pub mod client_hello;
 pub mod config;

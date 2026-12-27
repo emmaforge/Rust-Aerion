@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context as TaskContext, Poll, ready};
 use std::time::{Duration, Instant};
@@ -41,6 +41,14 @@ const MAX_CONNECTIONS: usize = 1024;
 const MAX_UDP_FLOWS: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TIME_WAIT: Duration = Duration::from_secs(10);
+/// Hard byte cap on unacked + queued application data per TCP
+/// connection (channel messages plus `send_buffer`). Without it
+/// a fast local writer against a stalled peer grew `send_buffer`
+/// without bound (the 64-slot channel alone allowed 4 MiB, and
+/// the connection task drained it into an uncapped Vec).
+/// `poll_write` applies backpressure once the budget is spent;
+/// ACKs release budget and wake the writer.
+const MAX_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct FlowKey {
@@ -103,6 +111,48 @@ impl Stack {
                 return port;
             }
         }
+    }
+
+    /// Register an any-remote UDP associate flow for `local_ip`,
+    /// allocating a port whose local address is not already a
+    /// UDP flow. Inbound demux matches on the local address
+    /// alone, so a collision — possible once the port counter
+    /// wraps — would let the insert evict another associate's
+    /// flow and steal its replies. Retries with fresh ports
+    /// (bounded, so a full table fails instead of spinning);
+    /// the flow cap is checked under the same lock as the
+    /// insert. `None` means the caller drops the packet.
+    fn allocate_udp_flow(
+        &self,
+        local_ip: IpAddr,
+        reply_tx: &mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    ) -> Option<FlowKey> {
+        let remote = SocketAddr::new(
+            if local_ip.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            },
+            0,
+        );
+        let mut table = self
+            .udp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if table.len() >= MAX_UDP_FLOWS {
+            return None;
+        }
+        for _ in 0..=u16::MAX {
+            let key = FlowKey {
+                local: SocketAddr::new(local_ip, self.allocate_port()),
+                remote,
+            };
+            if table.keys().all(|existing| existing.local != key.local) {
+                table.insert(key, reply_tx.clone());
+                return Some(key);
+            }
+        }
+        None
     }
 
     fn send_packet(&self, packet: Vec<u8>) {
@@ -209,35 +259,41 @@ impl Stack {
     pub async fn connect(self: &Arc<Self>, target: &ProxyTarget) -> Result<WgTcpStream> {
         let remote = resolve_target(target, &self.local_addresses).await?;
         let local_ip = self.local_for(remote.ip())?;
-        ensure!(
-            self.tcp
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len()
-                < MAX_CONNECTIONS,
-            "wireguard TCP connection limit reached"
-        );
-        let key = FlowKey {
-            local: SocketAddr::new(local_ip, self.allocate_port()),
-            remote,
-        };
         let (segment_tx, segment_rx) = mpsc::channel(256);
-        {
+        // Cap check and insertion under the same lock acquisition:
+        // checking len() in a separate lock let concurrent connects
+        // all pass and overshoot MAX_CONNECTIONS. Port collisions
+        // retry with a fresh port instead of failing the connect.
+        let key = {
             let mut table = self
                 .tcp
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ensure!(
-                !table.contains_key(&key),
-                "wireguard TCP flow already exists"
+                table.len() < MAX_CONNECTIONS,
+                "wireguard TCP connection limit reached"
             );
-            table.insert(key, segment_tx);
-        }
+            let mut segment_tx = segment_tx;
+            loop {
+                let key = FlowKey {
+                    local: SocketAddr::new(local_ip, self.allocate_port()),
+                    remote,
+                };
+                if !table.contains_key(&key) {
+                    table.insert(key, segment_tx);
+                    break key;
+                }
+                // Collision: segment_tx is still ours to retry with
+                // (insert only happens on the success path above).
+                let _ = &mut segment_tx;
+            }
+        };
         let (app_tx, app_rx) = mpsc::channel::<Vec<u8>>(64);
         let shared = Arc::new(TcpShared {
             write_space: Notify::new(),
             closed: AtomicBool::new(false),
             write_waker: StdMutex::new(None),
+            send_queued_bytes: AtomicUsize::new(0),
         });
         let (write_tx, write_rx) = mpsc::channel::<WriteEvent>(64);
         let (established_tx, established_rx) = oneshot::channel();
@@ -304,7 +360,7 @@ impl Stack {
         let mut flows: HashMap<IpAddr, FlowKey> = HashMap::new();
         let (reply_tx, mut reply_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
         let mut client: Option<SocketAddr> = None;
-        let mut buffer = vec![0u8; u16::MAX as usize + 512];
+        let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
         loop {
             tokio::select! {
                 received = local.recv_from(&mut buffer) => {
@@ -325,24 +381,16 @@ impl Stack {
                     let Ok(local_ip) = self.local_for(remote.ip()) else {
                         continue;
                     };
-                    let key = *flows.entry(local_ip).or_insert_with(|| {
-                        let key = FlowKey {
-                            local: SocketAddr::new(local_ip, self.allocate_port()),
-                            remote: SocketAddr::new(
-                                if local_ip.is_ipv4() {
-                                    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-                                } else {
-                                    IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-                                },
-                                0,
-                            ),
-                        };
-                        self.udp
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .insert(key, reply_tx.clone());
-                        key
-                    });
+                    let key = match flows.get(&local_ip) {
+                        Some(key) => *key,
+                        None => {
+                            let Some(key) = self.allocate_udp_flow(local_ip, &reply_tx) else {
+                                continue;
+                            };
+                            flows.insert(local_ip, key);
+                            key
+                        }
+                    };
                     self.send_packet(build_udp(
                         key.local.ip(),
                         remote.ip(),
@@ -379,7 +427,15 @@ impl Stack {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for key in flows.values() {
-            table.remove(key);
+            // Only remove the flow if it is still this
+            // associate's channel; never evict a successor that
+            // reused the key.
+            if table
+                .get(key)
+                .is_some_and(|sender| sender.same_channel(&reply_tx))
+            {
+                table.remove(key);
+            }
         }
         Ok(())
     }
@@ -414,12 +470,45 @@ async fn resolve_target(target: &ProxyTarget, local_addresses: &[IpAddr]) -> Res
 struct TcpShared {
     write_space: Notify,
     closed: AtomicBool,
+    /// Bytes accepted by `poll_write` but not yet ACKed
+    /// (in the write channel or in `send_buffer`); capped at
+    /// MAX_SEND_BUFFER_BYTES.
+    send_queued_bytes: AtomicUsize,
     /// Waker of a writer blocked on the bounded write channel;
     /// woken by the connection task as slots free up.
     write_waker: StdMutex<Option<std::task::Waker>>,
 }
 
 impl TcpShared {
+    /// Reserve up to `want` bytes of send budget; returns how
+    /// many were granted (0 = budget exhausted, backpressure).
+    fn try_reserve_send(&self, want: usize) -> usize {
+        let mut granted = 0;
+        let _ =
+            self.send_queued_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                    granted = want.min(MAX_SEND_BUFFER_BYTES.saturating_sub(queued));
+                    if granted == 0 {
+                        None
+                    } else {
+                        Some(queued + granted)
+                    }
+                });
+        granted
+    }
+
+    fn release_send(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let _ =
+            self.send_queued_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                    Some(queued.saturating_sub(bytes))
+                });
+        self.wake_writer();
+    }
+
     fn wake_writer(&self) {
         if let Some(waker) = self
             .write_waker
@@ -482,18 +571,36 @@ impl AsyncWrite for WgTcpStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        // Empty write completes immediately; reserving 0 bytes of
+        // send budget would otherwise report Pending forever.
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         if self.write_closed || self.shared.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
         }
         // Chunk to keep channel messages bounded; the connection
-        // task applies congestion/flow control on the wire.
-        let chunk = buf.len().min(64 * 1024);
+        // task applies congestion/flow control on the wire. The
+        // byte budget is reserved before queueing so total
+        // unacked data (channel + send_buffer) stays capped;
+        // budget exhaustion is backpressure (Pending), released
+        // by ACKs in the connection task.
+        let chunk = self.shared.try_reserve_send(buf.len().min(64 * 1024));
+        if chunk == 0 {
+            *self
+                .shared
+                .write_waker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
         match self
             .write_tx
             .try_send(WriteEvent::Data(buf[..chunk].to_vec()))
         {
             Ok(()) => Poll::Ready(Ok(chunk)),
             Err(mpsc::error::TrySendError::Full(_)) => {
+                self.shared.release_send(chunk);
                 *self
                     .shared
                     .write_waker
@@ -502,6 +609,7 @@ impl AsyncWrite for WgTcpStream {
                 Poll::Pending
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.shared.release_send(chunk);
                 Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
             }
         }
@@ -742,6 +850,7 @@ impl TcpConnection {
                 "wireguard TCP connection failed before establishment".into()
             ));
         }
+        self.shared.send_queued_bytes.store(0, Ordering::Relaxed);
         self.shared.closed.store(true, Ordering::Relaxed);
         self.shared.write_space.notify_waiters();
         self.shared.wake_writer();
@@ -978,6 +1087,7 @@ impl TcpConnection {
         let fin_acked = self.fin_sent && acked as usize == self.sent_len + 1;
         let data_acked = (acked as usize).min(self.send_buffer.len());
         self.send_buffer.drain(..data_acked);
+        self.shared.release_send(data_acked);
         self.sent_len = self.sent_len.saturating_sub(data_acked);
         self.snd_una = ack;
         if self.send_buffer.is_empty() && !self.fin_sent {
@@ -1339,4 +1449,97 @@ fn parse_udp(segment: &[u8]) -> Option<(u16, u16, &[u8])> {
         u16::from_be_bytes([segment[2], segment[3]]),
         &segment[8..len],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> TcpShared {
+        TcpShared {
+            write_space: Notify::new(),
+            closed: AtomicBool::new(false),
+            write_waker: StdMutex::new(None),
+            send_queued_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    #[test]
+    fn poll_write_empty_is_ready_zero() {
+        let (write_tx, _write_rx) = mpsc::channel::<WriteEvent>(1);
+        let (_app_tx, app_rx) = mpsc::channel::<Vec<u8>>(1);
+        let mut stream = WgTcpStream {
+            read_rx: app_rx,
+            read_buffer: Vec::new(),
+            read_pos: 0,
+            write_tx,
+            shared: Arc::new(shared()),
+            write_closed: false,
+        };
+        let waker = std::task::Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &[]),
+            Poll::Ready(Ok(0))
+        ));
+    }
+
+    #[test]
+    fn send_budget_caps_and_releases() {
+        let shared = shared();
+        // Reserve in 64 KiB chunks until the cap is hit.
+        let mut total = 0;
+        loop {
+            let granted = shared.try_reserve_send(64 * 1024);
+            if granted == 0 {
+                break;
+            }
+            total += granted;
+        }
+        assert_eq!(total, MAX_SEND_BUFFER_BYTES);
+        assert_eq!(shared.try_reserve_send(1), 0, "budget exhausted");
+        // ACK release reopens exactly that much budget.
+        shared.release_send(1000);
+        assert_eq!(shared.try_reserve_send(64 * 1024), 1000);
+        assert_eq!(shared.try_reserve_send(1), 0);
+        // Over-release saturates at zero, never underflows.
+        shared.release_send(usize::MAX);
+        assert_eq!(
+            shared.try_reserve_send(MAX_SEND_BUFFER_BYTES),
+            MAX_SEND_BUFFER_BYTES
+        );
+    }
+    #[test]
+    fn udp_flow_allocation_skips_colliding_local_port() {
+        let (outbound_tx, _outbound_rx) = mpsc::channel::<Vec<u8>>(1);
+        let local_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let stack = Stack::new(vec![local_ip], 1280, outbound_tx);
+        // Occupy the port the allocator will hand out first
+        // (counter starts at 32768), as a wrapped counter
+        // colliding with a live associate flow would.
+        let (other_tx, _other_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1);
+        let existing = FlowKey {
+            local: SocketAddr::new(local_ip, 32768),
+            remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        };
+        stack.udp.lock().unwrap().insert(existing, other_tx.clone());
+        let (reply_tx, _reply_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1);
+        let key = stack
+            .allocate_udp_flow(local_ip, &reply_tx)
+            .expect("allocation must retry past the collision");
+        assert_ne!(key.local, existing.local);
+        // The pre-existing flow was not evicted or stolen.
+        let table = stack.udp.lock().unwrap();
+        assert!(
+            table
+                .get(&existing)
+                .is_some_and(|sender| sender.same_channel(&other_tx))
+        );
+        assert!(
+            table
+                .get(&key)
+                .is_some_and(|sender| sender.same_channel(&reply_tx))
+        );
+        assert_eq!(table.len(), 2);
+    }
 }

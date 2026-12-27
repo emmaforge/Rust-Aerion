@@ -318,8 +318,13 @@ async fn run_quic_listener_loop(
                 None => return Ok(()),
             }
         };
+        let Some(admission) = crate::admission::try_admit(incoming.remote_address()) else {
+            incoming.refuse();
+            continue;
+        };
         let reg = registry.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             let connection = match incoming.await {
                 Ok(conn) => conn,
                 Err(err) => {
@@ -371,9 +376,13 @@ async fn run_stream_listener_loop(
                 }
             }
         };
+        let Some(admission) = crate::admission::try_admit(peer_addr) else {
+            continue;
+        };
         let prepared = prepared.clone();
         let reg = registry.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             let transport_kind = prepared.config.transport;
             let res = prepared
                 .accept_and_serve(stream, move |boxed_stream, static_binding| {
@@ -406,7 +415,7 @@ struct ServerChannelHandle {
     #[allow(dead_code)]
     uid: u64,
     transport: FluxTransportKind,
-    prio_tx: mpsc::UnboundedSender<FluxFrame>,
+    prio_tx: mpsc::Sender<FluxFrame>,
     stream_tx: mpsc::Sender<FluxFrame>,
     dead: AtomicBool,
     guard: Arc<FluxChannelGuard>,
@@ -423,7 +432,11 @@ impl ServerChannelHandle {
     }
 
     fn send_prio(&self, frame: FluxFrame) -> bool {
-        !self.is_dead() && self.prio_tx.send(frame).is_ok()
+        // Bounded queue: droppable Pong/StreamAck frames drop
+        // under congestion; a non-droppable frame that cannot
+        // queue returns false so the caller migrates/fails
+        // instead of blackholing. See frame::try_send_prio.
+        !self.is_dead() && super::frame::try_send_prio(&self.prio_tx, frame)
     }
 
     fn try_send_stream(&self, frame: FluxFrame) -> std::result::Result<(), Option<FluxFrame>> {
@@ -772,7 +785,7 @@ async fn handle_server_channel(
             "Flux session active channel limit reached"
         );
     }
-    tracing::info!(
+    tracing::debug!(
         channel = %channel_id,
         transport = ?transport,
         peer = %peer_addr,
@@ -793,7 +806,7 @@ async fn handle_server_channel(
         .await?;
 
     let uid = registry.next_channel_uid.fetch_add(1, Ordering::Relaxed);
-    let (prio_tx, mut prio_rx) = mpsc::unbounded_channel::<FluxFrame>();
+    let (prio_tx, mut prio_rx) = mpsc::channel::<FluxFrame>(super::frame::PRIO_QUEUE_FRAMES);
     let (stream_tx, mut stream_rx) = mpsc::channel::<FluxFrame>(512);
     let ch_handle = Arc::new(ServerChannelHandle {
         uid,
@@ -836,7 +849,7 @@ async fn handle_server_channel(
 
 async fn run_channel_writer_loop(
     writer: &mut FluxFrameWriter,
-    prio_rx: &mut mpsc::UnboundedReceiver<FluxFrame>,
+    prio_rx: &mut mpsc::Receiver<FluxFrame>,
     stream_rx: &mut mpsc::Receiver<FluxFrame>,
     core_session: &CoreSession,
 ) -> Result<()> {
@@ -1163,7 +1176,9 @@ async fn run_server_stream(
         && let Some(fresh) = uplink_recv.accept_data(initial_epoch, 0, initial_payload)?
     {
         session.core_session.record_upload(fresh.len()).await?;
-        if let Err(err) = remote.write_all(&fresh).await {
+        if let Err(err) =
+            crate::relay::write_counted(&mut remote, &fresh, &session.core_session, true).await
+        {
             send_server_prio(
                 &session,
                 &mut active_ch,
@@ -1197,8 +1212,7 @@ async fn run_server_stream(
             }
             if let Some(fresh) = uplink_recv.accept_data(epoch, offset, payload)? {
                 session.core_session.record_upload(fresh.len()).await?;
-                remote
-                    .write_all(&fresh)
+                crate::relay::write_counted(&mut remote, &fresh, &session.core_session, true)
                     .await
                     .context("write buffered Flux target payload")?;
             }
@@ -1260,7 +1274,14 @@ async fn run_server_stream(
                         }
                     }
                     None => {
-                        pending_downlink = None;
+                        // Channel closed with a charged frame
+                        // still queued: it will never be
+                        // delivered, so refund its payload.
+                        if let Some(FluxFrame::StreamData { payload, .. }) =
+                            pending_downlink.take()
+                        {
+                            session.core_session.unrecord_download(payload.len());
+                        }
                     }
                 }
             }
@@ -1286,7 +1307,7 @@ async fn run_server_stream(
                             }
                             if let Some(fresh) = uplink_recv.accept_data(epoch, offset, payload)? {
                                 session.core_session.record_upload(fresh.len()).await?;
-                                if let Err(err) = remote.write_all(&fresh).await {
+                                if let Err(err) = crate::relay::write_counted(&mut remote, &fresh, &session.core_session, true).await {
                                     send_server_stream(
                                         &session,
                                         &mut active_ch,
@@ -1571,14 +1592,14 @@ async fn get_or_create_server_udp_assoc(
                 .last_seen
                 .lock()
                 .expect("Flux UDP last_seen poisoned") = Instant::now();
-            if sess.core_session.record_download(read).await.is_err() {
-                return;
-            }
             let pref = assoc_ref
                 .preferred_ch
                 .lock()
                 .expect("Flux UDP preferred_ch poisoned")
                 .clone();
+            // Resolve the delivery channel and fragmentation
+            // before charging: a packet with nowhere to go must
+            // not be billed.
             let Some(out_ch) = sess.pick_downlink_channel(&pref) else {
                 continue;
             };
@@ -1595,7 +1616,11 @@ async fn get_or_create_server_udp_assoc(
             if slices.len() > u8::MAX as usize {
                 continue;
             }
+            if sess.core_session.record_download(read).await.is_err() {
+                return;
+            }
             let total = slices.len() as u8;
+            let mut unsent = read;
             for (idx, slice) in slices.into_iter().enumerate() {
                 let frame = FluxFrame::UdpDatagram {
                     assoc_id,
@@ -1605,7 +1630,11 @@ async fn get_or_create_server_udp_assoc(
                     target: source.clone(),
                     payload: Bytes::copy_from_slice(slice),
                 };
-                let _ = out_ch.send_stream(frame).await;
+                if !out_ch.send_stream(frame).await {
+                    sess.core_session.unrecord_download(unsent);
+                    break;
+                }
+                unsent -= slice.len();
             }
         }
     });

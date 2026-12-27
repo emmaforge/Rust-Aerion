@@ -42,3 +42,52 @@ async fn request_roundtrip() -> Result<()> {
     assert_eq!(request.target, target);
     Ok(())
 }
+
+#[tokio::test]
+async fn udp_association_closes_when_idle() -> Result<()> {
+    let (client, server) = tokio::io::duplex(4096);
+    let core = ProxyCore::from_credentials("secret", &[]);
+    let session = core.authenticate("secret").await?;
+    let target = ProxyTarget::Ip("127.0.0.1:53".parse()?);
+    // Client stays open but never sends a frame: the relay
+    // must end on its own instead of pinning the association.
+    let relay = relay_vless_udp_with_idle_timeout(
+        server,
+        target,
+        session,
+        std::time::Duration::from_millis(50),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), relay).await??;
+    drop(client);
+    Ok(())
+}
+
+#[test]
+fn lookup_vless_user_resolves_each_of_many_users() -> Result<()> {
+    let other = "b3482e88-686a-4a58-8126-99c9df64b7bf";
+    let core = ProxyCore::new(vec![
+        crate::core::CoreUser::password("alice", UUID),
+        crate::core::CoreUser::password("bob", other),
+    ])?;
+    let users = core.uuid_credentials()?;
+    assert_eq!(
+        lookup_vless_user(&users, &parse_uuid(UUID)?).as_deref(),
+        Some(UUID)
+    );
+    assert_eq!(
+        lookup_vless_user(&users, &parse_uuid(other)?).as_deref(),
+        Some(other)
+    );
+    assert!(
+        lookup_vless_user(&users, &parse_uuid("c3482e88-686a-4a58-8126-99c9df64b7bf")?).is_none()
+    );
+    // Rotation removes the old UUID from the snapshot map.
+    core.replace_users(vec![crate::core::CoreUser::password("bob", other)])?;
+    let users = core.uuid_credentials()?;
+    assert!(lookup_vless_user(&users, &parse_uuid(UUID)?).is_none());
+    assert_eq!(
+        lookup_vless_user(&users, &parse_uuid(other)?).as_deref(),
+        Some(other)
+    );
+    Ok(())
+}

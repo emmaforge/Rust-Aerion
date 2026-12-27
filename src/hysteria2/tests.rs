@@ -7,7 +7,7 @@ fn fragment(packet_id: u16, fragment_id: u8, fragment_count: u8, payload: &[u8])
         fragment_id,
         fragment_count,
         address: "127.0.0.1:53".into(),
-        payload: payload.to_vec(),
+        payload: Bytes::copy_from_slice(payload),
     }
 }
 
@@ -92,7 +92,7 @@ async fn fragment_reassembly_validates_indices_and_packet_limits() -> Result<()>
     let message = reassemble_udp_message(fragment(1, 0, 2, b"hello"), &fragments)
         .await?
         .unwrap();
-    assert_eq!(message.payload, b"helloworld");
+    assert_eq!(&message.payload[..], b"helloworld");
     assert!(fragments.lock().await.is_empty());
     for packet in 0..MAX_PENDING_PACKETS as u16 {
         assert!(
@@ -136,10 +136,10 @@ fn udp_message_roundtrip() {
         fragment_id: 0,
         fragment_count: 1,
         address: "example.com:53".to_string(),
-        payload: b"hello".to_vec(),
+        payload: Bytes::from_static(b"hello"),
     };
     let encoded = encode_udp_message(&message).unwrap();
-    assert_eq!(decode_udp_message(&encoded).unwrap(), message);
+    assert_eq!(decode_udp_message(&Bytes::from(encoded)).unwrap(), message);
 }
 
 #[test]
@@ -381,4 +381,93 @@ fn peek_varint_decodes_stream_types() {
     assert_eq!(super::peek_varint(&[0x40, 0x00]), Some(0));
     assert_eq!(super::peek_varint(&[0x80, 0x00, 0x00]), None);
     assert_eq!(super::peek_varint(&[0x80, 0x00, 0x00, 0x02]), Some(2));
+}
+
+#[test]
+fn server_udp_session_cap_boundary() {
+    assert!(udp_session_creation_allowed(0));
+    assert!(udp_session_creation_allowed(MAX_SERVER_UDP_SESSIONS - 1));
+    assert!(!udp_session_creation_allowed(MAX_SERVER_UDP_SESSIONS));
+    assert!(!udp_session_creation_allowed(MAX_SERVER_UDP_SESSIONS + 1));
+}
+
+#[tokio::test]
+async fn wrong_auth_password_gets_masquerade_then_correct_user_authenticates() -> Result<()> {
+    tls::init_crypto();
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let addr = socket.local_addr()?;
+    let core = ProxyCore::new(vec![
+        crate::core::CoreUser::password("alice", "alice-secret"),
+        crate::core::CoreUser::password("bob", "bob-secret"),
+    ])?;
+    let server = tokio::spawn(run_hysteria2_server_socket_with_core(
+        socket,
+        Hysteria2ServerConfig {
+            listen: addr,
+            password: "alice-secret".into(),
+            users: vec!["bob-secret".into()],
+            cert_path: PathBuf::new(),
+            key_path: PathBuf::new(),
+            certificates: vec![certificate.cert.pem()],
+            key: Some(certificate.signing_key.serialize_pem()),
+            obfs: None,
+            obfs_password: None,
+            upload_bandwidth: None,
+            udp: true,
+            cc_rx: "0".into(),
+            congestion_control: "bbr".into(),
+            auth_timeout: Duration::from_secs(5),
+            masquerade: Some(MasqueradeConfig::String {
+                status_code: 404,
+                headers: vec![],
+                content: "nothing here".into(),
+            }),
+            alpn_protocols: Vec::new(),
+            ech: None,
+        },
+        core,
+    ));
+    let result = async {
+        let mut tls_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(tls::InsecureVerifier))
+            .with_no_client_auth();
+        tls_config.alpn_protocols = vec![H3_ALPN.to_vec()];
+        let quic_tls = QuicClientConfig::try_from(Arc::new(tls_config))?;
+        let mut endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_tls)));
+        let connection = endpoint.connect(addr, "localhost")?.await?;
+        let (mut driver, mut sender) =
+            h3::client::new(h3_quinn::Connection::new(connection)).await?;
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+        // Wrong password: masquerade response, connection stays
+        // usable for a real auth attempt (semantics preserved).
+        for (auth, expected_status, expected_body) in
+            [("wrong", 404, "nothing here"), ("bob-secret", 233, "")]
+        {
+            let request = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(AUTH_URI)
+                .header("Hysteria-Auth", auth)
+                .header("Hysteria-CC-RX", "0")
+                .body(())?;
+            let mut stream = sender.send_request(request).await?;
+            stream.finish().await?;
+            let response = stream.recv_response().await?;
+            assert_eq!(response.status().as_u16(), expected_status, "auth {auth}");
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.recv_data().await? {
+                body.extend_from_slice(bytes::Buf::chunk(&chunk));
+            }
+            assert_eq!(String::from_utf8_lossy(&body), expected_body, "auth {auth}");
+        }
+        driver_task.abort();
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    server.abort();
+    result
 }

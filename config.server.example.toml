@@ -112,6 +112,9 @@ password = ""
 # users = ["11111111-1111-1111-1111-111111111111"]
 cert = "server.crt"
 key = "server.key"
+# VLESS defaults to TLS (fail-closed): plain VLESS requires an
+# explicit `tls = false` (and dropping cert/key/flow); omitting
+# the certificate without it is a startup error, by design.
 flow = "xtls-rprx-vision"
 network = "tcp"
 

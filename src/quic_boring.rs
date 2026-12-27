@@ -777,7 +777,7 @@ impl Session for BoringSession {
                         .into_owned()
                 }
             };
-            tracing::info!(ech_accepted, alpn, "BoringSSL QUIC handshake complete");
+            tracing::debug!(ech_accepted, alpn, "BoringSSL QUIC handshake complete");
         }
         if !self.got_handshake_data {
             let have_alpn = unsafe {

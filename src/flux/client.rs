@@ -158,7 +158,7 @@ pub struct ClientChannelHandle {
     pub security: FluxSecurityMode,
     pub role: FluxChannelRole,
     pub weight: u8,
-    prio_tx: mpsc::UnboundedSender<FluxFrame>,
+    prio_tx: mpsc::Sender<FluxFrame>,
     stream_tx: mpsc::Sender<FluxFrame>,
     dead: AtomicBool,
     draining: AtomicBool,
@@ -359,7 +359,11 @@ impl ClientChannelHandle {
     }
 
     fn send_prio(&self, frame: FluxFrame) -> bool {
-        !self.is_dead() && self.prio_tx.send(frame).is_ok()
+        // Bounded queue: droppable Pong/StreamAck frames drop
+        // under congestion; a non-droppable frame that cannot
+        // queue returns false so the caller migrates/fails
+        // instead of blackholing. See frame::try_send_prio.
+        !self.is_dead() && super::frame::try_send_prio(&self.prio_tx, frame)
     }
 
     fn record_outbound_bytes(&self, frame: &FluxFrame) {
@@ -1387,7 +1391,7 @@ impl FluxClientPool {
         );
 
         let uid = self.next_channel_uid.fetch_add(1, Ordering::Relaxed);
-        let (prio_tx, mut prio_rx) = mpsc::unbounded_channel::<FluxFrame>();
+        let (prio_tx, mut prio_rx) = mpsc::channel::<FluxFrame>(super::frame::PRIO_QUEUE_FRAMES);
         let (stream_tx, mut stream_rx) = mpsc::channel::<FluxFrame>(512);
 
         let rotate_after = jitter_duration_secs(self.config.options.rotation_interval_sec, 300);
@@ -1899,7 +1903,7 @@ mod maintenance_tests {
                     Box::new(a),
                     Some([7; 32]),
                 );
-                let (prio_tx, _prio_rx) = mpsc::unbounded_channel();
+                let (prio_tx, _prio_rx) = mpsc::channel(crate::flux::frame::PRIO_QUEUE_FRAMES);
                 let (stream_tx, _stream_rx) = mpsc::channel(16);
                 Arc::new(ClientChannelHandle {
                     uid,
@@ -1981,7 +1985,7 @@ mod maintenance_tests {
                 Box::new(a),
                 Some([9; 32]),
             );
-            let (prio_tx, _prio_rx) = mpsc::unbounded_channel();
+            let (prio_tx, _prio_rx) = mpsc::channel(crate::flux::frame::PRIO_QUEUE_FRAMES);
             let (stream_tx, _stream_rx) = mpsc::channel(16);
             Arc::new(ClientChannelHandle {
                 uid,
@@ -2144,7 +2148,7 @@ async fn resolve_channel_ips(
 
 async fn run_client_writer_loop(
     writer: &mut FluxFrameWriter,
-    prio_rx: &mut mpsc::UnboundedReceiver<FluxFrame>,
+    prio_rx: &mut mpsc::Receiver<FluxFrame>,
     stream_rx: &mut mpsc::Receiver<FluxFrame>,
 ) -> Result<()> {
     let mut batch = Vec::with_capacity(WRITER_BATCH_MAX);
@@ -3121,7 +3125,7 @@ async fn handle_flux_udp_associate(
         .insert(assoc_id, udp_tx);
 
     let mut client_peer: Option<SocketAddr> = None;
-    let mut pkt_buf = vec![0u8; 65535 + 512];
+    let mut pkt_buf = crate::relay::UdpBuffer::acquire(65535 + 512);
     let mut ctrl_probe = [0u8; 1];
 
     let res = loop {

@@ -475,6 +475,40 @@ async fn retired_user_final_counters_reported_once() -> Result<()> {
 }
 
 #[tokio::test]
+async fn refund_after_flush_never_lowers_reported_counter() -> Result<()> {
+    // The flush consumer diffs cumulative counters and reads a
+    // decrease as a reset, re-billing the whole current value.
+    // A write-failure refund landing after a flush must clamp at
+    // the reported watermark instead of lowering the counter.
+    let core = ProxyCore::new(vec![CoreUser::password("alice", "alice-secret")])?;
+    let session = core.authenticate("alice-secret").await?;
+    session.record_upload(1_000_000).await?;
+    // Refund before any flush un-bills exactly.
+    session.record_upload(32).await?;
+    session.unrecord_upload(32);
+    let flushed = core.take_traffic_snapshot().await;
+    assert_eq!(flushed[0].upload_bytes, 1_000_000);
+    // Chunk recorded, flushed, then its write fails: the refund
+    // must not move the counter below the reported 1_000_032.
+    session.record_upload(32).await?;
+    let flushed = core.take_traffic_snapshot().await;
+    assert_eq!(flushed[0].upload_bytes, 1_000_032);
+    session.unrecord_upload(32);
+    let after = core.take_traffic_snapshot().await;
+    assert_eq!(
+        after[0].upload_bytes, 1_000_032,
+        "counter must never decrease across flushes"
+    );
+    // A non-flush snapshot must not block a later refund.
+    session.record_download(64).await?;
+    let _ = core.snapshot().await;
+    session.unrecord_download(64);
+    let after = core.take_traffic_snapshot().await;
+    assert_eq!(after[0].download_bytes, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn rotation_cancels_only_old_credential_sessions() -> Result<()> {
     let core = ProxyCore::new(vec![
         CoreUser::password("u1", "old-secret"),
@@ -518,5 +552,154 @@ async fn quota_hot_update_add_lower_and_remove() -> Result<()> {
     let stats = core.snapshot().await;
     assert_eq!(stats[0].upload_bytes, 1_060);
     assert_eq!(stats[0].quota_bytes, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn registration_after_rotation_rejects_old_credential() -> Result<()> {
+    // Simulates the race where authentication resolved the old
+    // credential through the core index, the rotation then
+    // completed (including its stale-session sweep), and only
+    // afterwards does the session register. Registration must
+    // revalidate against the state's current credential set.
+    let core = ProxyCore::new(vec![CoreUser::password("alice", "old-secret")])?;
+    core.replace_users(vec![CoreUser::password("alice", "new-secret")])?;
+    let state = core
+        .inner
+        .users
+        .read()
+        .expect("core users lock poisoned")
+        .get("alice")
+        .cloned()
+        .expect("alice state");
+    assert!(
+        state
+            .open_session(9_001, None, Some(Arc::from("old-secret")))
+            .is_err(),
+        "rotated-out credential must not register a session"
+    );
+    assert!(
+        state
+            .open_session(9_002, None, Some(Arc::from("new-secret")))
+            .is_ok(),
+        "current credential must still register"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_event_subscriber_is_bounded_and_evicted_others_unaffected() -> Result<()> {
+    let core = ProxyCore::new(vec![CoreUser::password("u1", "secret")])?;
+    let mut slow = core.subscribe_events();
+    let mut fast = core.subscribe_events();
+    // Each replace_users emits one UsersReplaced event. The fast
+    // subscriber drains as it goes; the slow one never reads.
+    let total = super::events::CORE_EVENT_QUEUE + 76;
+    let mut fast_seen = 0usize;
+    for _ in 0..total {
+        core.replace_users(vec![CoreUser::password("u1", "secret")])?;
+        while fast.try_recv().is_ok() {
+            fast_seen += 1;
+        }
+    }
+    assert_eq!(fast_seen, total, "keeping-up subscriber loses nothing");
+    assert_eq!(core.evicted_event_subscribers(), 1);
+    // The slow subscriber holds exactly one bounded queue, then
+    // sees the channel close (fail-visible: resync + resubscribe)
+    // instead of silently missing the overflow events.
+    let mut slow_seen = 0usize;
+    while slow.recv().await.is_some() {
+        slow_seen += 1;
+    }
+    assert_eq!(slow_seen, super::events::CORE_EVENT_QUEUE);
+    // The fast subscriber is still attached afterwards.
+    core.replace_users(vec![CoreUser::password("u1", "secret")])?;
+    assert!(matches!(
+        fast.recv().await,
+        Some(CoreEvent::UsersReplaced { .. })
+    ));
+    assert_eq!(core.evicted_event_subscribers(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn password_hash_and_derived_maps_cover_many_users_and_rotation() -> Result<()> {
+    let uuid_a = "a3482e88-686a-4a58-8126-99c9df64b7bf";
+    let uuid_b = "b3482e88-686a-4a58-8126-99c9df64b7bf";
+    let core = ProxyCore::new(vec![
+        CoreUser::password("alice", uuid_a),
+        CoreUser::password("bob", uuid_b),
+        CoreUser::password("carol", "carol-secret"),
+    ])?;
+    let peer = "127.0.0.1:1234".parse()?;
+    for (id, credential) in [
+        ("alice", uuid_a),
+        ("bob", uuid_b),
+        ("carol", "carol-secret"),
+    ] {
+        let session = core
+            .authenticate_password_hash_from(&crate::protocol::password_hash(credential), peer)
+            .await?;
+        assert_eq!(session.user_id(), id);
+        assert!(
+            core.validate_password_hash(&crate::protocol::password_hash(credential))
+                .is_ok()
+        );
+    }
+    assert!(
+        core.authenticate_password_hash_from(&crate::protocol::password_hash("wrong"), peer)
+            .await
+            .is_err()
+    );
+    assert!(
+        core.validate_password_hash(&crate::protocol::password_hash("wrong"))
+            .is_err()
+    );
+    // Derived maps resolve each credential and only those.
+    let uuids = core.uuid_credentials();
+    assert!(
+        uuids.is_err(),
+        "non-UUID credential keeps VLESS failing closed"
+    );
+    let trojan = core.trojan_credentials();
+    assert_eq!(
+        trojan
+            .get(&crate::protocol::trojan_auth_hex(uuid_a))
+            .map(|c| &**c),
+        Some(uuid_a)
+    );
+    assert!(
+        trojan
+            .get(&crate::protocol::trojan_auth_hex("wrong"))
+            .is_none()
+    );
+    // Rotation: old credential stops resolving everywhere, new one works.
+    core.replace_users(vec![
+        CoreUser::password("alice", uuid_a),
+        CoreUser::password("bob", uuid_b),
+    ])?;
+    assert!(
+        core.validate_password_hash(&crate::protocol::password_hash("carol-secret"))
+            .is_err()
+    );
+    assert!(
+        core.trojan_credentials()
+            .get(&crate::protocol::trojan_auth_hex("carol-secret"))
+            .is_none()
+    );
+    let uuids = core.uuid_credentials()?;
+    assert_eq!(
+        uuids
+            .get(&crate::protocol::parse_uuid(uuid_b)?)
+            .map(|c| &**c),
+        Some(uuid_b)
+    );
+    assert!(
+        uuids
+            .get(&crate::protocol::parse_uuid(
+                "c3482e88-686a-4a58-8126-99c9df64b7bf"
+            )?)
+            .is_none()
+    );
     Ok(())
 }

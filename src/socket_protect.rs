@@ -332,6 +332,7 @@ pub fn protect_socket_fd(fd: i32) -> Result<()> {
 }
 
 pub async fn connect_proxy_target(target: &ProxyTarget) -> Result<TcpStream> {
+    target.validate()?;
     match tokio::time::timeout(Duration::from_secs(15), async {
         match target {
             ProxyTarget::Ip(addr) => connect_tcp_addr(*addr)
@@ -444,7 +445,11 @@ pub async fn resolve_host_non_fakeip(host: &str, port: u16) -> Result<Vec<Socket
     Ok(addrs)
 }
 
-fn collect_protected_dns_servers() -> Vec<SocketAddr> {
+/// DNS servers the OS/physical adapters are configured with
+/// (Windows adapter list / `/etc/resolv.conf`), excluding
+/// loopback, fake-IP and tunnel-adapter entries. Empty when the
+/// platform exposes none.
+fn collect_configured_dns_servers() -> Vec<SocketAddr> {
     let mut servers = Vec::new();
     #[cfg(windows)]
     {
@@ -469,74 +474,184 @@ fn collect_protected_dns_servers() -> Vec<SocketAddr> {
             }
         }
     }
-    for server in FALLBACK_DNS_SERVERS {
-        if !servers.contains(&server) {
-            servers.push(server);
-        }
-    }
-    servers.truncate(8);
     servers
 }
 
+/// Servers to query, in order. When configured resolvers exist
+/// they are used exclusively (at most three, queried
+/// sequentially): racing hardcoded public resolvers alongside
+/// them leaks every name to third parties and lets the fastest
+/// — possibly spoofed or split-horizon-wrong — answer win. The
+/// public fallback list is only for hosts with no usable
+/// configured resolver at all.
+fn collect_protected_dns_servers() -> Vec<SocketAddr> {
+    select_dns_servers(collect_configured_dns_servers())
+}
+
+fn select_dns_servers(mut configured: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if !configured.is_empty() {
+        configured.truncate(3);
+        return configured;
+    }
+    FALLBACK_DNS_SERVERS.to_vec()
+}
+
+fn random_dns_tx_id() -> u16 {
+    let mut bytes = [0u8; 2];
+    // getrandom failure is not expected; fall back to a
+    // time/pid mix rather than a predictable constant.
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        return (nanos ^ std::process::id()) as u16;
+    }
+    u16::from_be_bytes(bytes)
+}
+
 async fn resolve_via_protected_udp_dns(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    let q_a = build_dns_query(host, 1, 0x4101)?;
-    let q_aaaa = build_dns_query(host, 28, 0x4102)?;
-    let (sock, dual_stack) = match bind_dual_stack_udp().await {
-        Ok(sock) => (sock, true),
-        Err(_) => (
-            bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?,
-            false,
-        ),
-    };
+    // Fresh random transaction IDs per resolution (never the old
+    // fixed 0x4101/0x4102, which made off-path spoofing trivial).
+    let id_a = random_dns_tx_id();
+    let mut id_aaaa = random_dns_tx_id();
+    if id_aaaa == id_a {
+        id_aaaa = id_aaaa.wrapping_add(1);
+    }
+    let q_a = build_dns_query(host, 1, id_a)?;
+    let q_aaaa = build_dns_query(host, 28, id_aaaa)?;
+    // Sequential per-server queries over a *connected* UDP socket
+    // (kernel drops datagrams from any other source), stopping at
+    // the first server that answers validly.
     for server in collect_protected_dns_servers() {
-        if dual_stack {
-            let _ = send_to_dual_stack(&sock, &q_a, server).await;
-            let _ = send_to_dual_stack(&sock, &q_aaaa, server).await;
-        } else if server.is_ipv4() {
-            let _ = sock.send_to(&q_a, server).await;
-            let _ = sock.send_to(&q_aaaa, server).await;
+        match query_dns_server(server, host, &q_a, id_a, &q_aaaa, id_aaaa).await {
+            Ok(Some(ips)) => {
+                let addrs: Vec<SocketAddr> = ips
+                    .into_iter()
+                    .filter(|ip| !is_fake_ip(*ip))
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect();
+                if !addrs.is_empty() {
+                    return Ok(addrs);
+                }
+                // Empty (NXDOMAIN/NODATA) or all-fake-IP answer:
+                // correctness first — a split-horizon or filtering
+                // resolver must not mask a later server that can
+                // answer, so keep trying instead of returning empty.
+                continue;
+            }
+            Ok(None) => continue, // no valid answer; try next server
+            Err(_) => continue,
         }
     }
-    let mut out = Vec::new();
-    let mut buf = [0u8; 1500];
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    Ok(Vec::new())
+}
+
+/// Query one server for A+AAAA. `Ok(Some(ips))` = at least one
+/// fully validated response was received (possibly empty:
+/// NODATA / NXDOMAIN — the caller still tries the next server on
+/// empty); `Ok(None)` = timeout with no valid response.
+async fn query_dns_server(
+    server: SocketAddr,
+    host: &str,
+    q_a: &[u8],
+    id_a: u16,
+    q_aaaa: &[u8],
+    id_aaaa: u16,
+) -> Result<Option<Vec<IpAddr>>> {
+    let sock = match bind_dual_stack_udp().await {
+        Ok(sock) => sock,
+        Err(_) if server.is_ipv4() => {
+            bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?
+        }
+        Err(error) => return Err(error),
+    };
+    connect_dual_stack(&sock, server)
+        .await
+        .context("connect protected DNS socket")?;
+    sock.send(q_a).await.context("send DNS A query")?;
+    sock.send(q_aaaa).await.context("send DNS AAAA query")?;
+    let expected_source = dual_stack_dest(sock.local_addr()?, server);
+    let mut out: Vec<IpAddr> = Vec::new();
     let mut got_a = false;
     let mut got_aaaa = false;
+    let mut buf = [0u8; 1500];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
     while (!got_a || !got_aaaa) && tokio::time::Instant::now() < deadline {
-        let recv_timeout = if out.is_empty() {
-            deadline
-        } else {
-            (tokio::time::Instant::now() + Duration::from_millis(80)).min(deadline)
-        };
-        match tokio::time::timeout_at(recv_timeout, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, _))) if n >= 12 => {
-                let id = u16::from_be_bytes([buf[0], buf[1]]);
-                if id != 0x4101 && id != 0x4102 {
+        // Grace policy, correctness first: if the family that
+        // answered so far was empty (NODATA/NXDOMAIN), it must not
+        // mask a slower other family — wait for it until the full
+        // deadline. Only once we hold at least one usable address
+        // does a short grace for the other family apply.
+        let recv_deadline = dns_recv_deadline(
+            got_a || got_aaaa,
+            out.is_empty(),
+            tokio::time::Instant::now(),
+            deadline,
+        );
+        match tokio::time::timeout_at(recv_deadline, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, source))) => {
+                // Connected socket already filters by source in
+                // the kernel; verify explicitly as well (mapped
+                // forms canonicalised) so a platform quirk cannot
+                // silently widen the trust boundary.
+                if crate::protocol::canonicalize_socket_addr(source)
+                    != crate::protocol::canonicalize_socket_addr(expected_source)
+                {
                     continue;
                 }
-                let mut parsed_any = false;
-                for ip in parse_dns_answers(&buf[..n]) {
-                    if !is_fake_ip(ip) {
-                        parsed_any = true;
-                        let sa = SocketAddr::new(ip, port);
-                        if !out.contains(&sa) {
-                            out.push(sa);
+                if n < 12 {
+                    continue;
+                }
+                let id = u16::from_be_bytes([buf[0], buf[1]]);
+                let (qtype, got) = if id == id_a {
+                    (1u16, &mut got_a)
+                } else if id == id_aaaa {
+                    (28u16, &mut got_aaaa)
+                } else {
+                    continue;
+                };
+                if *got {
+                    continue;
+                }
+                // Strict validation: anything malformed or
+                // mismatched is ignored (not treated as an
+                // answer), so a spoofed packet cannot suppress
+                // the genuine response still in flight.
+                if let Some(ips) = parse_dns_answers(&buf[..n], host, qtype, id) {
+                    *got = true;
+                    for ip in ips {
+                        if !out.contains(&ip) {
+                            out.push(ip);
                         }
                     }
                 }
-                if parsed_any {
-                    if id == 0x4101 {
-                        got_a = true;
-                    } else {
-                        got_aaaa = true;
-                    }
-                }
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) | Err(_) => break,
+            Ok(Err(_)) => break,
+            Err(_) => break,
         }
     }
-    Ok(out)
+    if got_a || got_aaaa {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
+}
+
+/// When to stop waiting for the second family: only a non-empty
+/// first answer earns a short grace; an empty first answer (or no
+/// answer yet) waits until the full deadline.
+fn dns_recv_deadline(
+    got_any: bool,
+    out_empty: bool,
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> tokio::time::Instant {
+    if got_any && !out_empty {
+        (now + Duration::from_millis(200)).min(deadline)
+    } else {
+        deadline
+    }
 }
 
 fn build_dns_query(host: &str, qtype: u16, tx_id: u16) -> Result<Vec<u8>> {
@@ -559,76 +674,163 @@ fn build_dns_query(host: &str, qtype: u16, tx_id: u16) -> Result<Vec<u8>> {
     Ok(pkt)
 }
 
-fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
+/// Decode a (possibly compressed) DNS name at `pos`, returning
+/// the lowercased dotted name and the offset just past the name
+/// in the original stream. Pointer loops / out-of-bounds /
+/// oversized labels are rejected.
+fn decode_dns_name(pkt: &[u8], pos: usize) -> Option<(String, usize)> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut cursor = pos;
+    let mut next: Option<usize> = None;
     let mut jumps = 0usize;
     loop {
-        let len = *pkt.get(pos)?;
+        let len = usize::from(*pkt.get(cursor)?);
         if len == 0 {
-            return Some(pos + 1);
+            if next.is_none() {
+                next = Some(cursor + 1);
+            }
+            break;
         }
-        if (len & 0xC0) == 0xC0 {
-            let _ = pkt.get(pos + 1)?;
-            return Some(pos + 2);
+        if len & 0xC0 == 0xC0 {
+            let target = ((len & 0x3F) << 8) | usize::from(*pkt.get(cursor + 1)?);
+            if next.is_none() {
+                next = Some(cursor + 2);
+            }
+            jumps += 1;
+            if jumps > 16 || target >= pkt.len() {
+                return None;
+            }
+            cursor = target;
+            continue;
         }
-        if (len & 0xC0) != 0 {
+        if len & 0xC0 != 0 || len > 63 {
             return None;
         }
-        pos = pos.checked_add(1 + usize::from(len))?;
-        jumps += 1;
-        if jumps > 128 || pos > pkt.len() {
+        let start = cursor + 1;
+        let end = start.checked_add(len)?;
+        let label = pkt.get(start..end)?;
+        if label.iter().any(|b| *b == 0 || *b == b'.') {
             return None;
         }
+        labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+        if labels.iter().map(|l| l.len() + 1).sum::<usize>() > 255 {
+            return None;
+        }
+        cursor = end;
     }
+    Some((labels.join("."), next?))
 }
 
-fn parse_dns_answers(pkt: &[u8]) -> Vec<IpAddr> {
-    let mut out = Vec::new();
-    if pkt.len() < 12 || (pkt[2] & 0x80) == 0 || (pkt[3] & 0x0F) != 0 {
-        return out;
+/// Validate a DNS response against the query we sent and extract
+/// A/AAAA answers. Returns `None` for anything that is not a
+/// well-formed answer to exactly this query: wrong TXID, QR=0,
+/// non-zero opcode, truncation, question name/qtype/qclass
+/// mismatch, or answer records outside the CNAME chain starting
+/// at the queried name / of unexpected type or class. A valid
+/// NXDOMAIN/NODATA yields `Some(vec![])`.
+fn parse_dns_answers(pkt: &[u8], host: &str, qtype: u16, tx_id: u16) -> Option<Vec<IpAddr>> {
+    if pkt.len() < 12 {
+        return None;
     }
+    if u16::from_be_bytes([pkt[0], pkt[1]]) != tx_id {
+        return None;
+    }
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if flags & 0x8000 == 0 {
+        return None; // QR: not a response
+    }
+    if flags & 0x7800 != 0 {
+        return None; // opcode must be QUERY (0)
+    }
+    if flags & 0x0200 != 0 {
+        return None; // TC: truncated; not usable over UDP
+    }
+    // Validate the question section before trusting any rcode:
+    // an NXDOMAIN that does not echo exactly our name/qtype/qclass
+    // is a spoof/mismatch, not a definitive empty answer, and
+    // must not suppress the genuine response still in flight.
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-    let mut pos = 12usize;
-    for _ in 0..qdcount {
-        let Some(next) = skip_dns_name(pkt, pos) else {
-            return out;
-        };
-        if next + 4 > pkt.len() {
-            return out;
-        }
-        pos = next + 4;
+    if qdcount != 1 {
+        return None;
     }
+    let want_name = host.trim_end_matches('.').to_ascii_lowercase();
+    let (qname, mut pos) = decode_dns_name(pkt, 12)?;
+    if qname != want_name {
+        return None;
+    }
+    if pos + 4 > pkt.len() {
+        return None;
+    }
+    let got_qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+    let got_qclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
+    if got_qtype != qtype || got_qclass != 1 {
+        return None;
+    }
+    pos += 4;
+    let rcode = flags & 0x000F;
+    if rcode != 0 {
+        // NXDOMAIN (3) with a validated question is a definitive
+        // empty answer; other rcodes (SERVFAIL etc.) are not —
+        // let the next server be tried by reporting no valid
+        // answer.
+        return if rcode == 3 { Some(Vec::new()) } else { None };
+    }
+    // Names whose records we accept: the queried name plus each
+    // CNAME target in order. Anything else is a spoof/mismatch.
+    let mut chain: Vec<String> = vec![want_name];
+    let mut out = Vec::new();
     for _ in 0..ancount {
-        let Some(next) = skip_dns_name(pkt, pos) else {
-            break;
-        };
+        let (name, next) = decode_dns_name(pkt, pos)?;
         if next + 10 > pkt.len() {
-            break;
+            return None;
         }
         let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
         let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
         let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
         let rdata = next + 10;
-        if rdata + rdlen > pkt.len() {
-            break;
+        if rdata + rdlen > pkt.len() || rclass != 1 {
+            return None;
         }
-        if rclass == 1 {
-            if rtype == 1 && rdlen == 4 {
+        if !chain.contains(&name) {
+            return None;
+        }
+        match rtype {
+            5 => {
+                // CNAME: rdata is a name; it extends the chain.
+                let (target, _) = decode_dns_name(pkt, rdata)?;
+                if target.is_empty() || chain.len() > 16 {
+                    return None;
+                }
+                chain.push(target);
+            }
+            1 if qtype == 1 => {
+                if rdlen != 4 {
+                    return None;
+                }
                 out.push(IpAddr::V4(Ipv4Addr::new(
                     pkt[rdata],
                     pkt[rdata + 1],
                     pkt[rdata + 2],
                     pkt[rdata + 3],
                 )));
-            } else if rtype == 28 && rdlen == 16 {
+            }
+            28 if qtype == 28 => {
+                if rdlen != 16 {
+                    return None;
+                }
                 let mut oct = [0u8; 16];
                 oct.copy_from_slice(&pkt[rdata..rdata + 16]);
                 out.push(IpAddr::V6(Ipv6Addr::from(oct)));
             }
+            // A answer to an AAAA query (or vice versa) and any
+            // other type in the answer section: not an answer to
+            // this query.
+            _ => return None,
         }
         pos = rdata + rdlen;
     }
-    out
+    Some(out)
 }
 
 pub async fn connect_tcp_host_port(host: &str, port: u16) -> Result<TcpStream> {
@@ -640,12 +842,40 @@ pub async fn connect_tcp_host_port(host: &str, port: u16) -> Result<TcpStream> {
             .await
             .with_context(|| format!("connect target {}", addrs[0]));
     }
+    // Happy Eyeballs (RFC 8305) stagger instead of racing every
+    // resolved address at once: the first address gets a 250 ms
+    // head start, each failure (or stagger expiry) launches the
+    // next. The common case — first address works — now costs
+    // one SYN and one socket instead of N, which matters when a
+    // popular domain resolves to a dozen A/AAAA records and
+    // thousands of clients dial it; a black-holed first address
+    // still falls through within 250 ms.
+    const DIAL_STAGGER: Duration = Duration::from_millis(250);
+    let mut pending = addrs.into_iter().peekable();
     let mut racers = JoinSet::new();
-    for addr in addrs {
-        racers.spawn(async move { connect_tcp_addr(addr).await.map_err(|error| (addr, error)) });
+    macro_rules! launch {
+        () => {
+            if let Some(addr) = pending.next() {
+                racers.spawn(
+                    async move { connect_tcp_addr(addr).await.map_err(|error| (addr, error)) },
+                );
+            }
+        };
     }
+    launch!();
     let mut best_error: Option<anyhow::Error> = None;
-    while let Some(result) = racers.join_next().await {
+    loop {
+        if racers.is_empty() {
+            break;
+        }
+        let result = tokio::select! {
+            result = racers.join_next() => result,
+            _ = tokio::time::sleep(DIAL_STAGGER), if pending.peek().is_some() => {
+                launch!();
+                continue;
+            }
+        };
+        let Some(result) = result else { break };
         match result {
             Ok(Ok(stream)) => {
                 racers.abort_all();
@@ -657,11 +887,15 @@ pub async fn connect_tcp_host_port(host: &str, port: u16) -> Result<TcpStream> {
                     Some(prev) => prefer_dial_error(prev, candidate),
                     None => candidate,
                 });
+                // A failure launches the next address immediately,
+                // without waiting out the stagger.
+                launch!();
             }
             Err(join_error) => {
                 if best_error.is_none() {
                     best_error = Some(anyhow::anyhow!("TCP dial task failed: {join_error}"));
                 }
+                launch!();
             }
         }
     }
@@ -829,6 +1063,58 @@ pub async fn send_to_dual_stack(
     socket
         .send_to(buf, dual_stack_dest(socket.local_addr()?, dest))
         .await
+}
+
+/// Whether [`peek_udp_datagram_len`] can report a length on this
+/// platform (Linux only for now).
+pub const UDP_PEEK_LEN_SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// Length of the next queued UDP datagram without consuming it,
+/// or `None` when this platform cannot report it. Linux:
+/// `recvmsg(MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT)` returns the
+/// full datagram length even with a 1-byte iovec, so a receiver
+/// can park on socket readiness holding *no* buffer and borrow a
+/// right-sized pooled buffer only when a packet actually lands
+/// (the DPDK/Seastar lesson that applies here: memory follows
+/// in-flight packets, not idle sessions). `Ok(None)` on
+/// WouldBlock (spurious readiness) and on non-Linux platforms;
+/// callers fall back to a parked pooled buffer there.
+pub fn peek_udp_datagram_len(socket: &UdpSocket) -> std::io::Result<Option<usize>> {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = socket.as_raw_fd();
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        // SAFETY: msghdr is fully initialized below; iov points at
+        // a live 1-byte buffer; fd is a live UDP socket owned by
+        // `socket`. MSG_PEEK does not consume the datagram.
+        let received = unsafe {
+            let mut header: libc::msghdr = std::mem::zeroed();
+            header.msg_iov = &mut iov;
+            header.msg_iovlen = 1;
+            libc::recvmsg(
+                fd,
+                &mut header,
+                libc::MSG_PEEK | libc::MSG_TRUNC | libc::MSG_DONTWAIT,
+            )
+        };
+        if received >= 0 {
+            return Ok(Some(received as usize));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        Err(error)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        Ok(None)
+    }
 }
 
 pub async fn connect_dual_stack(socket: &UdpSocket, dest: SocketAddr) -> std::io::Result<()> {
@@ -1343,7 +1629,7 @@ mod tests {
         resp.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
         resp.extend_from_slice(&[93, 184, 216, 34]);
         assert_eq!(
-            parse_dns_answers(&resp),
+            parse_dns_answers(&resp, "example.com", 1, 0x4101).unwrap(),
             vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
         );
     }
@@ -1358,5 +1644,203 @@ mod tests {
                 "selected tunnel interface: {iface:?}"
             );
         }
+    }
+    fn dns_response(host: &str, qtype: u16, tx_id: u16) -> Vec<u8> {
+        let mut resp = build_dns_query(host, qtype, tx_id).unwrap();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp
+    }
+
+    fn push_answer(resp: &mut Vec<u8>, rtype: u16, rdata: &[u8]) {
+        let ancount = u16::from_be_bytes([resp[6], resp[7]]) + 1;
+        resp[6..8].copy_from_slice(&ancount.to_be_bytes());
+        resp.extend_from_slice(&[0xC0, 0x0C]); // name = question
+        resp.extend_from_slice(&rtype.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+        resp.extend_from_slice(&60u32.to_be_bytes());
+        resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        resp.extend_from_slice(rdata);
+    }
+
+    #[test]
+    fn dns_response_validation_rejects_spoofs() {
+        // Genuine A answer passes.
+        let mut resp = dns_response("example.com", 1, 0x1234);
+        push_answer(&mut resp, 1, &[93, 184, 216, 34]);
+        assert_eq!(
+            parse_dns_answers(&resp, "example.com", 1, 0x1234).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        );
+        // Wrong TXID / wrong question name / wrong qtype.
+        assert!(parse_dns_answers(&resp, "example.com", 1, 0x9999).is_none());
+        assert!(parse_dns_answers(&resp, "other.com", 1, 0x1234).is_none());
+        assert!(parse_dns_answers(&resp, "example.com", 28, 0x1234).is_none());
+        // QR=0 (a query, not a response).
+        let mut query = resp.clone();
+        query[2] = 0x01;
+        assert!(parse_dns_answers(&query, "example.com", 1, 0x1234).is_none());
+        // Non-zero opcode.
+        let mut opcode = resp.clone();
+        opcode[2] = 0x89;
+        assert!(parse_dns_answers(&opcode, "example.com", 1, 0x1234).is_none());
+        // AAAA answer to an A query.
+        let mut wrong_type = dns_response("example.com", 1, 0x1234);
+        push_answer(&mut wrong_type, 28, &[0u8; 16]);
+        assert!(parse_dns_answers(&wrong_type, "example.com", 1, 0x1234).is_none());
+        // Answer for an unrelated name (not in the CNAME chain).
+        let mut unrelated = dns_response("example.com", 1, 0x1234);
+        unrelated[6] = 0;
+        unrelated[7] = 1;
+        unrelated.extend_from_slice(&[5]);
+        unrelated.extend_from_slice(b"evil!");
+        unrelated.push(0);
+        unrelated.extend_from_slice(&1u16.to_be_bytes());
+        unrelated.extend_from_slice(&1u16.to_be_bytes());
+        unrelated.extend_from_slice(&60u32.to_be_bytes());
+        unrelated.extend_from_slice(&4u16.to_be_bytes());
+        unrelated.extend_from_slice(&[6, 6, 6, 6]);
+        assert!(parse_dns_answers(&unrelated, "example.com", 1, 0x1234).is_none());
+        // NXDOMAIN is a valid empty answer; SERVFAIL is not.
+        let mut nx = dns_response("example.com", 1, 0x1234);
+        nx[3] = 0x83;
+        assert_eq!(
+            parse_dns_answers(&nx, "example.com", 1, 0x1234),
+            Some(Vec::new())
+        );
+        let mut servfail = dns_response("example.com", 1, 0x1234);
+        servfail[3] = 0x82;
+        assert!(parse_dns_answers(&servfail, "example.com", 1, 0x1234).is_none());
+    }
+
+    #[test]
+    fn dns_response_follows_cname_chain() {
+        let mut resp = dns_response("www.example.com", 1, 0x2222);
+        // CNAME www.example.com -> cdn.example.net (uncompressed)
+        let mut cname_rdata = Vec::new();
+        for label in ["cdn", "example", "net"] {
+            cname_rdata.push(label.len() as u8);
+            cname_rdata.extend_from_slice(label.as_bytes());
+        }
+        cname_rdata.push(0);
+        push_answer(&mut resp, 5, &cname_rdata);
+        // A record owned by the CNAME target.
+        let ancount = u16::from_be_bytes([resp[6], resp[7]]) + 1;
+        resp[6..8].copy_from_slice(&ancount.to_be_bytes());
+        for label in ["cdn", "example", "net"] {
+            resp.push(label.len() as u8);
+            resp.extend_from_slice(label.as_bytes());
+        }
+        resp.push(0);
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&60u32.to_be_bytes());
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            parse_dns_answers(&resp, "www.example.com", 1, 0x2222).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]
+        );
+    }
+
+    #[test]
+    fn nxdomain_requires_validated_question() {
+        // Matching question: definitive empty answer.
+        let mut nx = dns_response("example.com", 1, 0x1234);
+        nx[3] = 0x83;
+        assert_eq!(
+            parse_dns_answers(&nx, "example.com", 1, 0x1234),
+            Some(Vec::new())
+        );
+        // Same NXDOMAIN but for another name / qtype: spoof, ignore.
+        assert!(parse_dns_answers(&nx, "other.com", 1, 0x1234).is_none());
+        assert!(parse_dns_answers(&nx, "example.com", 28, 0x1234).is_none());
+        // No question section at all.
+        let mut bare = nx.clone();
+        bare[4] = 0;
+        bare[5] = 0;
+        assert!(parse_dns_answers(&bare, "example.com", 1, 0x1234).is_none());
+        // Truncated question.
+        assert!(parse_dns_answers(&nx[..14], "example.com", 1, 0x1234).is_none());
+    }
+
+    #[test]
+    fn dns_grace_only_after_nonempty_answer() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + Duration::from_millis(600);
+        // Empty first family: wait for the other until deadline.
+        assert_eq!(dns_recv_deadline(true, true, now, deadline), deadline);
+        // No answer yet: full deadline.
+        assert_eq!(dns_recv_deadline(false, true, now, deadline), deadline);
+        // Non-empty: short grace, capped by deadline.
+        assert_eq!(
+            dns_recv_deadline(true, false, now, deadline),
+            now + Duration::from_millis(200)
+        );
+        let late = now + Duration::from_millis(550);
+        assert_eq!(dns_recv_deadline(true, false, late, deadline), deadline);
+    }
+
+    #[tokio::test]
+    #[ignore = "sandbox blocks UDP send (EPERM); run on a real host"]
+    async fn empty_first_family_does_not_mask_slow_other_family() {
+        // Fake resolver: A answers NODATA immediately, AAAA answers
+        // after 250ms (past the old 80ms grace). The AAAA address
+        // must still be returned.
+        let server = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = server.local_addr().unwrap();
+        let responder = server.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let Ok((n, peer)) = responder.recv_from(&mut buf).await else {
+                    return;
+                };
+                let query = buf[..n].to_vec();
+                let sock = responder.clone();
+                tokio::spawn(async move {
+                    let qtype = u16::from_be_bytes([query[n - 4], query[n - 3]]);
+                    let mut resp = query.clone();
+                    resp[2] = 0x81;
+                    resp[3] = 0x80;
+                    if qtype == 28 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        resp[6] = 0;
+                        resp[7] = 1;
+                        resp.extend_from_slice(&[0xC0, 0x0C]);
+                        resp.extend_from_slice(&28u16.to_be_bytes());
+                        resp.extend_from_slice(&1u16.to_be_bytes());
+                        resp.extend_from_slice(&60u32.to_be_bytes());
+                        resp.extend_from_slice(&16u16.to_be_bytes());
+                        resp.extend_from_slice(
+                            &"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(),
+                        );
+                    }
+                    let _ = sock.send_to(&resp, peer).await;
+                });
+            }
+        });
+        let q_a = build_dns_query("example.com", 1, 0x1111).unwrap();
+        let q_aaaa = build_dns_query("example.com", 28, 0x2222).unwrap();
+        let ips = query_dns_server(server_addr, "example.com", &q_a, 0x1111, &q_aaaa, 0x2222)
+            .await
+            .unwrap()
+            .expect("validated answer");
+        assert_eq!(ips, vec!["2001:db8::1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn dns_server_selection_prefers_configured() {
+        let configured: Vec<SocketAddr> = (1..=5)
+            .map(|i| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)), 53))
+            .collect();
+        let selected = select_dns_servers(configured);
+        assert_eq!(selected.len(), 3, "configured only, capped at three");
+        assert!(selected.iter().all(|a| !FALLBACK_DNS_SERVERS.contains(a)));
+        // No configured resolvers: public fallback preserved.
+        assert_eq!(
+            select_dns_servers(Vec::new()),
+            FALLBACK_DNS_SERVERS.to_vec()
+        );
     }
 }

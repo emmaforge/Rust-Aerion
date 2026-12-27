@@ -48,3 +48,24 @@ include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/performance/websocket.rs"
 ));
+
+#[tokio::test]
+async fn oversized_control_frame_is_rejected() {
+    // Ping frame declaring a 126-byte payload (over the RFC 6455
+    // 125-byte control limit), with no payload following.
+    let frame = [0x89u8, 126, 0, 126];
+    let error = match read_frame(&mut frame.as_slice()).await {
+        Ok(_) => panic!("oversized control frame must fail"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("control frame"));
+}
+
+#[tokio::test]
+async fn declared_huge_frame_with_truncated_payload_errors() {
+    // Binary frame declaring 16 MiB but delivering 3 bytes.
+    let mut frame = vec![0x82u8, 127];
+    frame.extend_from_slice(&(16u64 * 1024 * 1024).to_be_bytes());
+    frame.extend_from_slice(b"abc");
+    assert!(read_frame(&mut frame.as_slice()).await.is_err());
+}

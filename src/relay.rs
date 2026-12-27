@@ -5,13 +5,18 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Relay buffers start small and grow only when a direction actually
 /// fills them: most connections are idle or trickling, so a fixed
-/// 32 KiB per direction (64 KiB/connection) wastes memory at scale.
-/// Bulk transfers grow to the full size after the first full read,
-/// keeping throughput unchanged. Returned buffers are pooled (capped)
-/// to avoid alloc/free churn fragmenting the allocator arenas.
+/// large buffer per direction wastes memory at scale. Bulk transfers
+/// grow (8 -> 16 -> 32 -> 64 -> 128 KiB) only after repeated full
+/// reads. The 128 KiB ceiling quarters the per-chunk cost
+/// (read + accounting + write + flush) versus the old 32 KiB cap,
+/// which plain (unframed, unencrypted) VLESS exposes directly:
+/// at ~5.9 Gbps a 32 KiB chunk means ~22k chunks/s per relay leg.
+/// Returned buffers are pooled to avoid alloc/free churn
+/// fragmenting the allocator arenas; the pool cap shrinks with the
+/// larger ceiling so retained pool memory stays <= 2 MiB.
 const RELAY_BUFFER_INITIAL: usize = 8 * 1024;
-const RELAY_BUFFER_MAX: usize = 32 * 1024;
-const RELAY_BUFFER_POOL_CAP: usize = 64;
+const RELAY_BUFFER_MAX: usize = 128 * 1024;
+const RELAY_BUFFER_POOL_CAP: usize = 16;
 
 static RELAY_BUFFER_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -38,6 +43,16 @@ impl RelayBuffer {
             }
             None => Self(vec![0u8; size]),
         }
+    }
+
+    /// Take the allocation out as a Vec of `len` bytes (for
+    /// read-into-owned APIs); the buffer does not return to the
+    /// pool in this case.
+    pub(crate) fn into_vec(self, len: usize) -> Vec<u8> {
+        let mut buffer = std::mem::ManuallyDrop::new(self);
+        let mut vec = std::mem::take(&mut buffer.0);
+        vec.truncate(len);
+        vec
     }
 
     /// Grow after a completely full read; no-op at max size.
@@ -73,6 +88,68 @@ impl Drop for RelayBuffer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if pool.len() < RELAY_BUFFER_POOL_CAP {
+            pool.push(buffer);
+        }
+    }
+}
+
+/// Pooled 64 KiB-class UDP receive scratch. A UDP session that
+/// parks in `recv_from` necessarily holds one buffer, but it
+/// should not *own* a fresh zero-filled allocation for its whole
+/// life, and thousands of sessions ending together should not
+/// dump thousands of 64 KiB blocks into the allocator arenas at
+/// once (fragmentation / RSS retention, the jemalloc/mimalloc
+/// arena problem in miniature). Buffers are borrowed from a
+/// capped pool and returned on drop; the pool retains at most
+/// `UDP_BUFFER_POOL_CAP` blocks (2 MiB) however many sessions
+/// churn through it.
+const UDP_BUFFER_POOL_CAP: usize = 32;
+const UDP_BUFFER_MAX_CAPACITY: usize = 128 * 1024;
+
+static UDP_BUFFER_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+pub(crate) struct UdpBuffer(Vec<u8>);
+
+impl UdpBuffer {
+    pub(crate) fn acquire(size: usize) -> Self {
+        let pooled = UDP_BUFFER_POOL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop();
+        match pooled {
+            Some(mut buffer) => {
+                buffer.resize(size, 0);
+                Self(buffer)
+            }
+            None => Self(vec![0u8; size]),
+        }
+    }
+}
+
+impl std::ops::Deref for UdpBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for UdpBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for UdpBuffer {
+    fn drop(&mut self) {
+        let buffer = std::mem::take(&mut self.0);
+        if buffer.capacity() > UDP_BUFFER_MAX_CAPACITY {
+            return;
+        }
+        let mut pool = UDP_BUFFER_POOL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool.len() < UDP_BUFFER_POOL_CAP {
             pool.push(buffer);
         }
     }
@@ -169,54 +246,22 @@ where
     RW: AsyncWrite + Unpin,
 {
     let uplink_session = session.clone();
-    let uplink = async {
-        let mut buffer = RelayBuffer::acquire();
-        loop {
-            let read = left_reader
-                .read(&mut buffer.0)
-                .await
-                .with_context(|| format!("read {label} uplink"))?;
-            if read == 0 {
-                if half_close {
-                    right_writer.shutdown().await?;
-                }
-                return Ok::<(), anyhow::Error>(());
-            }
-            uplink_session.record_upload(read).await?;
-            write_counted(&mut right_writer, &buffer.0[..read], &uplink_session, true)
-                .await
-                .with_context(|| format!("write {label} uplink"))?;
-            right_writer
-                .flush()
-                .await
-                .with_context(|| format!("flush {label} uplink"))?;
-            buffer.grow_if_full(read);
-        }
-    };
-    let downlink = async {
-        let mut buffer = RelayBuffer::acquire();
-        loop {
-            let read = right_reader
-                .read(&mut buffer.0)
-                .await
-                .with_context(|| format!("read {label} downlink"))?;
-            if read == 0 {
-                if half_close {
-                    left_writer.shutdown().await?;
-                }
-                return Ok::<(), anyhow::Error>(());
-            }
-            session.record_download(read).await?;
-            write_counted(&mut left_writer, &buffer.0[..read], &session, false)
-                .await
-                .with_context(|| format!("write {label} downlink"))?;
-            left_writer
-                .flush()
-                .await
-                .with_context(|| format!("flush {label} downlink"))?;
-            buffer.grow_if_full(read);
-        }
-    };
+    let uplink = pump(
+        &mut left_reader,
+        &mut right_writer,
+        &uplink_session,
+        true,
+        label,
+        half_close,
+    );
+    let downlink = pump(
+        &mut right_reader,
+        &mut left_writer,
+        &session,
+        false,
+        label,
+        half_close,
+    );
     let forwarding = async {
         if half_close {
             tokio::try_join!(uplink, downlink).map(|_| ())
@@ -243,11 +288,99 @@ where
     result
 }
 
+/// One relay direction. After a completely full chunk the flush is
+/// deferred and raced against the next read (biased to the read):
+/// in bulk flow the next read is already ready, so the flush poll
+/// is skipped entirely; the moment the read would block, the flush
+/// runs, so an exact-full interactive request can never sit in a
+/// buffered writer. Partial chunks flush immediately, as does any
+/// chunk for a rate-limited session (deferred bytes must not wait
+/// behind the next chunk's token wait). Cancelling a pending flush
+/// when a read wins is safe for AsyncWrite implementations: their
+/// buffered state stays consistent and the next flush resumes it.
+async fn pump<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    session: &CoreSession,
+    upload: bool,
+    label: &str,
+    half_close: bool,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let direction = if upload { "uplink" } else { "downlink" };
+    let mut buffer = RelayBuffer::acquire();
+    let mut pending_flush = false;
+    loop {
+        let read = if pending_flush {
+            tokio::select! {
+                biased;
+                read = reader.read(&mut buffer.0) => {
+                    read.with_context(|| format!("read {label} {direction}"))?
+                }
+                flushed = writer.flush() => {
+                    flushed.with_context(|| format!("flush {label} {direction}"))?;
+                    pending_flush = false;
+                    continue;
+                }
+            }
+        } else {
+            reader
+                .read(&mut buffer.0)
+                .await
+                .with_context(|| format!("read {label} {direction}"))?
+        };
+        if read == 0 {
+            if pending_flush {
+                writer
+                    .flush()
+                    .await
+                    .with_context(|| format!("flush {label} {direction}"))?;
+            }
+            if half_close {
+                writer.shutdown().await?;
+            }
+            return Ok(());
+        }
+        if upload {
+            session.record_upload(read).await?;
+        } else {
+            session.record_download(read).await?;
+        }
+        write_counted(writer, &buffer.0[..read], session, upload)
+            .await
+            .with_context(|| format!("write {label} {direction}"))?;
+        // Flush-failure billing semantics (accepted, exact):
+        // once `write_counted` succeeds the chunk is billed in
+        // full, even if the following flush fails or is still
+        // pending when the sibling direction ends. The bytes
+        // were handed to the writer; a buffered writer may have
+        // delivered some or all of them before erroring, and
+        // that split is not measurable from here. Refunding on
+        // flush failure would let delivered bytes go unbilled,
+        // so the bounded over-bill is at most the one chunk
+        // sitting in the writer's buffer at failure time.
+        pending_flush = read == buffer.0.len() && !session.rate_limited(upload);
+        if !pending_flush {
+            writer
+                .flush()
+                .await
+                .with_context(|| format!("flush {label} {direction}"))?;
+        }
+        buffer.grow_if_full(read);
+    }
+}
+
 /// Write all bytes, refunding the unwritten remainder on failure
 /// so billing counts delivered payload exactly. The chunk was
 /// recorded before writing (limiter/quota gate); a failed or
 /// partial write must not bill bytes the peer never received.
-async fn write_counted<W>(
+/// Cancellation-safe: if the future is dropped mid-write (sibling
+/// direction finished, session cancelled), the guard refunds
+/// exactly the bytes not yet handed to the writer.
+pub(crate) async fn write_counted<W>(
     writer: &mut W,
     buffer: &[u8],
     session: &CoreSession,
@@ -256,18 +389,32 @@ async fn write_counted<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    struct RefundGuard<'a> {
+        session: &'a CoreSession,
+        upload: bool,
+        remaining: usize,
+    }
+    impl Drop for RefundGuard<'_> {
+        fn drop(&mut self) {
+            if self.remaining > 0 {
+                refund(self.session, self.upload, self.remaining);
+            }
+        }
+    }
+    let mut guard = RefundGuard {
+        session,
+        upload,
+        remaining: buffer.len(),
+    };
     let mut written = 0;
     while written < buffer.len() {
         match writer.write(&buffer[written..]).await {
-            Ok(0) => {
-                refund(session, upload, buffer.len() - written);
-                anyhow::bail!("write returned zero");
+            Ok(0) => anyhow::bail!("write returned zero"),
+            Ok(n) => {
+                written += n;
+                guard.remaining = buffer.len() - written;
             }
-            Ok(n) => written += n,
-            Err(error) => {
-                refund(session, upload, buffer.len() - written);
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())

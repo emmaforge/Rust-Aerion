@@ -53,6 +53,13 @@ pub struct ServerRouter {
     /// SSRF guard). Set by the table builder that installs the
     /// private-IP block rule.
     private_block: bool,
+    /// Sniff/decision flags precomputed from the table at build
+    /// time. The table inside a router never changes (hot-swap
+    /// replaces the whole router), so per-packet rescans of
+    /// every rule — recursing into rule-sets — were pure waste.
+    uses_domain: bool,
+    sniff_for_ip: bool,
+    sniff_for_domain: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,11 +71,16 @@ pub enum UdpDecision {
 
 impl ServerRouter {
     pub fn new(table: RouteTable, outbounds: BTreeMap<String, SocketAddr>) -> Self {
+        let uses_domain = table.rules.iter().any(|rule| rule.uses_domain());
+        let any_protocols = table.rules.iter().any(|rule| !rule.protocols.is_empty());
         Self {
             table,
             outbounds,
             sniff_timeout: DEFAULT_SNIFF_TIMEOUT,
             private_block: false,
+            uses_domain,
+            sniff_for_ip: any_protocols || uses_domain,
+            sniff_for_domain: any_protocols,
         }
     }
 
@@ -125,11 +137,20 @@ impl ServerRouter {
         network: RouteNetwork,
         context: &RouteContext,
     ) -> Result<RouteDecision> {
-        self.table.try_decide_with_context(target, network, context)
+        // Validate before deciding, exactly as `check_udp` does:
+        // an invalid domain must never reach rule matching (where
+        // a suffix/keyword rule could route it to a proxy outbound
+        // that resolves it under different rules) or sniffing.
+        target.validate()?;
+        self.table
+            .try_decide_with_flags(target, network, context, self.uses_domain)
     }
 
     pub fn needs_sniff(&self, target: &ProxyTarget) -> bool {
-        self.table.needs_sniff(target)
+        match target {
+            ProxyTarget::Ip(_) => self.sniff_for_ip,
+            ProxyTarget::Domain(..) => self.sniff_for_domain,
+        }
     }
 
     /// Dial a TCP destination, sniffing the client's first payload
@@ -147,6 +168,7 @@ impl ServerRouter {
     where
         S: AsyncRead + Unpin,
     {
+        target.validate()?;
         let mut context = RouteContext {
             source,
             ..RouteContext::default()
@@ -158,12 +180,24 @@ impl ServerRouter {
         let decision = self.decide(target, RouteNetwork::Tcp, &context)?;
         let mut remote = self.dial_decision(&decision, target).await?;
         if !peeked.is_empty() {
-            remote
-                .write_all(&peeked)
-                .await
-                .context("write sniffed prefix to destination")?;
-            if let Some(session) = session {
-                session.record_upload(peeked.len()).await?;
+            // Charge BEFORE writing (quota/limiter gate): a
+            // quota-exhausted session must not get the sniffed
+            // prefix delivered for free. `write_counted` refunds
+            // exactly the unwritten remainder on failure or
+            // cancellation, mirroring the relay pump semantics.
+            match session {
+                Some(session) => {
+                    session.record_upload(peeked.len()).await?;
+                    crate::relay::write_counted(&mut remote, &peeked, session, true)
+                        .await
+                        .context("write sniffed prefix to destination")?;
+                }
+                None => {
+                    remote
+                        .write_all(&peeked)
+                        .await
+                        .context("write sniffed prefix to destination")?;
+                }
             }
         }
         Ok(remote)
@@ -191,6 +225,22 @@ impl ServerRouter {
         decision: &RouteDecision,
         target: &ProxyTarget,
     ) -> Result<BoxedStream> {
+        target.validate()?;
+        // Defense in depth: the private block is normally a route
+        // rule evaluated first, but if that rule is missing or
+        // ordered after a proxy/direct rule, an IP-literal target
+        // in the block ranges must still never be dialled (directly
+        // or via an outbound, whose exit would resolve it against
+        // its own localhost/private network).
+        if self.private_block
+            && let ProxyTarget::Ip(addr) = target
+            && self.resolved_ip_blocked(*addr)
+        {
+            bail!(
+                "routing rule blocks {} (private address)",
+                target_name(target)
+            );
+        }
         match decision {
             RouteDecision::Direct => {
                 if self.private_block {
@@ -236,6 +286,20 @@ impl ServerRouter {
                 bail!("routing rule blocks {}", target_name(target))
             }
             RouteDecision::Proxy(tag) => {
+                // Private-IP boundary: IP-literal targets in the
+                // block ranges were refused above for every
+                // decision (direct AND proxy). A *domain* routed
+                // to a proxy outbound is deliberately NOT resolved
+                // locally: resolution happens at the outbound's
+                // egress, which the operator configured and trusts
+                // (chain-proxy semantics — local resolution would
+                // both leak the name to local DNS and break exits
+                // whose view of the name differs). The egress is
+                // therefore responsible for its own private-space
+                // policy for names it resolves; direct domains, by
+                // contrast, are resolved and checked here. No
+                // config flag changes this split: `private_block`
+                // governs literal + direct-resolved addresses only.
                 let upstream = self
                     .outbounds
                     .get(tag)
@@ -293,6 +357,16 @@ impl ServerRouter {
         source: Option<SocketAddr>,
         payload: &[u8],
     ) -> Result<UdpDecision> {
+        target.validate()?;
+        // Same defense in depth as `dial_decision`: an IP-literal
+        // target in the private block ranges is dropped even if
+        // the block rule is missing/misordered in the table.
+        if self.private_block
+            && let ProxyTarget::Ip(addr) = target
+            && self.resolved_ip_blocked(*addr)
+        {
+            return Ok(UdpDecision::Block);
+        }
         // Per-packet gate: sniffing (DHT scans, DNS label parsing)
         // only runs when a rule can actually read the result.
         let sniffed = if self.needs_sniff(target) {
@@ -471,6 +545,45 @@ pub struct UdpProxyRelay {
     control: Mutex<tokio::net::TcpStream>,
     udp: UdpSocket,
     bind: SocketAddr,
+    /// Set when the reply pump evicts this relay (association
+    /// dead); decision-cache entries holding it must not reuse it.
+    dead: std::sync::atomic::AtomicBool,
+}
+
+/// Receive one datagram, borrowing a pooled buffer only once a
+/// packet is actually queued. On Linux the receiver parks on
+/// readiness holding no buffer at all and peeks the datagram
+/// length (MSG_PEEK|MSG_TRUNC) to borrow a right-sized buffer;
+/// elsewhere it parks in `recv_from` on a pooled 64 KiB buffer
+/// (still no per-session allocation, and the pool cap bounds
+/// retention). Idle UDP sessions therefore hold ~0 receive
+/// memory on Linux instead of 64 KiB each.
+async fn recv_datagram(socket: &UdpSocket) -> Result<(crate::relay::UdpBuffer, usize, SocketAddr)> {
+    if socket_protect::UDP_PEEK_LEN_SUPPORTED {
+        loop {
+            socket.readable().await.context("wait for UDP datagram")?;
+            let size = match socket_protect::peek_udp_datagram_len(socket) {
+                Ok(Some(len)) => len.clamp(1, u16::MAX as usize + 512),
+                // Spurious readiness: fall through with a full
+                // buffer; try_recv_from clears readiness on
+                // WouldBlock so the next readable() really parks.
+                Ok(None) => u16::MAX as usize + 512,
+                Err(error) => return Err(error).context("peek UDP datagram"),
+            };
+            let mut buffer = crate::relay::UdpBuffer::acquire(size);
+            match socket.try_recv_from(&mut buffer) {
+                Ok((read, source)) => return Ok((buffer, read, source)),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Err(error).context("receive UDP datagram"),
+            }
+        }
+    }
+    let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
+    let (read, source) = socket
+        .recv_from(&mut buffer)
+        .await
+        .context("receive UDP datagram")?;
+    Ok((buffer, read, source))
 }
 
 impl UdpProxyRelay {
@@ -482,6 +595,7 @@ impl UdpProxyRelay {
             control: Mutex::new(association.control),
             udp: association.udp,
             bind: association.bind,
+            dead: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -500,11 +614,8 @@ impl UdpProxyRelay {
 
     /// Receive one reply packet with its source target.
     pub async fn recv(&self) -> Result<(ProxyTarget, Vec<u8>)> {
-        let mut buffer = vec![0u8; u16::MAX as usize + 512];
         loop {
-            let (read, _peer) = self
-                .udp
-                .recv_from(&mut buffer)
+            let (buffer, read, _peer) = recv_datagram(&self.udp)
                 .await
                 .context("receive UDP reply via outbound")?;
             match crate::uot::parse_socks_udp_packet(&buffer[..read]) {
@@ -551,16 +662,53 @@ pub struct RoutedUdpSocket {
     /// destinations are not re-resolved per packet (the mux UDP
     /// handler cached this before; keep the behavior centrally).
     resolve_cache: StdMutex<HashMap<String, (SocketAddr, std::time::Instant)>>,
-    /// Reused 64 KiB receive scratch (recv_tagged is serialised
-    /// by the replies lock): was a fresh zero-filled allocation
-    /// per reply packet.
-    recv_buffer: Mutex<Vec<u8>>,
+    /// Last routing decision for this session's (target, source)
+    /// when the decision cannot depend on packet payload (no
+    /// sniffing rules apply). A UDP association overwhelmingly
+    /// sends to one destination; without this every packet
+    /// re-walked the rule table, re-hashed the resolve-cache key
+    /// (a fresh `format!` allocation) and re-locked the proxy
+    /// map. Keyed by router identity so a hot-swapped table is
+    /// never served stale, and expired on the resolve TTL so a
+    /// cached direct address ages exactly like the resolve
+    /// cache it came from. Sniff-dependent decisions (BT/DNS
+    /// payload rules) are never cached.
+    decision_cache: StdMutex<Option<CachedDecision>>,
+}
+
+#[derive(Clone)]
+enum Prepared {
+    Direct(SocketAddr),
+    Proxy(Arc<UdpProxyRelay>),
+    Blocked,
+}
+
+struct CachedDecision {
+    router: Option<Arc<ServerRouter>>,
+    target: ProxyTarget,
+    source: Option<SocketAddr>,
+    prepared: Prepared,
+    at: std::time::Instant,
 }
 
 const UDP_RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
 const UDP_RESOLVE_CACHE_MAX: usize = 64;
 
 const UDP_REPLY_QUEUE: usize = 128;
+
+/// Insert a reply pump, pruning finished handles first so a
+/// long-lived association that re-associates many times
+/// (outbound restarts) does not accumulate dead JoinHandles.
+fn insert_pump(
+    pumps: &StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    pump: tokio::task::JoinHandle<()>,
+) {
+    let mut pumps = pumps
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pumps.retain(|pump| !pump.is_finished());
+    pumps.push(pump);
+}
 
 impl RoutedUdpSocket {
     pub fn new(direct: Arc<UdpSocket>) -> Self {
@@ -572,7 +720,7 @@ impl RoutedUdpSocket {
             replies: Mutex::new(replies),
             pumps: StdMutex::new(Vec::new()),
             resolve_cache: StdMutex::new(HashMap::new()),
-            recv_buffer: Mutex::new(vec![0u8; u16::MAX as usize]),
+            decision_cache: StdMutex::new(None),
         }
     }
 
@@ -608,6 +756,7 @@ impl RoutedUdpSocket {
             // after the outbound client restarts.
             let evict = |proxies: Arc<Mutex<HashMap<SocketAddr, Arc<UdpProxyRelay>>>>,
                          relay: Arc<UdpProxyRelay>| async move {
+                relay.dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 let mut proxies = proxies.lock().await;
                 if proxies
                     .get(&upstream)
@@ -643,10 +792,7 @@ impl RoutedUdpSocket {
                 }
             }
         });
-        self.pumps
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(pump);
+        insert_pump(&self.pumps, pump);
         Ok(relay)
     }
 
@@ -690,14 +836,42 @@ impl RoutedUdpSocket {
         target: &ProxyTarget,
         payload: &[u8],
     ) -> Result<bool> {
-        enum Prepared {
-            Direct(SocketAddr),
-            Proxy(Arc<UdpProxyRelay>),
-            Blocked,
+        let router = session.server_router();
+        let source = session.source();
+        // Payload-independent decisions are cacheable per session;
+        // sniff-dependent ones must see every packet.
+        let cacheable = router
+            .as_ref()
+            .is_none_or(|router| !router.needs_sniff(target));
+        if cacheable {
+            // Clone the decision out and release the lock before
+            // any await (std MutexGuard is not Send).
+            let hit = {
+                let cache = self
+                    .decision_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.as_ref().and_then(|cached| {
+                    (cached.target == *target
+                        && cached.source == source
+                        && cached.at.elapsed() < UDP_RESOLVE_CACHE_TTL
+                        && match (&cached.router, &router) {
+                            (None, None) => true,
+                            (Some(cached), Some(current)) => Arc::ptr_eq(cached, current),
+                            _ => false,
+                        }
+                        && !matches!(&cached.prepared, Prepared::Proxy(relay)
+                            if relay.dead.load(std::sync::atomic::Ordering::Relaxed)))
+                    .then(|| cached.prepared.clone())
+                })
+            };
+            if let Some(prepared) = hit {
+                return self.send_prepared(session, target, payload, prepared).await;
+            }
         }
-        let prepared = match session.server_router() {
+        let prepared = match &router {
             None => Prepared::Direct(self.resolve_direct(target).await?),
-            Some(router) => match router.check_udp(target, session.source(), payload) {
+            Some(router) => match router.check_udp(target, source, payload) {
                 Ok(UdpDecision::Direct) => {
                     let addr = self.resolve_direct(target).await?;
                     if router.resolved_ip_blocked(addr) {
@@ -730,6 +904,28 @@ impl RoutedUdpSocket {
                 }
             },
         };
+        if cacheable {
+            *self
+                .decision_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CachedDecision {
+                router,
+                target: target.clone(),
+                source,
+                prepared: prepared.clone(),
+                at: std::time::Instant::now(),
+            });
+        }
+        self.send_prepared(session, target, payload, prepared).await
+    }
+
+    async fn send_prepared(
+        &self,
+        session: &CoreSession,
+        target: &ProxyTarget,
+        payload: &[u8],
+        prepared: Prepared,
+    ) -> Result<bool> {
         if matches!(prepared, Prepared::Blocked) {
             return Ok(false);
         }
@@ -772,10 +968,15 @@ impl RoutedUdpSocket {
     /// address, for handlers that filter replies by destination).
     pub async fn recv_tagged(&self) -> Result<(ProxyTarget, Vec<u8>, bool)> {
         let mut replies = self.replies.lock().await;
-        let mut buffer = self.recv_buffer.lock().await;
+        // Biased, direct first: the direct future is only polled
+        // (and can only consume a packet) when it is the branch
+        // that completes; if a proxy reply wins, the direct
+        // future was still parked on readiness and dropping it
+        // loses nothing.
         tokio::select! {
-            received = self.direct.recv_from(&mut buffer) => {
-                let (read, source) = received.context("receive UDP response")?;
+            biased;
+            received = recv_datagram(&self.direct) => {
+                let (buffer, read, source) = received.context("receive UDP response")?;
                 // Dual-stack sockets report IPv4 peers in mapped
                 // form ([::ffff:127.0.0.1]); canonicalize so source
                 // filtering and reply encoding see the IPv4 form
@@ -793,9 +994,7 @@ impl RoutedUdpSocket {
                     // arrive. Park on the direct socket instead of
                     // busy-looping on the closed channel.
                     None => {
-                        let (read, source) = self
-                            .direct
-                            .recv_from(&mut buffer)
+                        let (buffer, read, source) = recv_datagram(&self.direct)
                             .await
                             .context("receive UDP response")?;
                         Ok((
@@ -827,30 +1026,7 @@ impl RoutedUdpSocket {
     ) -> Result<(ProxyTarget, Vec<u8>)> {
         loop {
             let (source, payload) = self.recv().await?;
-            let accepted = match (expected, &source) {
-                (ProxyTarget::Ip(want), ProxyTarget::Ip(got)) => {
-                    canonicalize_socket_addr(*want) == canonicalize_socket_addr(*got)
-                }
-                (ProxyTarget::Ip(_), ProxyTarget::Domain(..)) => false,
-                (ProxyTarget::Domain(host, port), ProxyTarget::Ip(got)) => {
-                    // Direct reply: must come from the address we
-                    // resolved the domain to (when the send path
-                    // cached it); without a cache entry there is
-                    // nothing to compare against.
-                    let cache = self
-                        .resolve_cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    match cache.get(&format!("{host}:{port}")) {
-                        Some((addr, _)) => {
-                            canonicalize_socket_addr(*addr) == canonicalize_socket_addr(*got)
-                        }
-                        None => true,
-                    }
-                }
-                (ProxyTarget::Domain(..), ProxyTarget::Domain(..)) => source == *expected,
-            };
-            if accepted {
+            if self.source_matches_expected(expected, &source) {
                 return Ok((source, payload));
             }
             tracing::debug!(
@@ -858,6 +1034,59 @@ impl RoutedUdpSocket {
                 target_name(&source),
                 target_name(expected)
             );
+        }
+    }
+
+    /// Whether a reply source is acceptable for a destination
+    /// this socket sent to (see `recv_from_expected` for the
+    /// rules). Multi-destination associations (Naive UOT) check
+    /// the source against every destination they contacted
+    /// instead of accepting unsolicited packets from anyone who
+    /// learns the ephemeral port.
+    pub(crate) fn source_matches_expected(
+        &self,
+        expected: &ProxyTarget,
+        source: &ProxyTarget,
+    ) -> bool {
+        match (expected, source) {
+            (ProxyTarget::Ip(want), ProxyTarget::Ip(got)) => {
+                canonicalize_socket_addr(*want) == canonicalize_socket_addr(*got)
+            }
+            (ProxyTarget::Ip(_), ProxyTarget::Domain(..)) => false,
+            (ProxyTarget::Domain(host, port), ProxyTarget::Ip(got)) => {
+                // Direct reply: must come from the address we
+                // resolved the domain to (when the send path
+                // cached it); without a cache entry there is
+                // nothing to compare against.
+                // Decision cache first (no key allocation);
+                // resolve cache as the fallback for
+                // sniff-dependent sessions.
+                let decided = {
+                    let cache = self
+                        .decision_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match cache.as_ref() {
+                        Some(cached) if cached.target == *expected => match cached.prepared {
+                            Prepared::Direct(addr) => Some(addr),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                };
+                let resolved = decided.or_else(|| {
+                    self.resolve_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&format!("{host}:{port}"))
+                        .map(|(addr, _)| *addr)
+                });
+                match resolved {
+                    Some(addr) => canonicalize_socket_addr(addr) == canonicalize_socket_addr(*got),
+                    None => true,
+                }
+            }
+            (ProxyTarget::Domain(..), ProxyTarget::Domain(..)) => *source == *expected,
         }
     }
 }

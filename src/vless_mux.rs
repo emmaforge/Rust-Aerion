@@ -433,7 +433,11 @@ where
             return Ok(());
         }
         session.record_download(read).await?;
-        write_data_frame(&writer, session_id, None, &buffer[..read]).await?;
+        let written = write_data_frame(&writer, session_id, None, &buffer[..read]).await;
+        if written.is_err() {
+            session.unrecord_download(read);
+        }
+        written?;
     }
 }
 
@@ -449,7 +453,7 @@ where
     loop {
         let (source, payload) = socket.recv().await.context("receive mux UDP")?;
         session.record_download(payload.len()).await?;
-        write_data_frame(
+        let written = write_data_frame(
             &writer,
             session_id,
             Some(&FrameTarget {
@@ -458,7 +462,11 @@ where
             }),
             &payload,
         )
-        .await?;
+        .await;
+        if written.is_err() {
+            session.unrecord_download(payload.len());
+        }
+        written?;
     }
 }
 

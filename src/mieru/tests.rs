@@ -302,16 +302,16 @@ async fn packet_output_flushes_the_latest_delayed_ack_before_closing() -> Result
         1400,
         None,
     ))));
-    let (commands, output) = mpsc::unbounded_channel();
+    let (commands, output) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
     let receive_flow = ReceiveFlow::new(1400);
     for un_ack_seq in 1..=3 {
         receive_flow.un_ack_seq.store(un_ack_seq, Ordering::Relaxed);
-        commands.send(SessionCommand::SendAck {
+        commands.try_send(SessionCommand::SendAck {
             protocol: ACK_SERVER_TO_CLIENT,
             immediate: false,
         })?;
     }
-    commands.send(SessionCommand::Close)?;
+    commands.try_send(SessionCommand::Close)?;
     let task = tokio::spawn(run_mieru_session_output(
         1,
         false,
@@ -322,6 +322,7 @@ async fn packet_output_flushes_the_latest_delayed_ack_before_closing() -> Result
         1400,
         receive_flow,
         Arc::new(Mutex::new(HashMap::new())),
+        None,
         None,
     ));
     let mut cipher = MieruCipher::new(key, false, "ack-test".into(), None);
@@ -396,7 +397,7 @@ async fn cached_packet_cipher_preserves_authentication_hint_rotation_and_replay_
 #[tokio::test]
 async fn packet_receive_window_drops_future_packets_and_recovers_without_closing() -> Result<()> {
     let (inbound, mut received) = mpsc::unbounded_channel();
-    let (outbound, mut commands) = mpsc::unbounded_channel();
+    let (outbound, mut commands) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
     let entry = MieruSessionEntry {
         inbound,
@@ -412,6 +413,7 @@ async fn packet_receive_window_drops_future_packets_and_recovers_without_closing
             1400,
             None,
         )))),
+        owner: None,
     };
     let initial_window = entry.flow.window.load(Ordering::Relaxed);
     let sessions = Arc::new(Mutex::new(HashMap::from([(1, entry.clone())])));
@@ -550,7 +552,7 @@ async fn receive_budget_bounds_tcp_and_keeps_room_for_missing_udp_head() -> Resu
 #[tokio::test]
 async fn session_write_applies_backpressure_without_blocking_control() -> Result<()> {
     let (_, inbound) = mpsc::unbounded_channel();
-    let (outbound, mut commands) = mpsc::unbounded_channel();
+    let (outbound, mut commands) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
     let mut session = MieruSession::new(inbound, outbound.clone());
     for _ in 0..8 {
         session.write_all(&vec![0; MAX_PDU]).await?;
@@ -560,7 +562,7 @@ async fn session_write_applies_backpressure_without_blocking_control() -> Result
             .await
             .is_err()
     );
-    outbound.send(SessionCommand::SendAck {
+    outbound.try_send(SessionCommand::SendAck {
         protocol: ACK_CLIENT_TO_SERVER,
         immediate: false,
     })?;
@@ -618,4 +620,244 @@ async fn idle_tcp_underlay_closes_after_last_session() -> Result<()> {
     }
     server_task.abort();
     bail!("Mieru TCP underlay stayed alive after last session");
+}
+
+#[tokio::test]
+async fn udp_session_segments_are_bound_to_the_authenticated_owner() -> Result<()> {
+    // Regression: sessions were routed by 32-bit ID alone, so any
+    // authenticated user could inject into, ACK-manipulate, close, or
+    // (via writer rebinding) redirect another user's UDP session.
+    let alice = MieruUser::password("alice", "alice-password").into_secret();
+    let bob = MieruUser::password("bob", "bob-password").into_secret();
+    // Same username, different credential: still not the owner.
+    let impostor = MieruUser::password("alice", "other-password").into_secret();
+    let core = ProxyCore::new(vec![
+        CoreUser::password("alice", "alice-password"),
+        CoreUser::password("bob", "bob-password"),
+    ])?;
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    // No destination: any attempted response fails deterministically, so a
+    // cross-user close returning Ok proves no response was even attempted.
+    let writer = Arc::new(Mutex::new(MieruAnyWriter::Packet(MieruPacketWriter::new(
+        socket,
+        None,
+        Vec::new(),
+        MieruCipher::new([3; KEY_LEN], false, "alice".to_string(), None),
+        1400,
+        None,
+    ))));
+    let (inbound, mut received) = mpsc::unbounded_channel();
+    let (outbound, mut commands) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
+    let entry = MieruSessionEntry {
+        inbound,
+        outbound,
+        ordered: true,
+        recv: Arc::new(Mutex::new(MieruReceiveState::default())),
+        flow: ReceiveFlow::new(1400),
+        writer: writer.clone(),
+        owner: Some(alice.owner_key()),
+    };
+    let sessions = Arc::new(Mutex::new(HashMap::from([(42, entry)])));
+    let peer: SocketAddr = "127.0.0.1:40000".parse()?;
+    let session_segment = |protocol, payload: &[u8]| MieruSegment {
+        metadata: MieruMetadata::Session(MieruSessionMetadata {
+            protocol,
+            session_id: 42,
+            seq: 0,
+            status_code: STATUS_OK,
+            payload_len: payload.len() as u16,
+            suffix_len: 0,
+        }),
+        payload: payload.to_vec(),
+    };
+    let data_segment = |protocol, payload: &[u8]| MieruSegment {
+        metadata: MieruMetadata::DataAck(MieruDataAckMetadata {
+            protocol,
+            session_id: 42,
+            seq: 0,
+            un_ack_seq: 999,
+            window_size: 0,
+            fragment: 0,
+            prefix_len: 0,
+            payload_len: payload.len() as u16,
+            suffix_len: 0,
+        }),
+        payload: payload.to_vec(),
+    };
+    // Redirect gate: only the owner may obtain (and rebind) the writer.
+    assert!(owned_session_writer(&sessions, 42, &bob).await.is_none());
+    assert!(
+        owned_session_writer(&sessions, 42, &impostor)
+            .await
+            .is_none()
+    );
+    assert!(Arc::ptr_eq(
+        &owned_session_writer(&sessions, 42, &alice)
+            .await
+            .context("owner writer")?,
+        &writer
+    ));
+    for attacker in [&bob, &impostor] {
+        for segment in [
+            data_segment(DATA_CLIENT_TO_SERVER, b"evil"),
+            data_segment(ACK_CLIENT_TO_SERVER, b""),
+            session_segment(OPEN_SESSION_REQUEST, b"evil"),
+            session_segment(CLOSE_SESSION_REQUEST, b""),
+            session_segment(CLOSE_SESSION_RESPONSE, b""),
+        ] {
+            handle_server_segment(
+                segment,
+                writer.clone(),
+                sessions.clone(),
+                core.clone(),
+                attacker.clone(),
+                1400,
+                true,
+                peer,
+                None,
+                None,
+            )
+            .await?;
+        }
+    }
+    assert!(received.try_recv().is_err(), "cross-user payload injected");
+    assert!(commands.try_recv().is_err(), "cross-user ACK/close acted");
+    assert!(
+        sessions.lock().await.contains_key(&42),
+        "cross-user close removed the session"
+    );
+    // The owner still works: data is delivered and close removes + replies.
+    handle_server_segment(
+        data_segment(DATA_CLIENT_TO_SERVER, b"good"),
+        writer.clone(),
+        sessions.clone(),
+        core.clone(),
+        alice.clone(),
+        1400,
+        true,
+        peer,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        received.recv().await.context("owner payload")?.payload,
+        b"good"
+    );
+    // Owner close attempts a response (fails here: writer has no
+    // destination), unlike the silently dropped cross-user close above.
+    let error = handle_server_segment(
+        session_segment(CLOSE_SESSION_REQUEST, b""),
+        writer.clone(),
+        sessions.clone(),
+        core.clone(),
+        alice.clone(),
+        1400,
+        true,
+        peer,
+        None,
+        None,
+    )
+    .await
+    .expect_err("owner close must attempt a response");
+    assert!(error.to_string().contains("no destination"), "{error:#}");
+    handle_server_segment(
+        session_segment(CLOSE_SESSION_RESPONSE, b""),
+        writer.clone(),
+        sessions.clone(),
+        core.clone(),
+        alice.clone(),
+        1400,
+        true,
+        peer,
+        None,
+        None,
+    )
+    .await?;
+    assert!(!sessions.lock().await.contains_key(&42));
+    // A stale close from another owner must not evict a successor session.
+    let (inbound, _received) = mpsc::unbounded_channel();
+    let (outbound, _commands) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
+    sessions.lock().await.insert(
+        42,
+        MieruSessionEntry {
+            inbound,
+            outbound,
+            ordered: true,
+            recv: Arc::new(Mutex::new(MieruReceiveState::default())),
+            flow: ReceiveFlow::new(1400),
+            writer,
+            owner: Some(alice.owner_key()),
+        },
+    );
+    close_owned_mieru_session_entry(&sessions, 42, Some(&bob.owner_key())).await;
+    assert!(sessions.lock().await.contains_key(&42));
+    close_owned_mieru_session_entry(&sessions, 42, Some(&alice.owner_key())).await;
+    assert!(!sessions.lock().await.contains_key(&42));
+    Ok(())
+}
+
+#[test]
+fn ack_commands_drop_when_outbound_queue_deep_but_close_still_fits() {
+    let (tx, rx) = mpsc::channel::<SessionCommand>(SESSION_OUTBOUND_QUEUE);
+    for _ in 0..1000 {
+        try_send_ack_command(
+            &tx,
+            SessionCommand::PeerAck {
+                un_ack_seq: 1,
+                window_size: 1,
+            },
+        );
+    }
+    // Acks stop at the depth cap instead of filling the queue,
+    // leaving room for Data (semaphore-capped at 8) and Close.
+    assert_eq!(rx.len(), SESSION_OUTBOUND_ACK_DEPTH);
+    assert!(tx.try_send(SessionCommand::Close).is_ok());
+    assert_eq!(rx.len(), SESSION_OUTBOUND_ACK_DEPTH + 1);
+}
+
+#[tokio::test]
+async fn session_write_backpressures_on_full_outbound_queue() {
+    use std::task::{Context as TaskContext, Poll};
+    let (_inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<SessionCommand>(1);
+    // Fill the single slot so the next Data write must wait.
+    outbound_tx.try_send(SessionCommand::Close).unwrap();
+    let mut session = MieruSession::new(inbound_rx, outbound_tx);
+    let waker = std::task::Waker::noop();
+    let mut cx = TaskContext::from_waker(waker);
+    assert!(matches!(
+        std::pin::Pin::new(&mut session).poll_write(&mut cx, b"hello"),
+        Poll::Pending
+    ));
+    // Drain the filler; the same write now completes and the
+    // Data command is queued, not dropped or errored.
+    assert!(matches!(
+        outbound_rx.recv().await,
+        Some(SessionCommand::Close)
+    ));
+    // The reservation future was registered with the noop waker;
+    // poll again to let it observe the freed slot.
+    let mut written = None;
+    for _ in 0..10 {
+        if let Poll::Ready(result) = std::pin::Pin::new(&mut session).poll_write(&mut cx, b"hello")
+        {
+            written = Some(result.unwrap());
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(written, Some(5));
+    assert!(matches!(
+        outbound_rx.recv().await,
+        Some(SessionCommand::Data(payload, _)) if payload == b"hello"
+    ));
+}
+
+#[test]
+fn mieru_session_table_cap_boundary() {
+    assert!(!mieru_session_table_full(0));
+    assert!(!mieru_session_table_full(MAX_MIERU_SESSIONS - 1));
+    assert!(mieru_session_table_full(MAX_MIERU_SESSIONS));
+    assert!(mieru_session_table_full(MAX_MIERU_SESSIONS + 1));
 }

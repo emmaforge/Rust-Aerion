@@ -2,6 +2,7 @@ use crate::tcp_http_header::TcpHttpHeaderOptions;
 use crate::{tcp_http_header, vless_h2, vless_http, vless_websocket, vless_xhttp};
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -444,6 +445,24 @@ where
 pub async fn serve_server_transport<S, F, Fut>(
     stream: S,
     transport: &VlessTransportConfig,
+    handler: F,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnMut(BoxedTransportStream) -> Fut,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    serve_server_transport_from(stream, transport, None, handler).await
+}
+
+/// Like `serve_server_transport`, with the client's source
+/// address. XHTTP uses it to bind a session to the source IP of
+/// its first leg and to bound pre-auth sessions per source;
+/// callers that know the peer should prefer this form.
+pub async fn serve_server_transport_from<S, F, Fut>(
+    stream: S,
+    transport: &VlessTransportConfig,
+    peer: Option<SocketAddr>,
     mut handler: F,
 ) -> Result<()>
 where
@@ -458,7 +477,7 @@ where
         return vless_h2::serve(stream, transport, |stream| handler(Box::new(stream))).await;
     }
     if matches!(transport.kind, VlessTransportKind::Xhttp) {
-        return vless_xhttp::serve(stream, transport, handler).await;
+        return vless_xhttp::serve(stream, transport, peer, handler).await;
     }
     handler(apply_server_transport(stream, transport).await?).await
 }
@@ -483,12 +502,24 @@ where
         }
         VlessTransportKind::HttpUpgrade => {
             let mut stream = stream;
-            vless_http::server_upgrade(&mut stream, transport).await?;
+            // Bounded upgrade-head read: a slow-loris peer must
+            // not pin the connection before authentication.
+            tokio::time::timeout(
+                crate::io_util::HANDSHAKE_TIMEOUT,
+                vless_http::server_upgrade(&mut stream, transport),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("HTTPUpgrade handshake timed out"))??;
             Ok(Box::new(stream))
         }
-        VlessTransportKind::WebSocket => {
-            Ok(Box::new(vless_websocket::server(stream, transport).await?))
-        }
+        VlessTransportKind::WebSocket => Ok(Box::new(
+            tokio::time::timeout(
+                crate::io_util::HANDSHAKE_TIMEOUT,
+                vless_websocket::server(stream, transport),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("WebSocket handshake timed out"))??,
+        )),
         VlessTransportKind::Http2 | VlessTransportKind::Grpc => {
             bail!("HTTP/2 transports require the connection dispatcher")
         }

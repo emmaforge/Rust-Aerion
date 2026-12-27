@@ -30,6 +30,11 @@ const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x02;
 const ATYP_IPV6: u8 = 0x03;
 const FLOW_XTLS_RPRX_VISION: &str = "xtls-rprx-vision";
+/// Idle bound for a server UDP association, consistent with
+/// the Shadowsocks/Hysteria2 UDP session timeouts. Without it
+/// an idle association (or one whose target never replies)
+/// pins its socket and admission permit indefinitely.
+const VLESS_UDP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct VlessClientConfig {
@@ -252,6 +257,9 @@ pub async fn run_vless_server_with_core(config: VlessServerConfig, core: ProxyCo
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept VLESS client")?;
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         let acceptor = acceptor.clone();
         let reality = reality.clone();
         let core = core.clone();
@@ -259,6 +267,7 @@ pub async fn run_vless_server_with_core(config: VlessServerConfig, core: ProxyCo
         let transport = transport.clone();
         let encryption = encryption.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             if let Err(error) = handle_vless_client(
                 stream, acceptor, reality, core, flow, transport, encryption, multiplex, peer,
             )
@@ -297,7 +306,7 @@ async fn handle_vless_socks_with_core(
                     }
                 };
                 socks::write_reply(&mut stream, socks::REPLY_SUCCEEDED).await?;
-                tracing::info!("VLESS multiplex proxying {}", target_name(&target));
+                tracing::debug!("VLESS multiplex proxying {}", target_name(&target));
                 return relay_bidirectional_counted(&mut stream, &mut server, session, "VLESS mux")
                     .await;
             }
@@ -336,7 +345,7 @@ async fn handle_vless_socks_with_core(
                     .await;
             }
             socks::write_reply(&mut stream, socks::REPLY_SUCCEEDED).await?;
-            tracing::info!("VLESS proxying {}", target_name(&target));
+            tracing::debug!("VLESS proxying {}", target_name(&target));
             if is_vision_flow(&config.flow) {
                 relay_vision_client_counted(
                     stream,
@@ -389,7 +398,7 @@ async fn handle_vless_udp_associate_counted(
         let session = session.clone();
         let pool = pool.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, peer) = udp
                     .recv_from(&mut buffer)
@@ -490,7 +499,7 @@ async fn handle_vless_xudp_associate_counted(
         let peer = peer.clone();
         let session = session.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, next_peer) = udp
                     .recv_from(&mut buffer)
@@ -718,10 +727,13 @@ async fn handle_vless_client(
         if let Some(vision) = vision_tls.clone() {
             match acceptor {
                 ServerTlsAcceptor::Rustls(acceptor) => {
-                    let stream = acceptor
-                        .accept(RecordIo::new(stream))
-                        .await
-                        .context("accept Vision TLS")?;
+                    let stream = tokio::time::timeout(
+                        crate::io_util::HANDSHAKE_TIMEOUT,
+                        acceptor.accept(RecordIo::new(stream)),
+                    )
+                    .await
+                    .context("accept Vision TLS timed out")?
+                    .context("accept Vision TLS")?;
                     Box::new(VisionTlsStream::new(stream, vision))
                 }
                 #[cfg(feature = "server-ech")]
@@ -730,12 +742,17 @@ async fn handle_vless_client(
                 }
             }
         } else {
-            Box::new(acceptor.accept(stream).await.context("accept VLESS TLS")?)
+            Box::new(
+                tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                    .await
+                    .context("accept VLESS TLS timed out")?
+                    .context("accept VLESS TLS")?,
+            )
         }
     } else {
         Box::new(stream)
     };
-    vless_transport::serve_server_transport(stream, &transport, |stream| {
+    vless_transport::serve_server_transport_from(stream, &transport, Some(peer), |stream| {
         handle_vless_stream(
             stream,
             core.clone(),
@@ -767,8 +784,18 @@ async fn handle_vless_stream(
         ),
         None => stream,
     };
-    let users = vless_users_from_core(&core)?;
-    let request = read_vless_request(&mut stream).await?;
+    // Precomputed UUID table (Arc clone), rebuilt only when
+    // the user set changes — not re-parsed per connection.
+    let users = core.uuid_credentials()?;
+    // Bounded like every other server handshake: a client that
+    // stalls before/inside the request header must not pin the
+    // connection (and its admission permit) indefinitely.
+    let request = tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        read_vless_request(&mut stream),
+    )
+    .await
+    .context("read VLESS request timed out")??;
     let credential = lookup_vless_user(&users, &request.user)
         .ok_or_else(|| anyhow::anyhow!("VLESS authentication failed"))?;
     validate_flow(&request, &allowed_flow)?;
@@ -796,7 +823,7 @@ async fn handle_vless_stream(
                     .await?
             };
             write_vless_response_header(&mut stream).await?;
-            tracing::info!("VLESS opened {}", target_name(&request.target));
+            tracing::debug!("VLESS opened {}", target_name(&request.target));
             if is_vision_flow(&request.flow) {
                 relay_vision_server_counted(
                     stream,
@@ -848,8 +875,7 @@ where
                 return Ok::<(), anyhow::Error>(());
             }
             uplink_session.record_upload(read).await?;
-            remote_writer
-                .write_all(&buffer[..read])
+            crate::relay::write_counted(&mut remote_writer, &buffer[..read], &uplink_session, true)
                 .await
                 .context("write VLESS Vision uplink")?;
         }
@@ -870,20 +896,46 @@ where
                 }
                 return Ok::<(), anyhow::Error>(());
             }
-            session.record_download(read).await?;
-            if encoder.passthrough() {
-                client_writer
-                    .write_all(&buffer[..read])
-                    .await
-                    .context("write VLESS Vision downlink")?;
+            // Encode before charging so an encode failure does
+            // not bill an undelivered chunk.
+            let encoded = if encoder.passthrough() {
+                None
             } else {
-                let encoded = encoder.encode(&buffer[..read])?;
-                client_writer
-                    .write_all(&encoded)
+                Some(encoder.encode(&buffer[..read])?)
+            };
+            session.record_download(read).await?;
+            // Billing semantics: passthrough bytes are refunded
+            // exactly for the unwritten remainder
+            // (`write_counted`). An encoded Vision frame that
+            // fails part-way is undeliverable as plaintext, so
+            // its whole chunk is refunded (bounded by one
+            // chunk; the connection ends on this error). A
+            // flush failure after a complete write does NOT
+            // refund: the bytes were handed to the transport
+            // and may well have been delivered — refunding them
+            // would make delivered traffic free.
+            match &encoded {
+                None => {
+                    crate::relay::write_counted(
+                        &mut client_writer,
+                        &buffer[..read],
+                        &session,
+                        false,
+                    )
                     .await
                     .context("write VLESS Vision downlink")?;
+                }
+                Some(encoded) => {
+                    if let Err(error) = client_writer.write_all(encoded).await {
+                        session.unrecord_download(read);
+                        return Err(error).context("write VLESS Vision downlink");
+                    }
+                }
             }
-            client_writer.flush().await?;
+            client_writer
+                .flush()
+                .await
+                .context("flush VLESS Vision downlink")?;
             if encoder.direct() && !vision.write_direct() {
                 vision.start_write_direct();
             }
@@ -977,7 +1029,19 @@ async fn relay_vision_client_counted(
     result
 }
 
-async fn relay_vless_udp<S>(mut stream: S, target: ProxyTarget, session: CoreSession) -> Result<()>
+async fn relay_vless_udp<S>(stream: S, target: ProxyTarget, session: CoreSession) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_vless_udp_with_idle_timeout(stream, target, session, VLESS_UDP_IDLE_TIMEOUT).await
+}
+
+async fn relay_vless_udp_with_idle_timeout<S>(
+    mut stream: S,
+    target: ProxyTarget,
+    session: CoreSession,
+    idle_timeout: std::time::Duration,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -988,20 +1052,42 @@ where
         .await
         .context("bind VLESS UDP socket")?;
     // Idle UDP associations must die with the session (user removed
-    // at the panel), not linger until the next packet.
+    // at the panel), not linger until the next packet; they must
+    // also die on their own when idle or when the target never
+    // replies, instead of pinning the socket/permit forever.
+    // Closing on response timeout (rather than reading the next
+    // frame) also avoids attributing a late response to the
+    // next query; the client reopens the association.
     let relay = async {
-        while let Some(payload) = read_vless_udp_frame(&mut stream).await? {
+        loop {
+            let payload =
+                match tokio::time::timeout(idle_timeout, read_vless_udp_frame(&mut stream)).await {
+                    Ok(Ok(Some(payload))) => payload,
+                    Ok(Ok(None)) => return Ok::<(), anyhow::Error>(()),
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => {
+                        tracing::debug!("VLESS UDP association idle; closing");
+                        return Ok(());
+                    }
+                };
             if !udp.send_routed_counted(&session, &target, &payload).await? {
                 continue;
             }
-            let (_source, response) = udp
-                .recv_from_expected(&target)
-                .await
-                .context("receive VLESS UDP response")?;
+            let (_source, response) =
+                match tokio::time::timeout(idle_timeout, udp.recv_from_expected(&target)).await {
+                    Ok(result) => result.context("receive VLESS UDP response")?,
+                    Err(_) => {
+                        tracing::debug!("VLESS UDP response timed out; closing association");
+                        return Ok(());
+                    }
+                };
             session.record_download(response.len()).await?;
-            write_vless_udp_frame(&mut stream, &response).await?;
+            let written = write_vless_udp_frame(&mut stream, &response).await;
+            if written.is_err() {
+                session.unrecord_download(response.len());
+            }
+            written?;
         }
-        Ok::<(), anyhow::Error>(())
     };
     tokio::select! {
         _ = session.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
@@ -1300,22 +1386,17 @@ fn read_length_delimited<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a 
     Ok(&bytes[start..start + len])
 }
 
-fn vless_users_from_core(core: &ProxyCore) -> Result<HashMap<[u8; 16], String>> {
-    let mut map = HashMap::new();
-    for credential in core.known_credentials().iter() {
-        map.insert(parse_uuid(credential)?, credential.clone());
-    }
-    Ok(map)
-}
-
-fn lookup_vless_user(users: &HashMap<[u8; 16], String>, user: &[u8; 16]) -> Option<String> {
-    let mut found = None;
-    for (id, credential) in users {
-        if crate::protocol::constant_time_eq(id, user) {
-            found = Some(credential.clone());
-        }
-    }
-    found
+fn lookup_vless_user(
+    users: &std::collections::HashMap<[u8; 16], Arc<str>>,
+    user: &[u8; 16],
+) -> Option<Arc<str>> {
+    // O(1) map lookup instead of an O(users) constant-time scan
+    // on every unauthenticated connection. The UUID is the
+    // credential itself and auth success/failure is observable
+    // in the response either way, so map-lookup timing reveals
+    // nothing the protocol does not; the map's random hash seed
+    // blocks precomputed collisions. See CredentialIndex.
+    users.get(user).cloned()
 }
 
 async fn read_u8<R>(reader: &mut R) -> Result<u8>

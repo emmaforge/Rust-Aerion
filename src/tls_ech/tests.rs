@@ -64,3 +64,24 @@ fn ensure_server_ech_available_loads_inline_keys() -> Result<()> {
     ensure_server_ech_available(&ech)?;
     Ok(())
 }
+
+#[test]
+fn load_entries_rejects_oversize_and_non_regular_key_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let big = temp.path().join("ech.keys");
+    std::fs::write(&big, vec![0u8; MAX_ECH_KEYS_LEN + 1])?;
+    assert!(tls_ech_from_path(&big).load_entries().is_err());
+    // Directory path: refused by the regular-file check (a FIFO
+    // takes the same path and cannot hang startup).
+    assert!(tls_ech_from_path(temp.path()).load_entries().is_err());
+    // A valid record still loads from disk.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&32u16.to_be_bytes());
+    raw.extend_from_slice(&[0x11; 32]);
+    raw.extend_from_slice(&48u16.to_be_bytes());
+    raw.extend_from_slice(&[0x22; 48]);
+    let ok = temp.path().join("ok.keys");
+    std::fs::write(&ok, &raw)?;
+    assert_eq!(tls_ech_from_path(&ok).load_entries()?.len(), 1);
+    Ok(())
+}

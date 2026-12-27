@@ -654,6 +654,39 @@ impl RecvOffsetAssembler {
     }
 }
 
+/// Bounded depth of each channel's priority queue (client and
+/// server). The queue was unbounded: a peer flooding Ping (each
+/// answered with a Pong) or stream data (each answered with a
+/// StreamAck) behind a stalled writer pinned frames without
+/// limit. 256 small control frames is far above legitimate
+/// burst depth; stream data has its own bounded queue.
+pub const PRIO_QUEUE_FRAMES: usize = 256;
+
+/// Frames that may be dropped when the priority queue is full:
+/// Pong (the peer re-pings; a missing Pong only ages one probe)
+/// and StreamAck (cumulative — the next Ack supersedes it).
+/// Everything else (StreamOpen/Fin/Rst/Migrate, Ping) is
+/// load-bearing: failing to enqueue it must surface to the
+/// caller so it can migrate/fail the stream instead of
+/// silently blackholing it.
+pub fn prio_frame_droppable(frame: &FluxFrame) -> bool {
+    matches!(frame, FluxFrame::Pong { .. } | FluxFrame::StreamAck { .. })
+}
+
+/// Enqueue on a bounded priority queue. Returns false only
+/// when a non-droppable frame could not be queued (full or
+/// closed); a droppable frame that finds the queue full is
+/// dropped and reported as handled, so callers do not mistake
+/// congestion for a dead channel and migrate.
+pub fn try_send_prio(tx: &tokio::sync::mpsc::Sender<FluxFrame>, frame: FluxFrame) -> bool {
+    let droppable = prio_frame_droppable(&frame);
+    match tx.try_send(frame) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => droppable,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 pub fn push_coalesced_frame(batch: &mut Vec<FluxFrame>, frame: FluxFrame) {
     if let FluxFrame::StreamAck {
         stream_id,

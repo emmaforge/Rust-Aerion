@@ -990,3 +990,25 @@ async fn xray_client_interop_vision_direct_inner_tls() {
         server_task.abort();
     }
 }
+
+#[test]
+fn full_ticket_table_does_not_evict_existing_tickets() -> Result<()> {
+    let (server_config, _) = key_pair("native", "600s", "0rtt", false);
+    let server = VlessEncryptionServer::parse(&server_config)?.context("server")?;
+    let ticket = |index: usize| {
+        let mut ticket = [0u8; TICKET_LEN];
+        ticket[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        ticket
+    };
+    for index in 0..MAX_SESSIONS {
+        server.store_session(ticket(index), vec![1u8; 64], 600);
+    }
+    // One more (unauthenticated) handshake must not flush the
+    // oldest legitimate ticket; it simply gets no stored ticket.
+    server.store_session(ticket(MAX_SESSIONS), vec![2u8; 64], 600);
+    let sessions = lock_unpoisoned(&server.sessions);
+    assert_eq!(sessions.len(), MAX_SESSIONS);
+    assert!(sessions.contains_key(&ticket(0)), "oldest ticket evicted");
+    assert!(!sessions.contains_key(&ticket(MAX_SESSIONS)));
+    Ok(())
+}

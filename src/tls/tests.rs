@@ -273,3 +273,35 @@ async fn early_data_roundtrip(
     let accepted = stream.get_ref().1.is_early_data_accepted();
     Ok((accepted, body))
 }
+
+#[test]
+fn load_certs_and_key_reject_oversize_and_non_regular_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    // Oversize cert/key files fail on the cap before PEM parsing.
+    let big_cert = temp.path().join("big.crt");
+    std::fs::write(&big_cert, vec![b'A'; MAX_CERT_FILE_LEN + 1])?;
+    let error = load_certs(&big_cert).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("over the"),
+        "cert cap error: {error:#}"
+    );
+    let big_key = temp.path().join("big.key");
+    std::fs::write(&big_key, vec![b'A'; MAX_KEY_FILE_LEN + 1])?;
+    assert!(load_key(&big_key).is_err());
+    // A directory (and by the same check a FIFO) is refused
+    // without opening it, so startup cannot hang on it.
+    assert!(load_certs(temp.path()).is_err());
+    assert!(load_key(temp.path()).is_err());
+    // Inline material is capped the same way.
+    assert!(load_certs_from_pem("test", &"A".repeat(MAX_CERT_FILE_LEN + 1)).is_err());
+    assert!(load_key_from_pem("test", &"A".repeat(MAX_KEY_FILE_LEN + 1)).is_err());
+    // A real cert/key pair still loads from disk.
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let cert_path = temp.path().join("ok.crt");
+    let key_path = temp.path().join("ok.key");
+    std::fs::write(&cert_path, certified.cert.pem())?;
+    std::fs::write(&key_path, certified.signing_key.serialize_pem())?;
+    assert_eq!(load_certs(&cert_path)?.len(), 1);
+    load_key(&key_path)?;
+    Ok(())
+}

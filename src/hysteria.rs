@@ -19,7 +19,7 @@
 //! protocol server here.
 
 use crate::core::{CoreSession, CoreUserLimits, ProxyCore, relay_split_counted};
-use crate::protocol::{ProxyTarget, constant_time_eq, target_name};
+use crate::protocol::{ProxyTarget, target_name};
 use crate::quic::{self, QuicCongestion};
 use crate::tls;
 use crate::udp_fragments::{FragmentPayload, MAX_PENDING_PACKETS, MAX_UDP_PAYLOAD};
@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context as TaskContext, Poll, ready};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 const PROTOCOL_VERSION: u8 = 0x03;
@@ -76,18 +76,177 @@ pub struct HysteriaServerConfig {
     pub auth_timeout: Duration,
 }
 
+/// Bounded per-session outbound queue; see the Hysteria2
+/// `UDP_OUTBOUND_QUEUE` rationale. This replaces the previous
+/// unbounded spawn-per-datagram: a fast sender could otherwise
+/// create tasks (and queued payloads) without limit behind one
+/// slow target. Queue-full drops are never billed.
+const UDP_OUTBOUND_QUEUE: usize = 128;
+
 struct UdpSession {
-    socket: Arc<crate::server_routing::RoutedUdpSocket>,
     last_seen: Arc<StdMutex<Instant>>,
+    drops: crate::io_util::DropCounter,
+    outbound: mpsc::Sender<(ProxyTarget, Vec<u8>)>,
     response_handle: StdMutex<JoinHandle<()>>,
+    send_handle: StdMutex<JoinHandle<()>>,
+    /// When this session was created by self-healing a dead
+    /// predecessor (`None` for a fresh REQUEST_UDP session).
+    /// Bounds heal rate: a session that dies immediately after
+    /// every heal must not turn each datagram into a socket
+    /// bind + task pair.
+    healed_at: Option<Instant>,
+}
+
+/// Minimum interval between self-heals of one UDP session id.
+const UDP_SESSION_HEAL_INTERVAL: Duration = Duration::from_secs(1);
+
+impl UdpSession {
+    /// See TUIC's `ServerUdpSession::is_dead`: a session whose
+    /// response/send task ended must be recreated on the next
+    /// datagram, not blackholed until the idle reaper — uplink
+    /// touches would keep it alive indefinitely. Poison-tolerant:
+    /// a panicked task must not wedge the check itself.
+    fn is_dead(&self) -> bool {
+        let response_dead = match self.response_handle.lock() {
+            Ok(handle) => handle.is_finished(),
+            Err(poisoned) => poisoned.into_inner().is_finished(),
+        };
+        let send_dead = match self.send_handle.lock() {
+            Ok(handle) => handle.is_finished(),
+            Err(poisoned) => poisoned.into_inner().is_finished(),
+        };
+        response_dead || send_dead
+    }
+
+    /// Whether a dead session may be healed now (rate limit
+    /// above). A fresh session's first death heals immediately.
+    fn heal_allowed(&self, now: Instant) -> bool {
+        self.healed_at.is_none_or(|healed_at| {
+            now.saturating_duration_since(healed_at) >= UDP_SESSION_HEAL_INTERVAL
+        })
+    }
 }
 
 impl Drop for UdpSession {
     fn drop(&mut self) {
-        self.response_handle
-            .lock()
-            .expect("Hysteria UDP response handle poisoned")
-            .abort();
+        match self.response_handle.lock() {
+            Ok(handle) => handle.abort(),
+            Err(poisoned) => poisoned.into_inner().abort(),
+        }
+        match self.send_handle.lock() {
+            Ok(handle) => handle.abort(),
+            Err(poisoned) => poisoned.into_inner().abort(),
+        }
+    }
+}
+
+/// Bind a UDP session socket and spawn its response/send task
+/// pair. Shared by REQUEST_UDP setup and dead-session
+/// self-healing, so a healed session is identical in shape to
+/// a fresh one (same session id, new socket).
+async fn create_udp_session(
+    session_id: u32,
+    connection: &quinn::Connection,
+    session: &CoreSession,
+    healed_at: Option<Instant>,
+) -> Result<Arc<UdpSession>> {
+    let socket = Arc::new(
+        crate::server_routing::RoutedUdpSocket::bind_dual_stack()
+            .await
+            .context("bind Hysteria UDP session socket")?,
+    );
+    let last_seen = Arc::new(StdMutex::new(Instant::now()));
+    let response_handle = {
+        let socket = socket.clone();
+        let connection = connection.clone();
+        let session = session.clone();
+        let last_seen = last_seen.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                relay_udp_responses(session_id, socket, connection, session, last_seen).await
+            {
+                tracing::debug!(?error, session_id, "Hysteria UDP response relay ended");
+            }
+        })
+    };
+    let (outbound, mut outbound_rx) = mpsc::channel::<(ProxyTarget, Vec<u8>)>(UDP_OUTBOUND_QUEUE);
+    let send_handle = {
+        let socket = socket.clone();
+        let session = session.clone();
+        let last_seen = last_seen.clone();
+        tokio::spawn(async move {
+            while let Some((target, payload)) = outbound_rx.recv().await {
+                if let Err(error) = socket
+                    .send_routed_counted(&session, &target, &payload)
+                    .await
+                {
+                    tracing::debug!(
+                        ?error,
+                        session_id,
+                        target = %target_name(&target),
+                        "send Hysteria UDP payload failed"
+                    );
+                }
+                *last_seen
+                    .lock()
+                    .expect("Hysteria UDP session time poisoned") = Instant::now();
+            }
+        })
+    };
+    Ok(Arc::new(UdpSession {
+        last_seen,
+        drops: crate::io_util::DropCounter::new(),
+        outbound,
+        response_handle: StdMutex::new(response_handle),
+        send_handle: StdMutex::new(send_handle),
+        healed_at,
+    }))
+}
+
+/// Look up the session a datagram belongs to, self-healing it
+/// in place (same id) if its tasks died. Only existing entries
+/// heal: a miss (unknown or already-closed id) returns `None`
+/// and the datagram drops, exactly as before — a closed
+/// session must not be revived by stray datagrams. The create
+/// closure runs only when a heal is actually needed and
+/// allowed, and the replacement is installed only if the dead
+/// entry is still the table's entry for the id (it may have
+/// been removed by stream close / idle cleanup while the new
+/// socket bound; then the healed session is dropped and the
+/// datagram with it).
+async fn get_or_heal_udp_session<F, Fut>(
+    sessions: &UdpSessions,
+    session_id: u32,
+    create: F,
+) -> Option<Arc<UdpSession>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<UdpSession>>>,
+{
+    let existing = sessions.lock().await.get(&session_id).cloned()?;
+    if !existing.is_dead() {
+        return Some(existing);
+    }
+    if !existing.heal_allowed(Instant::now()) {
+        return None;
+    }
+    let healed = match create().await {
+        Ok(healed) => healed,
+        Err(error) => {
+            tracing::debug!(?error, session_id, "Hysteria UDP session heal failed");
+            return None;
+        }
+    };
+    let mut guard = sessions.lock().await;
+    match guard.get(&session_id) {
+        Some(current) if Arc::ptr_eq(current, &existing) => {
+            guard.insert(session_id, healed.clone());
+            Some(healed)
+        }
+        // Removed while healing (closed id): do not revive.
+        // Replaced meanwhile: use the replacement if it lives.
+        Some(current) if !current.is_dead() => Some(current.clone()),
+        _ => None,
     }
 }
 
@@ -176,9 +335,14 @@ pub async fn run_hysteria_server_socket_with_core(
     tracing::info!("Hysteria server listening on {}", endpoint.local_addr()?);
     let config = Arc::new(config);
     while let Some(incoming) = endpoint.accept().await {
+        let Some(admission) = crate::admission::try_admit(incoming.remote_address()) else {
+            incoming.refuse();
+            continue;
+        };
         let config = config.clone();
         let core = core.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             let peer = incoming.remote_address();
             let started = std::time::Instant::now();
             match incoming.await {
@@ -226,9 +390,13 @@ fn build_server_endpoint(
         .stream_receive_window(VarInt::from_u32(8 * 1024 * 1024))
         .receive_window(VarInt::from_u32(20 * 1024 * 1024))
         .send_window(20 * 1024 * 1024)
-        .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
-        .datagram_send_buffer_size(8 * 1024 * 1024)
-        .max_concurrent_bidi_streams(VarInt::from_u32(1024));
+        // Lazy queue cap; see HY2_DATAGRAM_BUFFER_SIZE.
+        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+        .datagram_send_buffer_size(2 * 1024 * 1024)
+        .max_concurrent_bidi_streams(VarInt::from_u32(1024))
+        // Hysteria v1 has no unidirectional streams; cap them
+        // low and drain (below) so they cannot accumulate.
+        .max_concurrent_uni_streams(VarInt::from_u32(16));
     quic::apply_congestion_controller(
         &mut transport,
         "bbr",
@@ -269,6 +437,37 @@ async fn handle_connection(
     core: ProxyCore,
 ) -> Result<()> {
     let session = authenticate(&connection, &config, &core).await?;
+    {
+        // Drain post-auth uni streams (protocol has none, but a
+        // client opening them must not exhaust stream credit or
+        // pin tasks): first byte within the preface bound, then
+        // discard until close.
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut recv = match connection.accept_uni().await {
+                    Ok(recv) => recv,
+                    Err(_) => return,
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    match tokio::time::timeout(
+                        crate::io_util::HANDSHAKE_TIMEOUT,
+                        recv.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(_))) => {}
+                        _ => {
+                            let _ = recv.stop(quinn::VarInt::from_u32(0));
+                            return;
+                        }
+                    }
+                    while matches!(recv.read(&mut buf).await, Ok(Some(_))) {}
+                });
+            }
+        });
+    }
     let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
     if config.udp {
         tokio::spawn(handle_datagrams(
@@ -333,25 +532,23 @@ async fn authenticate(
         .context("Hysteria client hello timed out")??;
     let server_send_bps = negotiate_bps(config.download_bandwidth, hello.recv_bps);
     let server_recv_bps = negotiate_bps(config.upload_bandwidth, hello.send_bps);
-    let passwords = core.known_credentials();
-    let authorized = hello.version == PROTOCOL_VERSION
-        && passwords
-            .iter()
-            .any(|password| constant_time_eq(hello.auth.as_bytes(), password.as_bytes()));
-    if !authorized {
-        reject_hello(
-            connection,
-            &mut send,
-            config,
-            server_send_bps,
-            server_recv_bps,
+    // O(1) credential check via the core's password-hash index
+    // instead of an O(users) scan whose short-circuit timing
+    // leaked the matching user's position. The presented auth
+    // is hashed first, so lookup timing cannot leak password
+    // bytes; existence is revealed by the hello OK flag anyway.
+    let session = match async {
+        ensure!(
+            hello.version == PROTOCOL_VERSION,
+            "Hysteria authentication failed"
+        );
+        core.authenticate_password_hash_from(
+            &crate::protocol::password_hash(&hello.auth),
+            connection.remote_address(),
         )
-        .await?;
-        bail!("Hysteria authentication failed");
-    }
-    let session = match core
-        .authenticate_from(&hello.auth, connection.remote_address())
         .await
+    }
+    .await
     {
         Ok(session) => session,
         Err(error) => {
@@ -471,14 +668,21 @@ async fn handle_data_stream(
     connection: quinn::Connection,
     next_session_id: Arc<AtomicU32>,
 ) -> Result<()> {
-    let (kind, target) = match read_request(&mut recv).await {
-        Ok(request) => request,
-        Err(error) => {
-            let _ = write_response(&mut send, false, 0, &error.to_string()).await;
-            let _ = send.finish();
-            return Err(error);
-        }
-    };
+    // Preface bound: request header+target must arrive promptly;
+    // the relay after it is unbounded.
+    let (kind, target) =
+        match tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, read_request(&mut recv))
+            .await
+            .context("Hysteria stream preface timed out")
+            .and_then(|result| result)
+        {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = write_response(&mut send, false, 0, &error.to_string()).await;
+                let _ = send.finish();
+                return Err(error);
+            }
+        };
     if session.is_cancelled() {
         let _ = send.finish();
         bail!("core session cancelled");
@@ -518,34 +722,8 @@ async fn handle_data_stream(
             // Per spec the request target is advisory only; the
             // session relays to whatever each datagram names.
             let session_id = allocate_session_id(&udp_sessions, &next_session_id).await;
-            let socket = Arc::new(
-                crate::server_routing::RoutedUdpSocket::bind_dual_stack()
-                    .await
-                    .context("bind Hysteria UDP session socket")?,
-            );
-            let last_seen = Arc::new(StdMutex::new(Instant::now()));
-            let response_handle = {
-                let socket = socket.clone();
-                let connection = connection.clone();
-                let session = session.clone();
-                let last_seen = last_seen.clone();
-                tokio::spawn(async move {
-                    if let Err(error) =
-                        relay_udp_responses(session_id, socket, connection, session, last_seen)
-                            .await
-                    {
-                        tracing::debug!(?error, session_id, "Hysteria UDP response relay ended");
-                    }
-                })
-            };
-            udp_sessions.lock().await.insert(
-                session_id,
-                Arc::new(UdpSession {
-                    socket,
-                    last_seen,
-                    response_handle: StdMutex::new(response_handle),
-                }),
-            );
+            let udp_session = create_udp_session(session_id, &connection, &session, None).await?;
+            udp_sessions.lock().await.insert(session_id, udp_session);
             write_response(&mut send, true, session_id, "").await?;
             // The client holds this stream open for the session's
             // lifetime; closing it terminates the session.
@@ -670,29 +848,40 @@ async fn handle_datagrams(
                 continue;
             }
         };
-        let Some(udp_session) = sessions.lock().await.get(&message.session_id).cloned() else {
+        // A datagram hitting a dead entry rebuilds the session
+        // in place under the same id, then enqueues below; a
+        // miss (unknown/closed id) still drops.
+        let session_id = message.session_id;
+        let Some(udp_session) = get_or_heal_udp_session(&sessions, session_id, || {
+            create_udp_session(session_id, &connection, &session, Some(Instant::now()))
+        })
+        .await
+        else {
             continue;
         };
-        // Forward concurrently: a slow DNS resolution for one
-        // datagram must not stall every other UDP session.
-        let session = session.clone();
-        tokio::spawn(async move {
-            let target = match message.host.parse::<IpAddr>() {
-                Ok(ip) => ProxyTarget::Ip(SocketAddr::new(ip, message.port)),
-                Err(_) => ProxyTarget::Domain(message.host.clone(), message.port),
-            };
-            if let Err(error) = udp_session
-                .socket
-                .send_routed_counted(&session, &target, &message.payload)
-                .await
-            {
-                tracing::debug!(?error, target = %target_name(&target), "send Hysteria UDP payload failed");
-            }
-            *udp_session
-                .last_seen
-                .lock()
-                .expect("Hysteria UDP session time poisoned") = Instant::now();
-        });
+        // Enqueue only: a slow DNS resolution for one datagram must
+        // not stall every other UDP session, and the bounded queue
+        // caps how much one fast sender can pile up behind it.
+        let target = match message.host.parse::<IpAddr>() {
+            Ok(ip) => ProxyTarget::Ip(SocketAddr::new(ip, message.port)),
+            Err(_) => ProxyTarget::Domain(message.host, message.port),
+        };
+        if udp_session
+            .outbound
+            .try_send((target, message.payload))
+            .is_err()
+            && let Some(total) = udp_session.drops.record()
+        {
+            tracing::debug!(
+                session_id = message.session_id,
+                total,
+                "Hysteria UDP outbound queue full; dropping datagrams"
+            );
+        }
+        *udp_session
+            .last_seen
+            .lock()
+            .expect("Hysteria UDP session time poisoned") = Instant::now();
     }
 }
 

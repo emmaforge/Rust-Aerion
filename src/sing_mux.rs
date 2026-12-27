@@ -72,6 +72,11 @@ const MAX_PEER_WINDOW: i64 = 64 * 1024 * 1024;
 const PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Bound on the decoded h2mux header list a peer may send us,
+/// server and client side alike (the `h2` default is 16 MiB).
+/// h2mux streams are bare CONNECT requests / 200 responses;
+/// 1 MiB matches the other h2 servers in the tree.
+const H2_MAX_HEADER_LIST_SIZE: u32 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MultiplexServerOptions {
@@ -468,6 +473,29 @@ impl FrameCtx {
         self.streams.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Remove `shared` from the stream table only if the table
+    /// still holds *this* stream object for its id.
+    ///
+    /// Stream ids are reused: a stream can finish, its id be
+    /// re-registered by a new stream, and only then does a
+    /// lagging teardown path for the old stream run (handler
+    /// task exit, `FrameStream` drop, FIN/RST handling racing
+    /// the reader). Removing by id alone would evict the new
+    /// stream — its data frames then find no entry and are
+    /// discarded while its handler waits forever. Every removal
+    /// site goes through here so teardown can only ever remove
+    /// itself. Returns whether an entry was removed.
+    fn remove_stream_if_current(&self, shared: &Arc<StreamShared>) -> bool {
+        let mut streams = self.lock_streams();
+        match streams.get(&shared.id) {
+            Some(current) if Arc::ptr_eq(current, shared) => {
+                streams.remove(&shared.id);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn send_control(&self, frame: Bytes) {
         // Bounded queue: a ping/RST flood must not grow memory without
         // limit while the writer is blocked on a slow client. Dropping
@@ -544,6 +572,9 @@ struct FrameStream {
     current: Bytes,
     current_pos: usize,
     read_eof: bool,
+    /// Client pool stream-slot counter, decremented on drop
+    /// (`None` on the server side, where the stream map is the cap).
+    count_guard: Option<Arc<AtomicUsize>>,
 }
 
 impl FrameStream {
@@ -589,6 +620,9 @@ impl FrameStream {
 
 impl Drop for FrameStream {
     fn drop(&mut self) {
+        if let Some(counter) = &self.count_guard {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }
         // Return queued-but-unconsumed bytes to the session budget so
         // a handler that dies with data queued cannot leak the cap.
         if let Some(ctx) = self.shared.ctx.upgrade() {
@@ -604,7 +638,7 @@ impl Drop for FrameStream {
             }
             // Free the stream slot (client pool capacity and the
             // server stream cap) even when the peer never FINs.
-            ctx.lock_streams().remove(&self.shared.id);
+            ctx.remove_stream_if_current(&self.shared);
         }
     }
 }
@@ -858,7 +892,14 @@ where
     let writer_ctx = ctx.clone();
     let writer_task = tokio::spawn(async move {
         let mut control_streak = 0usize;
-        loop {
+        // Reused batch buffer: frames already queued when the
+        // writer wakes are written with one writev + one flush +
+        // one waiter wakeup, instead of a flush/notify/lock cycle
+        // per frame (write-combining, the batching half of the
+        // DPDK/Seastar lesson that applies to a stream mux).
+        let mut batch: Vec<Bytes> = Vec::with_capacity(64);
+        'writer: loop {
+            batch.clear();
             // Control frames go first (ACKs/window updates unblock the
             // peer), but cap the streak so a ping flood cannot starve
             // queued data frames indefinitely.
@@ -902,8 +943,38 @@ where
                     },
                 }
             };
-            if writer.write_all(&frame).await.is_err() {
-                break;
+            batch.push(frame);
+            while batch.len() < 64 {
+                let next = if control_streak < 16 {
+                    match control_rx.try_recv() {
+                        Ok(frame) => {
+                            control_streak += 1;
+                            Some(frame)
+                        }
+                        Err(_) => match frame_rx.try_recv() {
+                            Ok(frame) => {
+                                control_streak = 0;
+                                Some(frame)
+                            }
+                            Err(_) => None,
+                        },
+                    }
+                } else {
+                    match frame_rx.try_recv() {
+                        Ok(frame) => {
+                            control_streak = 0;
+                            Some(frame)
+                        }
+                        Err(_) => None,
+                    }
+                };
+                match next {
+                    Some(frame) => batch.push(frame),
+                    None => break,
+                }
+            }
+            if write_all_vectored(&mut writer, &batch).await.is_err() {
+                break 'writer;
             }
             let _ = writer.flush().await;
             writer_ctx.write_notify_arc.notify_waiters();
@@ -936,6 +1007,27 @@ where
     drop(ctx);
     writer_task.abort();
     result
+}
+
+/// Write every frame in the batch, vectored where the stream
+/// supports it, handling partial writes across slice boundaries.
+async fn write_all_vectored<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frames: &[Bytes],
+) -> std::io::Result<()> {
+    let mut slices: Vec<std::io::IoSlice<'_>> = frames
+        .iter()
+        .map(|frame| std::io::IoSlice::new(frame))
+        .collect();
+    let mut slices = slices.as_mut_slice();
+    while !slices.is_empty() {
+        let written = writer.write_vectored(slices).await?;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        std::io::IoSlice::advance_slices(&mut slices, written);
+    }
+    Ok(())
 }
 
 async fn frame_reader_loop<R: AsyncRead + Unpin>(
@@ -1073,6 +1165,7 @@ fn open_stream(
         current: Bytes::new(),
         current_pos: 0,
         read_eof: false,
+        count_guard: None,
     });
     let session = session.clone();
     let ctx = ctx.clone();
@@ -1082,7 +1175,7 @@ fn open_stream(
             tracing::debug!("multiplex stream {id} failed: {error:#}");
         }
         let _ = stream.shutdown().await;
-        ctx.lock_streams().remove(&id);
+        ctx.remove_stream_if_current(&shared);
         shared.wake_writers();
     });
     Some(data_tx)
@@ -1092,18 +1185,23 @@ fn get_stream(ctx: &Arc<FrameCtx>, id: u32) -> Option<Arc<StreamShared>> {
     ctx.lock_streams().get(&id).cloned()
 }
 
-async fn deliver_data(ctx: &Arc<FrameCtx>, shared: &StreamShared, payload: Bytes) -> Result<()> {
+async fn deliver_data(
+    ctx: &Arc<FrameCtx>,
+    shared: &Arc<StreamShared>,
+    payload: Bytes,
+) -> Result<()> {
     // Split into bounded events so one huge frame cannot monopolise
     // the per-stream queue accounting.
     let mut offset = 0;
     while offset < payload.len() {
         let end = (offset + DATA_CHUNK).min(payload.len());
         let chunk = payload.slice(offset..end);
-        ctx.queued_bytes.fetch_add(chunk.len(), Ordering::Relaxed);
-        if shared.data_tx.send(ReadEvent::Data(chunk.clone())).is_err() {
-            ctx.queued_bytes.fetch_sub(chunk.len(), Ordering::Relaxed);
+        let chunk_len = chunk.len();
+        ctx.queued_bytes.fetch_add(chunk_len, Ordering::Relaxed);
+        if shared.data_tx.send(ReadEvent::Data(chunk)).is_err() {
+            ctx.queued_bytes.fetch_sub(chunk_len, Ordering::Relaxed);
             // Handler is gone; tear the stream down.
-            ctx.lock_streams().remove(&shared.id);
+            ctx.remove_stream_if_current(shared);
             ctx.send_control(ctx.encode_reset(shared.id));
             return Ok(());
         }
@@ -1337,14 +1435,14 @@ async fn handle_yamux_frame<R: AsyncRead + Unpin>(
     Ok(true)
 }
 
-async fn reset_stream(ctx: &Arc<FrameCtx>, shared: &StreamShared) {
+async fn reset_stream(ctx: &Arc<FrameCtx>, shared: &Arc<StreamShared>) {
     {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.reset = true;
     }
     let _ = shared.data_tx.send(ReadEvent::Reset);
     shared.wake_writers();
-    ctx.lock_streams().remove(&shared.id);
+    ctx.remove_stream_if_current(shared);
 }
 
 // ---------------------------------------------------------------------
@@ -1486,6 +1584,7 @@ where
         .initial_window_size(YAMUX_INITIAL_WINDOW as u32)
         .initial_connection_window_size(MAX_QUEUED_BYTES as u32)
         .max_concurrent_streams(MAX_STREAMS as u32)
+        .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
         .max_frame_size(16 * 1024);
     let mut connection = tokio::time::timeout(PREFACE_TIMEOUT, builder.handshake(stream))
         .await
@@ -1792,15 +1891,22 @@ async fn handle_udp_stream(
             }
             received = socket.recv() => {
                 let (source, payload) = received.context("receive multiplex UDP")?;
-                session.record_download(payload.len()).await?;
                 let mut out = Vec::with_capacity(payload.len() + 32);
                 if request.packet_addr {
                     out.extend_from_slice(&encode_socks_addr(&source));
                 }
                 out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                 out.extend_from_slice(&payload);
-                writer.write_all(&out).await.context("write multiplex UDP packet")?;
-                writer.flush().await.context("flush multiplex UDP packet")?;
+                session.record_download(payload.len()).await?;
+                let written = async {
+                    writer.write_all(&out).await.context("write multiplex UDP packet")?;
+                    writer.flush().await.context("flush multiplex UDP packet")
+                }
+                .await;
+                if written.is_err() {
+                    session.unrecord_download(payload.len());
+                }
+                written?;
             }
         }
     }
@@ -1941,6 +2047,8 @@ enum ClientSession {
     Frame {
         ctx: Arc<FrameCtx>,
         next_id: AtomicU32,
+        /// Reserved stream slots (in-flight opens + live streams).
+        reserved: Arc<AtomicUsize>,
         dead: Arc<AtomicBool>,
     },
     H2 {
@@ -1950,12 +2058,65 @@ enum ClientSession {
     },
 }
 
+/// Atomically reserve one stream slot under `capacity`.
+/// Check-then-increment across an await (the old pool flow:
+/// observe count, return session, increment when the stream was
+/// finally created) let concurrent opens all pass the check and
+/// overshoot max_streams.
+fn try_reserve_slot(counter: &Arc<AtomicUsize>, capacity: usize) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if current >= capacity {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// RAII stream-slot reservation: released on drop unless taken
+/// over by the created stream's count guard.
+struct StreamSlot {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+impl StreamSlot {
+    fn take(&mut self) -> Option<Arc<AtomicUsize>> {
+        self.counter.take()
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.counter {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 impl ClientSession {
     fn stream_count(&self) -> usize {
         match self {
-            Self::Frame { ctx, .. } => ctx.lock_streams().len(),
+            Self::Frame { reserved, .. } => reserved.load(Ordering::Relaxed),
             Self::H2 { streams, .. } => streams.load(Ordering::Relaxed),
         }
+    }
+
+    fn try_reserve(&self, capacity: usize) -> Option<StreamSlot> {
+        let counter = match self {
+            Self::Frame { reserved, .. } => reserved,
+            Self::H2 { streams, .. } => streams,
+        };
+        try_reserve_slot(counter, capacity).then(|| StreamSlot {
+            counter: Some(counter.clone()),
+        })
     }
 
     fn is_dead(&self) -> bool {
@@ -2004,7 +2165,11 @@ impl MuxClientPool {
         }
     }
 
-    async fn session(&self) -> Result<Arc<ClientSession>> {
+    /// Pick (or dial) a session and atomically reserve one stream
+    /// slot on it before returning, so concurrent opens cannot
+    /// overshoot the per-session capacity between selection and
+    /// stream creation.
+    async fn session(&self) -> Result<(Arc<ClientSession>, StreamSlot)> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             {
@@ -2018,19 +2183,20 @@ impl MuxClientPool {
                         .iter()
                         .all(|session| session.stream_count() >= self.options.min_streams as usize)
                     && !sessions.is_empty();
-                if !spread
-                    && let Some(session) = sessions
-                        .iter()
-                        .filter(|session| session.stream_count() < capacity)
-                        .min_by_key(|session| session.stream_count())
-                {
-                    return Ok(session.clone());
-                }
                 let max_connections = if self.options.max_connections > 0 {
                     self.options.max_connections as usize
                 } else {
                     64
                 };
+                if !spread || sessions.len() >= max_connections {
+                    let mut candidates: Vec<&Arc<ClientSession>> = sessions.iter().collect();
+                    candidates.sort_by_key(|session| session.stream_count());
+                    for session in candidates {
+                        if let Some(slot) = session.try_reserve(capacity) {
+                            return Ok((session.clone(), slot));
+                        }
+                    }
+                }
                 if sessions.len() < max_connections {
                     // Dial while holding the pool lock so concurrent
                     // opens share the new session instead of racing
@@ -2038,14 +2204,9 @@ impl MuxClientPool {
                     // the NodeRS topology; correctness over latency).
                     let session = self.dial_session().await?;
                     sessions.push(session.clone());
-                    return Ok(session);
-                }
-                if let Some(session) = sessions
-                    .iter()
-                    .filter(|session| session.stream_count() < capacity)
-                    .min_by_key(|session| session.stream_count())
-                {
-                    return Ok(session.clone());
+                    if let Some(slot) = session.try_reserve(capacity) {
+                        return Ok((session, slot));
+                    }
                 }
             }
             ensure!(
@@ -2083,7 +2244,10 @@ impl MuxClientPool {
                 } else {
                     stream
                 };
-                let (send, connection) = h2::client::handshake(stream)
+                let mut builder = h2::client::Builder::new();
+                builder.max_header_list_size(H2_MAX_HEADER_LIST_SIZE);
+                let (send, connection) = builder
+                    .handshake(stream)
                     .await
                     .context("h2mux client handshake")?;
                 let dead = Arc::new(AtomicBool::new(false));
@@ -2139,19 +2303,33 @@ impl MuxClientPool {
         flags: u16,
         target: &ProxyTarget,
     ) -> Result<Box<dyn crate::vless_transport::TransportStream>> {
-        let session = self.session().await?;
+        let (session, mut slot) = self.session().await?;
         let mut stream: Box<dyn crate::vless_transport::TransportStream> = match &*session {
             ClientSession::Frame { ctx, next_id, .. } => {
-                let id = next_id.fetch_add(2, Ordering::Relaxed);
+                // Allocate an id that is not currently registered:
+                // after u32 wraparound a blind fetch_add could
+                // reissue a live stream's id and the insert would
+                // evict it. Skipping in-use ids under the table
+                // lock makes registration atomic with allocation.
                 let (data_tx, data_rx) = mpsc::unbounded_channel();
-                let shared = Arc::new(StreamShared {
-                    id,
-                    state: Mutex::new(FlowState::new()),
-                    notify_arc: Arc::new(Notify::new()),
-                    ctx: Arc::downgrade(ctx),
-                    data_tx,
-                });
-                ctx.lock_streams().insert(id, shared.clone());
+                let (id, shared) = {
+                    let mut streams = ctx.lock_streams();
+                    loop {
+                        let id = next_id.fetch_add(2, Ordering::Relaxed);
+                        if id == 0 || streams.contains_key(&id) {
+                            continue;
+                        }
+                        let shared = Arc::new(StreamShared {
+                            id,
+                            state: Mutex::new(FlowState::new()),
+                            notify_arc: Arc::new(Notify::new()),
+                            ctx: Arc::downgrade(ctx),
+                            data_tx,
+                        });
+                        streams.insert(id, shared.clone());
+                        break (id, shared);
+                    }
+                };
                 let syn = match ctx.protocol {
                     FrameProtocol::Smux => encode_smux_frame(2, 0, id, &[]),
                     FrameProtocol::Yamux => encode_yamux_header(1, 1, id, 0, &[]),
@@ -2163,6 +2341,7 @@ impl MuxClientPool {
                     current: Bytes::new(),
                     current_pos: 0,
                     read_eof: false,
+                    count_guard: slot.take(),
                 })
             }
             ClientSession::H2 { send, streams, .. } => {
@@ -2192,8 +2371,10 @@ impl MuxClientPool {
                     response.status()
                 );
                 let (_, recv) = response.into_parts();
-                streams.fetch_add(1, Ordering::Relaxed);
-                let count_guard = Some(streams.clone());
+                // Slot was reserved atomically at selection time;
+                // the stream guard now owns releasing it.
+                let _ = streams;
+                let count_guard = slot.take();
                 Box::new(H2Stream {
                     recv,
                     send: send_stream,
@@ -2223,38 +2404,45 @@ impl MuxClientPool {
 async fn read_stream_status(
     stream: &mut Box<dyn crate::vless_transport::TransportStream>,
 ) -> Result<()> {
-    let status = tokio::time::timeout(STREAM_REQUEST_TIMEOUT, stream.read_u8())
-        .await
-        .context("multiplex stream status timeout")?
-        .context("read multiplex stream status")?;
-    if status == 0 {
-        return Ok(());
-    }
-    // Error: uvarint length + message.
-    let mut len: u64 = 0;
-    let mut shift = 0;
-    loop {
-        let byte = stream
+    // One deadline for status byte *and* the error length/message:
+    // timing only the status byte let a peer dribble the error
+    // message forever and pin the open call.
+    tokio::time::timeout(STREAM_REQUEST_TIMEOUT, async {
+        let status = stream
             .read_u8()
             .await
-            .context("read multiplex error length")?;
-        len |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            break;
+            .context("read multiplex stream status")?;
+        if status == 0 {
+            return Ok(());
         }
-        shift += 7;
-        ensure!(shift < 64, "multiplex error length overflow");
-    }
-    ensure!(len <= 4096, "multiplex error message too large");
-    let mut message = vec![0u8; len as usize];
-    stream
-        .read_exact(&mut message)
-        .await
-        .context("read multiplex error message")?;
-    bail!(
-        "multiplex stream rejected: {}",
-        String::from_utf8_lossy(&message)
-    )
+        // Error: uvarint length + message.
+        let mut len: u64 = 0;
+        let mut shift = 0;
+        loop {
+            let byte = stream
+                .read_u8()
+                .await
+                .context("read multiplex error length")?;
+            len |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            ensure!(shift < 64, "multiplex error length overflow");
+        }
+        ensure!(len <= 4096, "multiplex error message too large");
+        let mut message = vec![0u8; len as usize];
+        stream
+            .read_exact(&mut message)
+            .await
+            .context("read multiplex error message")?;
+        bail!(
+            "multiplex stream rejected: {}",
+            String::from_utf8_lossy(&message)
+        )
+    })
+    .await
+    .context("multiplex stream status timeout")?
 }
 
 /// UDP over a mux stream with per-packet addresses.
@@ -2372,6 +2560,7 @@ where
     ClientSession::Frame {
         ctx,
         next_id: AtomicU32::new(1),
+        reserved: Arc::new(AtomicUsize::new(0)),
         dead,
     }
 }
@@ -2396,6 +2585,10 @@ async fn client_frame_reader_loop<R: AsyncRead + Unpin>(
                 );
                 match header.kind {
                     1 => {
+                        // Mirror the server reader: FIN/NOP carry
+                        // no payload; a nonzero length would
+                        // desynchronise the frame stream.
+                        ensure!(header.length == 0, "smux FIN with payload");
                         if let Some(shared) = get_stream(ctx, header.id) {
                             {
                                 let mut state =
@@ -2404,7 +2597,7 @@ async fn client_frame_reader_loop<R: AsyncRead + Unpin>(
                             }
                             let _ = shared.data_tx.send(ReadEvent::Fin);
                             shared.wake_writers();
-                            ctx.lock_streams().remove(&header.id);
+                            ctx.remove_stream_if_current(&shared);
                         }
                     }
                     2 => {
@@ -2416,23 +2609,47 @@ async fn client_frame_reader_loop<R: AsyncRead + Unpin>(
                             {
                                 let mut state =
                                     shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                ensure!(
+                                    !state.fin_received,
+                                    "smux data after FIN on stream {}",
+                                    header.id
+                                );
                                 state.received += payload.len() as u64;
+                                if header.version == 2 {
+                                    let buffered = state.received - state.consumed;
+                                    ensure!(
+                                        buffered
+                                            <= (SMUX_V2_INITIAL_PEER_WINDOW + SMUX_V2_WINDOW)
+                                                as u64,
+                                        "smux v2 receive window exceeded on stream {}",
+                                        header.id
+                                    );
+                                }
                             }
                             deliver_data(ctx, &shared, payload).await?;
                         }
                     }
-                    3 => {}
+                    3 => {
+                        ensure!(header.length == 0, "smux NOP with payload");
+                    }
                     4 => {
+                        ensure!(header.version == 2, "smux UPD in version 1 session");
                         ensure!(header.length == 8, "smux UPD length {}", header.length);
                         let payload = read_payload(reader, 8).await?;
                         let consumed =
                             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                         let window =
                             u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                        ensure!(
+                            window as i64 <= MAX_PEER_WINDOW,
+                            "smux peer window too large: {window}"
+                        );
                         if let Some(shared) = get_stream(ctx, header.id) {
                             {
                                 let mut state =
                                     shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                let inflight = state.written.wrapping_sub(consumed) as i32;
+                                ensure!(inflight >= 0, "smux peer consumed more than written");
                                 state.peer_consumed = consumed;
                                 state.peer_window = window;
                             }
@@ -2448,6 +2665,11 @@ async fn client_frame_reader_loop<R: AsyncRead + Unpin>(
                     "unsupported yamux version {}",
                     header.version
                 );
+                ensure!(
+                    header.flags & !0x000f == 0,
+                    "invalid yamux flags {:#x}",
+                    header.flags
+                );
                 match header.kind {
                     2 => {
                         if header.flags & 1 != 0 {
@@ -2456,6 +2678,14 @@ async fn client_frame_reader_loop<R: AsyncRead + Unpin>(
                     }
                     3 => return Ok(()), // goaway
                     0 | 1 => {
+                        // The server never opens streams to us; a
+                        // SYN here is a protocol violation, not a
+                        // stream to adopt.
+                        ensure!(
+                            header.flags & 1 == 0,
+                            "yamux SYN from server on stream {}",
+                            header.id
+                        );
                         let shared = get_stream(ctx, header.id);
                         if header.kind == 1 {
                             if let Some(shared) = &shared {
@@ -2466,6 +2696,11 @@ async fn client_frame_reader_loop<R: AsyncRead + Unpin>(
                                         let mut state =
                                             shared.state.lock().unwrap_or_else(|e| e.into_inner());
                                         state.send_window += header.length as i64;
+                                        ensure!(
+                                            state.send_window <= MAX_PEER_WINDOW,
+                                            "yamux send window overflow on stream {}",
+                                            header.id
+                                        );
                                     }
                                     shared.wake_writers();
                                 }
@@ -2493,7 +2728,18 @@ async fn client_frame_reader_loop<R: AsyncRead + Unpin>(
                             {
                                 let mut state =
                                     shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                ensure!(
+                                    !state.fin_received,
+                                    "yamux data after FIN on stream {}",
+                                    header.id
+                                );
                                 state.received += payload.len() as u64;
+                                let buffered = state.received - state.consumed;
+                                ensure!(
+                                    buffered <= YAMUX_INITIAL_WINDOW as u64,
+                                    "yamux receive window exceeded on stream {}",
+                                    header.id
+                                );
                             }
                             deliver_data(ctx, &shared, payload).await?;
                         }
@@ -2505,7 +2751,7 @@ async fn client_frame_reader_loop<R: AsyncRead + Unpin>(
                             }
                             let _ = shared.data_tx.send(ReadEvent::Fin);
                             shared.wake_writers();
-                            ctx.lock_streams().remove(&header.id);
+                            ctx.remove_stream_if_current(&shared);
                         }
                     }
                     other => bail!("unsupported yamux frame type {other} from server"),
@@ -2539,7 +2785,7 @@ pub async fn serve_socks_udp_associate(
     .await?;
     let mut mux = pool.open_udp().await?;
     let mut client: Option<SocketAddr> = None;
-    let mut buffer = vec![0u8; u16::MAX as usize + 512];
+    let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
     let mut control_byte = [0u8; 1];
     loop {
         tokio::select! {

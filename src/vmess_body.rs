@@ -458,6 +458,52 @@ impl<W: AsyncWrite + Unpin> BodyWriter<W> {
         Ok(())
     }
 
+    /// Like `write_all_plain`, but also reports how many
+    /// plaintext bytes were fully handed to the inner writer
+    /// before any failure, so billing can refund exactly the
+    /// undelivered remainder. A chunk whose frame write fails
+    /// part-way counts as undelivered (the peer cannot decrypt
+    /// a partial frame); completed chunks count in full. In raw
+    /// mode the count is exact bytes written.
+    pub async fn write_all_plain_counted(&mut self, data: &[u8]) -> (usize, Result<()>) {
+        if data.is_empty() {
+            return (0, Ok(()));
+        }
+        if self.finished {
+            return (
+                0,
+                Err(anyhow::anyhow!("VMess body writer already finished")),
+            );
+        }
+        if self.state.raw_mode() {
+            let mut written = 0usize;
+            while written < data.len() {
+                match self.inner.write(&data[written..]).await {
+                    Ok(0) => {
+                        return (
+                            written,
+                            Err(anyhow::anyhow!("write raw VMess body returned zero")),
+                        );
+                    }
+                    Ok(n) => written += n,
+                    Err(error) => {
+                        return (written, Err(error).context("write raw VMess body"));
+                    }
+                }
+            }
+            return (written, Ok(()));
+        }
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = (offset + MAX_CHUNK_PLAIN_LEN).min(data.len());
+            if let Err(error) = self.write_chunk(&data[offset..end]).await {
+                return (offset, Err(error));
+            }
+            offset = end;
+        }
+        (offset, Ok(()))
+    }
+
     pub async fn write_packet_plain(&mut self, data: &[u8]) -> Result<()> {
         ensure!(!self.finished, "VMess body writer already finished");
         ensure!(

@@ -130,7 +130,13 @@ where
 {
     fn new(stream: S, role: WebSocketRole) -> Self {
         let (reader, writer) = split(stream);
-        let (tx, rx) = mpsc::channel(32);
+        // Bounded queue between the frame reader task and the
+        // consumer: each queued frame can be up to
+        // MAX_WEBSOCKET_FRAME, so depth directly multiplies the
+        // memory a fast sender can pin behind a slow consumer.
+        // 8 frames still pipelines bulk transfer (frames are
+        // typically <=64 KiB) at a quarter of the old exposure.
+        let (tx, rx) = mpsc::channel(8);
         let read_task = tokio::spawn(async move {
             if let Err(error) = read_frames(reader, tx.clone()).await {
                 let _ = tx.send(Err(format!("{error:?}"))).await;
@@ -326,6 +332,13 @@ where
         len as usize <= MAX_WEBSOCKET_FRAME,
         "WebSocket frame length {len} exceeds {MAX_WEBSOCKET_FRAME}"
     );
+    // RFC 6455: control frames carry at most 125 bytes. Rejecting
+    // larger ones also removes a pre-auth allocation vector via
+    // ping/pong/close frames with a huge declared length.
+    ensure!(
+        opcode < OPCODE_CLOSE || len <= 125,
+        "WebSocket control frame length {len} exceeds 125"
+    );
     let mut mask = [0u8; 4];
     if masked {
         reader
@@ -333,13 +346,11 @@ where
             .await
             .context("read WebSocket frame mask")?;
     }
-    let mut payload = vec![0u8; len as usize];
-    if len > 0 {
-        reader
-            .read_exact(&mut payload)
-            .await
-            .context("read WebSocket frame payload")?;
-    }
+    // Incremental: the declared length is peer-controlled and
+    // pre-auth, so never pre-allocate it (see io_util).
+    let mut payload = crate::io_util::read_exact_incremental(reader, len as usize)
+        .await
+        .context("read WebSocket frame payload")?;
     if masked {
         for (index, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[index % 4];

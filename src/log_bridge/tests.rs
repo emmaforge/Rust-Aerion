@@ -16,3 +16,29 @@ async fn bridges_tracing_events_to_receiver() {
     assert_eq!(entry.fields.get("user").map(String::as_str), Some("u1"));
     assert_eq!(entry.fields.get("bytes").map(String::as_str), Some("42"));
 }
+
+#[tokio::test]
+async fn full_subscriber_queue_drops_and_counts() {
+    let bridge = LogBridge::new();
+    let _rx = bridge.subscribe();
+    let subscriber = tracing_subscriber::registry().with(bridge.layer());
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..(LOG_BRIDGE_QUEUE + 5) {
+            tracing::info!("flood");
+        }
+    });
+    assert_eq!(bridge.dropped(), 5);
+}
+
+#[tokio::test]
+async fn closed_subscriber_is_pruned() {
+    let bridge = LogBridge::new();
+    let rx = bridge.subscribe();
+    drop(rx);
+    let subscriber = tracing_subscriber::registry().with(bridge.layer());
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!("nobody listening");
+    });
+    assert!(!bridge.has_subscribers());
+    assert_eq!(bridge.dropped(), 0);
+}

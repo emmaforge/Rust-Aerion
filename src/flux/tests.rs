@@ -1201,3 +1201,52 @@ async fn flux_origin_plain_http_works_with_tls_binding_disabled() -> Result<()> 
     let _ = srv.wait().await;
     Ok(())
 }
+
+#[test]
+fn prio_queue_is_bounded_and_only_pong_ack_drop() {
+    use super::frame::{FluxFrame, PRIO_QUEUE_FRAMES, try_send_prio};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(PRIO_QUEUE_FRAMES);
+    let pong = || FluxFrame::Pong {
+        seq: 1,
+        echo_micros: 2,
+        padding: bytes::Bytes::new(),
+    };
+    for _ in 0..PRIO_QUEUE_FRAMES {
+        assert!(try_send_prio(&tx, pong()));
+    }
+    // Full: Pong and StreamAck drop but report handled (no
+    // spurious channel migration); a load-bearing frame
+    // reports failure so its caller can migrate/fail.
+    assert!(try_send_prio(&tx, pong()));
+    assert!(try_send_prio(
+        &tx,
+        FluxFrame::StreamAck {
+            stream_id: 1,
+            ack_offset: 10,
+        }
+    ));
+    assert!(!try_send_prio(
+        &tx,
+        FluxFrame::StreamRst {
+            stream_id: 1,
+            code: 0,
+        }
+    ));
+    assert!(!try_send_prio(
+        &tx,
+        FluxFrame::Ping {
+            seq: 1,
+            sent_micros: 2,
+            padding: bytes::Bytes::new(),
+        }
+    ));
+    // Nothing beyond the bound was queued.
+    let mut queued = 0;
+    while rx.try_recv().is_ok() {
+        queued += 1;
+    }
+    assert_eq!(queued, PRIO_QUEUE_FRAMES);
+    // Closed queue fails even droppable frames.
+    drop(rx);
+    assert!(!try_send_prio(&tx, pong()));
+}

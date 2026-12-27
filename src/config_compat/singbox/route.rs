@@ -228,19 +228,19 @@ impl SingBoxRuleSet {
             (true, _) | (false, None) => path,
             (false, Some(source_dir)) => source_dir.join(path),
         };
+        // Operator-supplied local files, read with a cap (and
+        // regular-file check) so a wrong path cannot OOM or
+        // hang startup; 64 MiB is far above real rule-sets.
+        const MAX_RULE_SET_FILE_LEN: usize = 64 * 1024 * 1024;
         if format == "binary" {
-            let bytes = std::fs::read(&path).with_context(|| {
-                format!(
-                    "read sing-box local route.rule_set {} file {}",
-                    self.tag,
-                    path.display()
-                )
-            })?;
-            ensure!(
-                bytes.len() <= 64 * 1024 * 1024,
-                "sing-box local route.rule_set {} file is too large",
-                self.tag
-            );
+            let bytes = crate::io_util::read_regular_file_capped(&path, MAX_RULE_SET_FILE_LEN)
+                .with_context(|| {
+                    format!(
+                        "read sing-box local route.rule_set {} file {}",
+                        self.tag,
+                        path.display()
+                    )
+                })?;
             let rules = crate::srs::parse_srs(&bytes).with_context(|| {
                 format!(
                     "parse sing-box local route.rule_set {} binary file {}",
@@ -255,13 +255,14 @@ impl SingBoxRuleSet {
             );
             return Ok(CompiledRuleSet::Binary(Arc::new(rules)));
         }
-        let text = std::fs::read_to_string(&path).with_context(|| {
-            format!(
-                "read sing-box local route.rule_set {} file {}",
-                self.tag,
-                path.display()
-            )
-        })?;
+        let text = crate::io_util::read_regular_file_to_string_capped(&path, MAX_RULE_SET_FILE_LEN)
+            .with_context(|| {
+                format!(
+                    "read sing-box local route.rule_set {} file {}",
+                    self.tag,
+                    path.display()
+                )
+            })?;
         let source: SingBoxSourceRuleSet = serde_json::from_str(&text).with_context(|| {
             format!(
                 "parse sing-box local route.rule_set {} source file {}",
@@ -453,7 +454,12 @@ impl SingBoxRouteRule {
         for value in route_value_strings(self.domain_regex.as_ref())? {
             rule.domains.push(DomainMatcher::regex(&value)?);
         }
-        for value in route_value_strings(self.geosite.as_ref())? {
+        // Any geosite entry is unsupported here; report the first
+        // (a loop that always bails on iteration one is never_loop).
+        if let Some(value) = route_value_strings(self.geosite.as_ref())?
+            .into_iter()
+            .next()
+        {
             bail!("sing-box route.rules[{index}] geosite {value} requires geosite rule-set data");
         }
         for value in route_value_strings(self.ip_cidr.as_ref())? {

@@ -91,7 +91,11 @@ pub async fn run_http_connect_listener_until(
             accepted = crate::listener::accept_tcp(&listener) => accepted.context("accept HTTP CONNECT client")?,
             _ = stop.stopped() => return Ok(()),
         };
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         tokio::spawn(async move {
+            let _admission = admission;
             if let Err(error) = handle_http_connect(stream, config.upstream_socks).await {
                 tracing::warn!("HTTP CONNECT client {peer} failed: {error:?}");
             }
@@ -121,7 +125,7 @@ async fn handle_http_proxy_socks(
                     .await
                     .context("write pending HTTP proxy tunnel bytes to SOCKS client")?;
             }
-            tracing::info!("HTTP proxying {}", target_name(&target));
+            tracing::debug!("HTTP proxying {}", target_name(&target));
             if let Err(error) = copy_bidirectional(&mut local, &mut tunnel.stream)
                 .await
                 .context("relay HTTP proxy tunnel")
@@ -246,7 +250,14 @@ async fn http_proxy_connect(
 }
 
 pub async fn handle_http_connect(mut local: TcpStream, upstream_socks: SocketAddr) -> Result<()> {
-    let target = match read_connect_target(&mut local).await {
+    let target = match tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        read_connect_target(&mut local),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("read HTTP CONNECT request timed out"))
+    .and_then(|result| result)
+    {
         Ok(target) => target,
         Err(error) => {
             let _ = write_http_response(&mut local, 400, "Bad Request", None).await;
@@ -263,7 +274,7 @@ pub async fn handle_http_connect(mut local: TcpStream, upstream_socks: SocketAdd
         }
     };
     write_http_response(&mut local, 200, "Connection Established", None).await?;
-    tracing::info!(
+    tracing::debug!(
         "HTTP CONNECT {} via SOCKS {}",
         target_name(&target),
         upstream_socks
@@ -290,6 +301,10 @@ async fn read_connect_target(stream: &mut TcpStream) -> Result<ProxyTarget> {
             .await
             .context("read HTTP CONNECT request")?;
         request.push(byte[0]);
+        ensure!(
+            request.len() <= 16 * 1024,
+            "HTTP CONNECT request header is too large"
+        );
         if request.ends_with(b"\r\n\r\n") {
             break;
         }

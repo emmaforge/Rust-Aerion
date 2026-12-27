@@ -78,3 +78,12 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[profile.release]
+# Thin LTO: cross-crate inlining for the standalone binary at a
+# modest build-time cost. Deliberately NOT panic="abort" (the
+# library must stay unwind-safe for embedders) and NOT
+# target-cpu=native (release binaries run on unknown VPS CPUs).
+# Note: profiles are ignored when Aerion is a dependency, so
+# RsNode/NodeRS builds are unaffected either way.
+lto = "thin"

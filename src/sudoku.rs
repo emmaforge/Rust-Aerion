@@ -22,6 +22,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use x25519_dalek::{PublicKey, StaticSecret};
 
+/// Concurrent mux streams per Sudoku session.
+const MAX_MUX_STREAMS: usize = 256;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SudokuOptions {
@@ -532,7 +535,7 @@ fn tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let (mut read, mut write) = tokio::io::split(stream);
         let (mut plain_read, mut plain_write) = tokio::io::split(remote);
         let up = async {
-            let mut buf = [0; 32768];
+            let mut buf = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
             loop {
                 let n = plain_read.read(&mut buf).await?;
                 if n == 0 {
@@ -595,6 +598,9 @@ pub async fn run_sudoku_server_listener_with_core(
     credentials.snapshot(&core, &config.options)?;
     loop {
         let (stream, peer) = crate::listener::accept_tcp(&listener).await?;
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         let options = config.options.clone();
         let core = core.clone();
         let replays = replays.clone();
@@ -606,6 +612,7 @@ pub async fn run_sudoku_server_listener_with_core(
             }
         };
         tokio::spawn(async move {
+            let _admission = admission;
             let result=async {
                 let transport_keys = if options.http_mask { core.known_credentials() } else { Arc::from([]) };
                 let mut stream=tokio::time::timeout(Duration::from_secs(5),transport::server(stream,&options,&transport_keys)).await??;
@@ -817,7 +824,11 @@ async fn udp_server(stream: &mut Tunnel, session: CoreSession) -> Result<()> {
                 };
             if accepted {
                 session.record_download(payload.len()).await?;
-                write_datagram(&mut writer, &source, &payload).await?;
+                let written = write_datagram(&mut writer, &source, &payload).await;
+                if written.is_err() {
+                    session.unrecord_download(payload.len());
+                }
+                written?;
             }
         }
         #[allow(unreachable_code)]
@@ -837,7 +848,7 @@ async fn udp_client(
     let local_ip = local.peer_addr()?.ip();
     let (mut reader, mut writer) = tokio::io::split(upstream);
     let up = async {
-        let mut buf = [0; 65535];
+        let mut buf = crate::relay::UdpBuffer::acquire(65535);
         loop {
             let (n, source) = udp.recv_from(&mut buf).await?;
             let mut guard = peer.lock().await;
@@ -880,7 +891,7 @@ fn mux_client(stream: Tunnel) -> Tunnel {
         let write = tokio::sync::Mutex::new(write);
         let (mut plain_read, mut plain_write) = tokio::io::split(remote);
         let up = async {
-            let mut buf = [0; 32768];
+            let mut buf = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
             loop {
                 let n = plain_read.read(&mut buf).await?;
                 if n == 0 {
@@ -972,6 +983,15 @@ async fn mux_server(stream: Tunnel, session: CoreSession) -> Result<()> {
             match kind {
                 1 => {
                     ensure!(!streams.contains_key(&id), "duplicate Sudoku mux stream");
+                    if streams.len() >= MAX_MUX_STREAMS {
+                        // Refuse this stream with a reset frame
+                        // instead of erroring the whole mux
+                        // session: stream ids are client-chosen,
+                        // so without a cap one client could pin
+                        // unbounded tasks/sockets/duplex buffers.
+                        mux_frame(&mut *writer.lock().await, 4, id, b"too many streams").await?;
+                        continue;
+                    }
                     let (target, tail) = uot::read_socks_address(&payload)?;
                     ensure!(tail.is_empty(), "trailing Sudoku mux target");
                     let (local, mut remote) = tokio::io::duplex(65536);
@@ -994,7 +1014,7 @@ async fn mux_server(stream: Tunnel, session: CoreSession) -> Result<()> {
                         };
                         let send_output = output.clone();
                         let send = async move {
-                            let mut buf = [0; 32768];
+                            let mut buf = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
                             loop {
                                 let n = down.read(&mut buf).await?;
                                 if n == 0 {

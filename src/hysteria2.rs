@@ -50,11 +50,32 @@ const DEFAULT_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HY2_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
 const HY2_CONN_RECEIVE_WINDOW: u32 = 20 * 1024 * 1024;
 const HY2_MAX_INCOMING_STREAMS: u32 = 1024;
-const HY2_DATAGRAM_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+/// Datagram queue cap per connection (send and receive).
+/// Quinn allocates lazily as datagrams queue, so this bounds
+/// worst-case memory a peer can pin by flooding UDP faster
+/// than it drains: 2 MiB still queues ~1400 MTU-sized
+/// datagrams, far beyond any burst a UDP association absorbs
+/// usefully, at a quarter of the old 8 MiB exposure. The
+/// stream/connection flow-control windows above are untouched:
+/// those size the bandwidth-delay product for bulk TCP and
+/// slashing them would cap throughput on high-RTT paths.
+const HY2_DATAGRAM_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 const MAX_ADDRESS_LEN: u64 = 2048;
 const MAX_PADDING_LEN: u64 = 4096;
 const UDP_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Server UDP sessions per connection. Each session owns a
+/// socket (FD) plus two tasks, and session_id is client-chosen
+/// u32, so without a cap one authenticated client could pin
+/// unbounded FDs/tasks until the idle cleanup noticed. 1024
+/// concurrent UDP flows per connection is far above legitimate
+/// use; excess new sessions drop their datagram, existing
+/// sessions are unaffected.
+const MAX_SERVER_UDP_SESSIONS: usize = 1024;
+
+fn udp_session_creation_allowed(current: usize) -> bool {
+    current < MAX_SERVER_UDP_SESSIONS
+}
 const SALAMANDER_SALT_LEN: usize = 8;
 const SALAMANDER_KEY_LEN: usize = 32;
 const SALAMANDER_MIN_PASSWORD_LEN: usize = 4;
@@ -178,7 +199,9 @@ struct UdpMessage {
     fragment_id: u8,
     fragment_count: u8,
     address: String,
-    payload: Vec<u8>,
+    /// Slice of the received datagram (zero-copy decode); only
+    /// fragment reassembly materializes a fresh buffer.
+    payload: Bytes,
 }
 
 struct UdpFragmentBuffer {
@@ -190,11 +213,51 @@ struct UdpFragmentBuffer {
 type ServerUdpSessions = Arc<Mutex<HashMap<u32, Arc<ServerUdpSession>>>>;
 type ServerUdpFragments = Arc<Mutex<HashMap<(u32, u16), UdpFragmentBuffer>>>;
 
+/// Bounded per-session outbound queue between the connection's
+/// datagram dispatch task and the routed send. Dispatch must never
+/// await a send: one slow target (DNS resolution, routing, a full
+/// relay association) would otherwise head-of-line block every UDP
+/// session on the connection, reintroducing at the application
+/// layer exactly the blocking QUIC datagrams exist to avoid.
+/// 128 matches the RoutedUdpSocket reply queue; a full queue drops
+/// the datagram (UDP semantics — the sender retransmits if it
+/// cares) and the dropped packet is never billed, because billing
+/// happens inside `send_routed_counted` on the sender task.
+const UDP_OUTBOUND_QUEUE: usize = 128;
+
 struct ServerUdpSession {
-    socket: Arc<crate::server_routing::RoutedUdpSocket>,
-    core: CoreSession,
-    last_seen: StdMutex<Instant>,
+    /// Last packet in either direction; drives the idle reaper.
+    /// Shared with the response task so receive-only flows are
+    /// not reaped while responses are still arriving (the
+    /// uplink-only timestamp this replaced killed them after
+    /// the idle timeout despite active downlink traffic).
+    last_seen: Arc<StdMutex<Instant>>,
+    drops: crate::io_util::DropCounter,
+    /// Dispatch enqueues here; a dedicated per-session task drains
+    /// it in order, so per-session packet order is preserved while
+    /// different sessions send concurrently.
+    outbound: mpsc::Sender<(ProxyTarget, Bytes)>,
     response_handle: StdMutex<JoinHandle<()>>,
+    send_handle: StdMutex<JoinHandle<()>>,
+}
+
+impl ServerUdpSession {
+    /// A session whose response or send task has ended (send
+    /// error, quota, panic) would otherwise blackhole traffic
+    /// until the idle reaper noticed — and uplink packets keep
+    /// refreshing `last_seen`, so it might never notice. The
+    /// next datagram recreates the session instead.
+    fn is_dead(&self) -> bool {
+        self.response_handle
+            .lock()
+            .expect("HY2 UDP response handle poisoned")
+            .is_finished()
+            || self
+                .send_handle
+                .lock()
+                .expect("HY2 UDP send handle poisoned")
+                .is_finished()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +299,10 @@ impl Drop for ServerUdpSession {
         self.response_handle
             .lock()
             .expect("HY2 UDP response handle poisoned")
+            .abort();
+        self.send_handle
+            .lock()
+            .expect("HY2 UDP send handle poisoned")
             .abort();
     }
 }
@@ -530,7 +597,7 @@ impl Hysteria2Client {
             .inner
             .next_udp_packet_id
             .fetch_add(1, Ordering::Relaxed);
-        for datagram in encode_udp_datagrams(
+        for (datagram, _) in encode_udp_datagrams(
             session_id,
             packet_id,
             &target_name(target),
@@ -603,7 +670,7 @@ impl Hysteria2Client {
 
 impl Hysteria2TcpStream {
     pub async fn read_payload(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
         let Some(read) = self
             .recv
             .read(&mut buffer)
@@ -615,8 +682,7 @@ impl Hysteria2TcpStream {
         if read == 0 {
             return Ok(None);
         }
-        buffer.truncate(read);
-        Ok(Some(buffer))
+        Ok(Some(buffer.into_vec(read)))
     }
 
     pub async fn write_payload(&mut self, payload: &[u8]) -> Result<()> {
@@ -646,7 +712,10 @@ impl Hysteria2UdpSession {
         let Some(message) = self.incoming.recv().await else {
             return Ok(None);
         };
-        Ok(Some((parse_host_port(&message.address)?, message.payload)))
+        Ok(Some((
+            parse_host_port(&message.address)?,
+            message.payload.to_vec(),
+        )))
     }
 
     pub async fn close(mut self) {
@@ -769,20 +838,24 @@ pub async fn run_hysteria2_server_socket_with_core(
     let endpoint = build_server_endpoint(socket, &config)?;
     tracing::info!("Hysteria2 server listening on {}", endpoint.local_addr()?);
     while let Some(incoming) = endpoint.accept().await {
-        let passwords = core.known_credentials();
+        let Some(admission) = crate::admission::try_admit(incoming.remote_address()) else {
+            incoming.refuse();
+            continue;
+        };
         let cc_rx = config.cc_rx.clone();
         let udp = config.udp;
         let auth_timeout = config.auth_timeout;
         let masquerade = config.masquerade.clone();
         let core = core.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             let peer = incoming.remote_address();
             let started = std::time::Instant::now();
             tracing::debug!(%peer, stage = "quic_handshake_start", "Hysteria2 connection incoming");
             match incoming.await {
                 Ok(connection) => {
                     let (alpn, ech, sni) = handshake_log_fields(&connection);
-                    tracing::info!(
+                    tracing::debug!(
                         %peer,
                         stage = "quic_handshake_ok",
                         alpn,
@@ -793,7 +866,6 @@ pub async fn run_hysteria2_server_socket_with_core(
                     );
                     if let Err(error) = handle_hy2_connection(
                         connection,
-                        passwords,
                         cc_rx,
                         udp,
                         auth_timeout,
@@ -810,7 +882,7 @@ pub async fn run_hysteria2_server_socket_with_core(
                             "Hysteria2 connection failed: {error:?}"
                         );
                     } else {
-                        tracing::info!(
+                        tracing::debug!(
                             %peer,
                             stage = "connection_closed",
                             elapsed_ms = elapsed_ms(started),
@@ -957,7 +1029,7 @@ async fn handle_hy2_udp_associate(mut control: TcpStream, session: Hysteria2Clie
         let udp = udp.clone();
         let session = session.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, peer) = udp
                     .recv_from(&mut buffer)
@@ -1047,7 +1119,6 @@ fn handshake_log_fields(connection: &quinn::Connection) -> (String, String, Stri
 
 async fn handle_hy2_connection(
     connection: quinn::Connection,
-    passwords: Arc<[String]>,
     cc_rx: String,
     udp_enabled: bool,
     auth_timeout: Duration,
@@ -1058,7 +1129,6 @@ async fn handle_hy2_connection(
     let peer = connection.remote_address();
     let (mut h3, session) = authenticate_server(
         &connection,
-        &passwords,
         &cc_rx,
         udp_enabled,
         auth_timeout,
@@ -1095,6 +1165,31 @@ async fn handle_hy2_connection(
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let mut first = true;
+                    // Preface bound on the first read (stream type
+                    // byte): a uni stream that never sends must
+                    // not pin this drain task. After the first
+                    // bytes, control/QPACK streams legitimately
+                    // idle for the connection's lifetime.
+                    match tokio::time::timeout(
+                        crate::io_util::HANDSHAKE_TIMEOUT,
+                        recv.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(n))) if n > 0 => {
+                            tracing::debug!(
+                                stage = "post_auth_uni_stream",
+                                stream = ?stream_id,
+                                first_byte = buf[0],
+                                "Hysteria2 post-auth uni stream drained"
+                            );
+                            first = false;
+                        }
+                        _ => {
+                            let _ = recv.stop(quinn::VarInt::from_u32(0));
+                            return;
+                        }
+                    }
                     loop {
                         match recv.read(&mut buf).await {
                             Ok(Some(n)) => {
@@ -1129,7 +1224,7 @@ async fn handle_hy2_connection(
         // client cannot keep opening fresh streams on it.
         let accepted = tokio::select! {
             _ = session.cancelled() => {
-                tracing::info!(
+                tracing::debug!(
                     %peer,
                     stage = "session_cancelled",
                     elapsed_ms = elapsed_ms(started),
@@ -1147,7 +1242,7 @@ async fn handle_hy2_connection(
                 | quinn::ConnectionError::LocallyClosed
                 | quinn::ConnectionError::ConnectionClosed(_)),
             ) => {
-                tracing::info!(
+                tracing::debug!(
                     %peer,
                     stage = "accept_bi_closed",
                     elapsed_ms = elapsed_ms(started),
@@ -1202,7 +1297,10 @@ async fn handle_hy2_connection(
 /// filter duplicate control/encoder/decoder uni streams out
 /// below the h3 layer: the first of each type is passed through
 /// (with its peeked prefix replayed), later duplicates get
-/// STOP_SENDING on that stream only.
+/// STOP_SENDING on that stream only. Accepted streams also
+/// carry the uni receive budget (`crate::quic::H3UniRecvBudget`:
+/// frame-aware control cap plus cumulative cap for every kind),
+/// with the peeked prefix bytes counted against it.
 struct TolerantH3Connection {
     inner: h3_quinn::Connection,
     pending: Option<PendingUniStream>,
@@ -1219,8 +1317,11 @@ struct PendingUniStream {
 }
 
 struct PrefixedRecvStream {
+    /// Peeked bytes, already accounted against the budget in
+    /// `inner` before construction; replayed once, not
+    /// re-counted.
     prefix: Option<Bytes>,
-    inner: h3_quinn::RecvStream,
+    inner: crate::quic::BudgetedUniRecvStream,
 }
 
 impl h3::quic::RecvStream for PrefixedRecvStream {
@@ -1235,15 +1336,18 @@ impl h3::quic::RecvStream for PrefixedRecvStream {
                 return Poll::Ready(Ok(Some(prefix)));
             }
         }
-        self.inner.poll_data(cx)
+        <crate::quic::BudgetedUniRecvStream as h3::quic::RecvStream>::poll_data(&mut self.inner, cx)
     }
 
     fn stop_sending(&mut self, error_code: u64) {
-        self.inner.stop_sending(error_code);
+        <crate::quic::BudgetedUniRecvStream as h3::quic::RecvStream>::stop_sending(
+            &mut self.inner,
+            error_code,
+        );
     }
 
     fn recv_id(&self) -> h3::quic::StreamId {
-        self.inner.recv_id()
+        <crate::quic::BudgetedUniRecvStream as h3::quic::RecvStream>::recv_id(&self.inner)
     }
 }
 
@@ -1264,13 +1368,22 @@ fn peek_varint(buf: &[u8]) -> Option<u64> {
 
 impl h3::quic::OpenStreams<Bytes> for TolerantH3Connection {
     type SendStream = h3_quinn::SendStream<Bytes>;
-    type BidiStream = h3_quinn::BidiStream<Bytes>;
+    // Bidi receive halves carry the pre-decode HEADERS budget
+    // (see crate::quic::H3RecvBudget): max_field_section_size
+    // alone is checked only after h3 buffers the whole frame.
+    type BidiStream = crate::quic::BudgetedBidiStream;
 
     fn poll_open_bidi(
         &mut self,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<Self::BidiStream, h3::quic::StreamErrorIncoming>> {
-        self.inner.poll_open_bidi(cx)
+        match self.inner.poll_open_bidi(cx) {
+            Poll::Ready(Ok(stream)) => {
+                Poll::Ready(Ok(crate::quic::BudgetedBidiStream::new(stream)))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_open_send(
@@ -1291,13 +1404,22 @@ impl h3::quic::OpenStreams<Bytes> for TolerantH3Connection {
 
 impl h3::quic::Connection<Bytes> for TolerantH3Connection {
     type RecvStream = PrefixedRecvStream;
-    type OpenStreams = h3_quinn::OpenStreams;
+    type OpenStreams = crate::quic::BudgetedOpenStreams;
 
     fn poll_accept_bidi(
         &mut self,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<Self::BidiStream, h3::quic::ConnectionErrorIncoming>> {
-        <h3_quinn::Connection as h3::quic::Connection<Bytes>>::poll_accept_bidi(&mut self.inner, cx)
+        match <h3_quinn::Connection as h3::quic::Connection<Bytes>>::poll_accept_bidi(
+            &mut self.inner,
+            cx,
+        ) {
+            Poll::Ready(Ok(stream)) => {
+                Poll::Ready(Ok(crate::quic::BudgetedBidiStream::new(stream)))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_accept_recv(
@@ -1318,22 +1440,34 @@ impl h3::quic::Connection<Bytes> for TolerantH3Connection {
                     buf: Vec::new(),
                 });
             }
+            let mut closed_before_type = false;
             let pending = self.pending.as_mut().expect("pending set above");
             // Peek the stream-type varint (at most 8 bytes).
             while peek_varint(&pending.buf).is_none() && pending.buf.len() < 8 {
                 match pending.stream.poll_data(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(Some(chunk))) => {
+                        // A prefix larger than the whole uni
+                        // budget is over budget whatever the
+                        // stream type turns out to be; refuse it
+                        // without copying the chunk into `buf`.
+                        if pending.buf.len() + chunk.len() > crate::quic::H3_UNI_STREAM_BUDGET_BYTES
+                        {
+                            tracing::debug!(
+                                peer = %self.peer,
+                                stage = "uni_stream_over_budget",
+                                stream = ?pending.stream.recv_id(),
+                                "Hysteria2 uni stream prefix exceeded receive budget; dropping it"
+                            );
+                            pending.stream.stop_sending(crate::quic::H3_FRAME_ERROR);
+                            self.pending = None;
+                            break;
+                        }
                         pending.buf.extend_from_slice(&chunk);
                     }
                     Poll::Ready(Ok(None)) => {
-                        // Closed before/without a type header:
-                        // hand it to h3, which tolerates that.
-                        let pending = self.pending.take().expect("pending set");
-                        return Poll::Ready(Ok(PrefixedRecvStream {
-                            prefix: Some(Bytes::from(pending.buf)),
-                            inner: pending.stream,
-                        }));
+                        closed_before_type = true;
+                        break;
                     }
                     Poll::Ready(Err(error)) => {
                         tracing::debug!(
@@ -1345,17 +1479,51 @@ impl h3::quic::Connection<Bytes> for TolerantH3Connection {
                     }
                 }
             }
+            if closed_before_type {
+                // Closed before/without a type header: hand it
+                // to h3, which tolerates that. The prefix still
+                // counts against the uni budget.
+                let mut pending = self.pending.take().expect("pending set");
+                let mut budget = crate::quic::H3UniRecvBudget::default();
+                if let Err(error_code) = budget.process(&pending.buf) {
+                    pending.stream.stop_sending(error_code);
+                    continue;
+                }
+                return Poll::Ready(Ok(PrefixedRecvStream {
+                    prefix: Some(Bytes::from(pending.buf)),
+                    inner: crate::quic::BudgetedUniRecvStream::with_budget(pending.stream, budget),
+                }));
+            }
             let Some(pending) = self.pending.as_ref() else {
                 continue;
             };
             let stream_type = peek_varint(&pending.buf).unwrap_or(u64::MAX);
+            let mut pending = self.pending.take().expect("pending set");
+            // Count the peeked prefix against the uni budget
+            // before marking the type as seen: an over-budget
+            // first control/encoder/decoder stream is dropped
+            // with STOP_SENDING and must not make a later,
+            // well-formed retry stream look like a duplicate.
+            let mut budget = crate::quic::H3UniRecvBudget::default();
+            if let Err(error_code) = budget.process(&pending.buf) {
+                tracing::debug!(
+                    peer = %self.peer,
+                    stage = "uni_stream_over_budget",
+                    stream = ?pending.stream.recv_id(),
+                    stream_type,
+                    error_code,
+                    elapsed_ms = elapsed_ms(self.started),
+                    "Hysteria2 uni stream prefix exceeded receive budget; dropping it"
+                );
+                pending.stream.stop_sending(error_code);
+                continue;
+            }
             let duplicate = match stream_type {
                 0x00 => std::mem::replace(&mut self.seen_control, true),
                 0x02 => std::mem::replace(&mut self.seen_encoder, true),
                 0x03 => std::mem::replace(&mut self.seen_decoder, true),
                 _ => false,
             };
-            let mut pending = self.pending.take().expect("pending set");
             let stream_type_name = match stream_type {
                 0x00 => "control",
                 0x01 => "push",
@@ -1383,24 +1551,27 @@ impl h3::quic::Connection<Bytes> for TolerantH3Connection {
                     elapsed_ms = elapsed_ms(self.started),
                     "Hysteria2 duplicate HTTP/3 uni stream dropped (client retry transport)"
                 );
-                pending.stream.stop_sending(0x103);
+                pending
+                    .stream
+                    .stop_sending(crate::quic::H3_STREAM_CREATION_ERROR);
                 continue;
             }
             return Poll::Ready(Ok(PrefixedRecvStream {
                 prefix: Some(Bytes::from(pending.buf)),
-                inner: pending.stream,
+                inner: crate::quic::BudgetedUniRecvStream::with_budget(pending.stream, budget),
             }));
         }
     }
 
     fn opener(&self) -> Self::OpenStreams {
-        <h3_quinn::Connection as h3::quic::Connection<Bytes>>::opener(&self.inner)
+        crate::quic::BudgetedOpenStreams::new(<h3_quinn::Connection as h3::quic::Connection<
+            Bytes,
+        >>::opener(&self.inner))
     }
 }
 
 async fn authenticate_server(
     connection: &quinn::Connection,
-    passwords: &[String],
     cc_rx: &str,
     udp_enabled: bool,
     auth_timeout: Duration,
@@ -1428,7 +1599,7 @@ async fn authenticate_server(
     // against the grease + huge-settings combination while
     // sing-box/mihomo tolerate it.
     h3_builder.send_grease(false);
-    h3_builder.max_field_section_size(1_048_576);
+    h3_builder.max_field_section_size(crate::quic::H3_HEADERS_BUDGET_BYTES as u64);
     let mut h3 = h3_builder
         .build(TolerantH3Connection {
             inner: h3_quinn::Connection::new(connection.clone()),
@@ -1462,29 +1633,44 @@ async fn authenticate_server(
             }
             resolver = h3.accept() => resolver.context("accept Hysteria2 HTTP/3 request")?.context("Hysteria2 connection closed before auth")?,
         };
-        let (request, mut stream) = resolver
-            .resolve_request()
-            .await
-            .context("resolve Hysteria2 HTTP/3 request")?;
-        // Header names only — never values (Hysteria-Auth is a secret).
-        let header_names = request
-            .headers()
-            .keys()
-            .map(|name| name.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
+        // resolve_request waits for the request headers; it must
+        // stay inside the auth deadline or a peer that opens a
+        // stream and withholds headers pins the auth task (and its
+        // admission permit) past auth_timeout indefinitely.
+        let (request, mut stream) = tokio::select! {
+            _ = &mut timeout => {
+                tracing::warn!(
+                    %peer,
+                    stage = "auth_timeout_resolve",
+                    elapsed_ms = elapsed_ms(started),
+                    "Hysteria2 auth request headers timed out"
+                );
+                bail!("Hysteria2 auth request timed out")
+            }
+            resolved = resolver.resolve_request() => {
+                resolved.context("resolve Hysteria2 HTTP/3 request")?
+            }
+        };
         let is_auth = is_auth_request(&request);
-        tracing::info!(
+        tracing::debug!(
             %peer,
             stage = "h3_request_received",
             method = %request.method(),
             is_auth_request = is_auth,
-            header_names,
+            // Header names only — never values (Hysteria-Auth is
+            // a secret). Inline so the collect/join only runs
+            // when debug logging is actually enabled.
+            header_names = %request
+                .headers()
+                .keys()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
             elapsed_ms = elapsed_ms(started),
             "Hysteria2 HTTP/3 request received"
         );
         if !is_auth {
-            tracing::info!(
+            tracing::debug!(
                 %peer,
                 stage = "auth_rejected_not_auth_request",
                 elapsed_ms = elapsed_ms(started),
@@ -1499,10 +1685,16 @@ async fn authenticate_server(
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        if !passwords
-            .iter()
-            .any(|password| crate::protocol::constant_time_eq(auth.as_bytes(), password.as_bytes()))
-        {
+        // O(1) credential check via the core's password-hash
+        // index instead of an O(users) scan whose short-circuit
+        // timing leaked the matching user's position; the auth
+        // string is hashed first, so lookup timing cannot leak
+        // password bytes. Masquerade semantics preserved exactly:
+        // unknown credential -> masquerade and keep waiting;
+        // known credential whose session open fails (limits,
+        // revocation race) -> error propagates below, as before.
+        let auth_hash = crate::protocol::password_hash(&auth);
+        if core.validate_password_hash(&auth_hash).is_err() {
             tracing::warn!(
                 %peer,
                 stage = "auth_rejected_bad_credentials",
@@ -1513,9 +1705,8 @@ async fn authenticate_server(
             spawn_masquerade(masquerade.cloned(), request, stream);
             continue;
         }
-        let auth = auth.as_str();
         let session = core
-            .authenticate_from(auth, connection.remote_address())
+            .authenticate_password_hash_from(&auth_hash, connection.remote_address())
             .await?;
         let response = http::Response::builder()
             .status(http::StatusCode::from_u16(233).context("build Hysteria2 auth status")?)
@@ -1548,7 +1739,7 @@ async fn authenticate_server(
         let drained = tokio::time::timeout(Duration::from_secs(2), drain)
             .await
             .unwrap_or(0);
-        tracing::info!(
+        tracing::debug!(
             %peer,
             stage = "auth_body_drained",
             drained_bytes = drained,
@@ -1559,7 +1750,7 @@ async fn authenticate_server(
             .finish()
             .await
             .context("finish Hysteria2 auth stream")?;
-        tracing::info!(
+        tracing::debug!(
             %peer,
             stage = "auth_ok",
             udp_enabled,
@@ -1596,12 +1787,23 @@ fn spawn_masquerade<S>(
 ) where
     S: h3::quic::BidiStream<Bytes> + Send + 'static,
 {
+    // Aggregate cap: masquerade is unauthenticated, so serving
+    // tasks are rationed process-wide (see MasqueradeLimiter).
+    // Excess request streams are dropped rather than queued —
+    // under a probing flood the decoy degrades, the node does
+    // not accumulate unbounded tasks/buffers.
+    let limiter = masquerade::MasqueradeLimiter::global().clone();
+    let Some(task_permit) = limiter.try_acquire_task() else {
+        tracing::debug!("Hysteria2 masquerade concurrency cap reached; dropping request");
+        return;
+    };
     tokio::spawn(async move {
+        let _task_permit = task_permit;
         // Bounded: a prober that never finishes its request stream
         // must not pin the task (and its buffers) forever.
         let served = tokio::time::timeout(
             Duration::from_secs(30),
-            masquerade::serve_masquerade(config.as_ref(), request, &mut stream),
+            masquerade::serve_masquerade(config.as_ref(), &limiter, request, &mut stream),
         )
         .await;
         match served {
@@ -1649,7 +1851,13 @@ async fn handle_hy2_tcp_stream(
     // Rejecting the latter as a proxy request and answering with
     // TCP-response bytes corrupts the client's HTTP/3 layer and
     // can tear down the whole connection.
-    let request_id = match read_varint(&mut recv).await {
+    // One shared preface deadline for classification + target.
+    let preface_deadline = tokio::time::Instant::now() + crate::io_util::HANDSHAKE_TIMEOUT;
+    let request_id = match tokio::time::timeout_at(preface_deadline, read_varint(&mut recv))
+        .await
+        .context("Hysteria2 stream preface timed out")
+        .and_then(|result| result)
+    {
         Ok(request_id) => request_id,
         Err(error) => {
             write_tcp_response(&mut send, 1, &error.to_string()).await?;
@@ -1679,11 +1887,23 @@ async fn handle_hy2_tcp_stream(
             stream_elapsed_ms = elapsed_ms(stream_started),
             "Hysteria2 post-auth HTTP/3 request stream; answering auth-ok"
         );
-        handle_post_auth_headers_frame(&mut recv, &mut send, cc_rx, udp_enabled).await?;
+        tokio::time::timeout_at(
+            preface_deadline,
+            handle_post_auth_headers_frame(&mut recv, &mut send, cc_rx, udp_enabled),
+        )
+        .await
+        .context("Hysteria2 post-auth headers preface timed out")??;
         let _ = send.finish();
         return Ok(());
     }
-    let target = match read_tcp_request_after_id(&mut recv, request_id).await {
+    let target = match tokio::time::timeout_at(
+        preface_deadline,
+        read_tcp_request_after_id(&mut recv, request_id),
+    )
+    .await
+    .context("Hysteria2 stream preface timed out")
+    .and_then(|result| result)
+    {
         Ok(target) => target,
         Err(error) => {
             tracing::warn!(
@@ -1804,7 +2024,14 @@ async fn handle_server_udp_datagrams(
         )
         .await
         {
-            Ok(session) => session,
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                tracing::debug!(
+                    session_id = message.session_id,
+                    "Hysteria2 UDP session limit reached; dropping datagram"
+                );
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(
                     ?error,
@@ -1814,54 +2041,108 @@ async fn handle_server_udp_datagrams(
                 continue;
             }
         };
-        if let Err(error) = udp_session
-            .socket
-            .send_routed_counted(&session, &target, &message.payload)
-            .await
+        // Enqueue only: the per-session sender task performs the
+        // routed, billed send. A full queue drops this datagram
+        // rather than stalling dispatch for every other session.
+        if udp_session
+            .outbound
+            .try_send((target, message.payload))
+            .is_err()
+            && let Some(total) = udp_session.drops.record()
         {
-            tracing::debug!(?error, target = %target_name(&target), "send Hysteria2 UDP payload failed");
+            tracing::debug!(
+                session_id = message.session_id,
+                total,
+                "Hysteria2 UDP outbound queue full; dropping datagrams"
+            );
         }
-        let session = udp_session;
-        *session
+        *udp_session
             .last_seen
             .lock()
             .expect("HY2 UDP session time poisoned") = Instant::now();
     }
 }
 
+/// `Ok(None)` = session cap reached; caller drops the datagram.
 async fn get_or_create_server_udp_session(
     session_id: u32,
     connection: &quinn::Connection,
     sessions: &ServerUdpSessions,
     core: CoreSession,
-) -> Result<Arc<ServerUdpSession>> {
-    if let Some(session) = sessions.lock().await.get(&session_id).cloned() {
-        return Ok(session);
+) -> Result<Option<Arc<ServerUdpSession>>> {
+    {
+        let mut sessions = sessions.lock().await;
+        if let Some(session) = sessions.get(&session_id).cloned() {
+            if !session.is_dead() {
+                return Ok(Some(session));
+            }
+            sessions.remove(&session_id);
+        }
+        if !udp_session_creation_allowed(sessions.len()) {
+            return Ok(None);
+        }
     }
     let socket = Arc::new(crate::server_routing::RoutedUdpSocket::bind_dual_stack().await?);
+    let last_seen = Arc::new(StdMutex::new(Instant::now()));
     let response_socket = socket.clone();
     let response_connection = connection.clone();
     let response_core = core.clone();
+    let response_last_seen = last_seen.clone();
     let handle = tokio::spawn(async move {
         if let Err(error) = relay_server_udp_responses(
             session_id,
             response_socket,
             response_connection,
             response_core,
+            response_last_seen,
         )
         .await
         {
             tracing::warn!(?error, session_id, "Hysteria2 UDP response relay failed");
         }
     });
-    let session = Arc::new(ServerUdpSession {
-        socket,
-        core,
-        last_seen: StdMutex::new(Instant::now()),
-        response_handle: StdMutex::new(handle),
+    let (outbound, mut outbound_rx) = mpsc::channel::<(ProxyTarget, Bytes)>(UDP_OUTBOUND_QUEUE);
+    let send_socket = socket.clone();
+    let send_core = core.clone();
+    let send_handle = tokio::spawn(async move {
+        while let Some((target, payload)) = outbound_rx.recv().await {
+            if let Err(error) = send_socket
+                .send_routed_counted(&send_core, &target, &payload)
+                .await
+            {
+                tracing::debug!(
+                    ?error,
+                    session_id,
+                    target = %target_name(&target),
+                    "send Hysteria2 UDP payload failed"
+                );
+            }
+        }
     });
-    sessions.lock().await.insert(session_id, session.clone());
-    Ok(session)
+    let session = Arc::new(ServerUdpSession {
+        last_seen,
+        drops: crate::io_util::DropCounter::new(),
+        outbound,
+        response_handle: StdMutex::new(handle),
+        send_handle: StdMutex::new(send_handle),
+    });
+    {
+        let mut sessions = sessions.lock().await;
+        if let Some(existing) = sessions.get(&session_id).cloned() {
+            if !existing.is_dead() {
+                return Ok(Some(existing));
+            }
+            sessions.remove(&session_id);
+        }
+        // Re-check at insert: concurrent creators must not
+        // overshoot the cap. Dropping `session` aborts its
+        // response/send tasks via Drop.
+        if !udp_session_creation_allowed(sessions.len()) {
+            return Ok(None);
+        }
+        sessions.insert(session_id, session.clone());
+    }
+    Ok(Some(session))
 }
 
 async fn relay_server_udp_responses(
@@ -1869,6 +2150,7 @@ async fn relay_server_udp_responses(
     socket: Arc<crate::server_routing::RoutedUdpSocket>,
     connection: quinn::Connection,
     core: CoreSession,
+    last_seen: Arc<StdMutex<Instant>>,
 ) -> Result<()> {
     loop {
         let (source, payload) = tokio::select! {
@@ -1876,17 +2158,27 @@ async fn relay_server_udp_responses(
             closed = connection.closed() => { debug_connection_closed_as_udp_end(closed); return Ok(()); }
             result = socket.recv() => result.context("receive Hysteria2 UDP response")?,
         };
-        core.record_download(payload.len()).await?;
-        for datagram in encode_udp_datagrams(
+        *last_seen.lock().expect("HY2 UDP session time poisoned") = Instant::now();
+        // Encode before charging so an encode failure does not
+        // bill an undelivered packet; refund the unsent fragment
+        // payload if a datagram send fails (mirrors Hysteria).
+        let datagrams = encode_udp_datagrams(
             session_id,
             next_udp_packet_id(),
             &target_name(&source),
             &payload,
             connection.max_datagram_size(),
-        )? {
-            connection
-                .send_datagram(datagram)
-                .context("send Hysteria2 UDP response datagram")?;
+        )?;
+        core.record_download(payload.len()).await?;
+        let mut unsent = payload.len();
+        for (datagram, chunk_len) in datagrams {
+            match connection.send_datagram(datagram) {
+                Ok(()) => unsent -= chunk_len,
+                Err(error) => {
+                    core.unrecord_download(unsent);
+                    return Err(error).context("send Hysteria2 UDP response datagram");
+                }
+            }
         }
     }
 }
@@ -2100,6 +2392,9 @@ fn hy2_transport_config(congestion_control: &str) -> Result<quinn::TransportConf
         // belongs in the shared config so the server side gets it
         // (quinn default is only 100, stalling stream 101+).
         .max_concurrent_bidi_streams(VarInt::from_u32(HY2_MAX_INCOMING_STREAMS))
+        // Uni streams are only H3 control/QPACK (+ retry
+        // duplicates); cap well below the bidi budget.
+        .max_concurrent_uni_streams(VarInt::from_u32(64))
         .stream_receive_window(VarInt::from_u32(HY2_STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(HY2_CONN_RECEIVE_WINDOW))
         .send_window(u64::from(HY2_CONN_RECEIVE_WINDOW))
@@ -2420,7 +2715,8 @@ where
     Ok(())
 }
 
-fn decode_udp_message(mut bytes: &[u8]) -> Result<UdpMessage> {
+fn decode_udp_message(datagram: &Bytes) -> Result<UdpMessage> {
+    let mut bytes: &[u8] = datagram;
     ensure!(bytes.len() >= 8, "Hysteria2 UDP datagram is too short");
     let session_id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let packet_id = u16::from_be_bytes([bytes[4], bytes[5]]);
@@ -2438,6 +2734,7 @@ fn decode_udp_message(mut bytes: &[u8]) -> Result<UdpMessage> {
         "Hysteria2 UDP address is truncated"
     );
     let (address, payload) = bytes.split_at(address_len as usize);
+    let payload_offset = datagram.len() - payload.len();
     Ok(UdpMessage {
         session_id,
         packet_id,
@@ -2446,10 +2743,9 @@ fn decode_udp_message(mut bytes: &[u8]) -> Result<UdpMessage> {
         address: std::str::from_utf8(address)
             .context("decode Hysteria2 UDP address")?
             .to_string(),
-        payload: payload.to_vec(),
+        payload: datagram.slice(payload_offset..),
     })
 }
-
 fn encode_udp_message(message: &UdpMessage) -> Result<Vec<u8>> {
     let address = message.address.as_bytes();
     let mut encoded = Vec::with_capacity(8 + address.len() + message.payload.len() + 8);
@@ -2466,13 +2762,15 @@ fn encode_udp_message(message: &UdpMessage) -> Result<Vec<u8>> {
 /// Encode straight to wire datagrams: the unfragmented common
 /// case is one allocation + one payload copy (was payload
 /// to_vec + encode copy + Bytes::from).
+/// Returns each datagram with the payload bytes it carries, so
+/// billing can refund exactly the unsent fragments on failure.
 fn encode_udp_datagrams(
     session_id: u32,
     packet_id: u16,
     address: &str,
     payload: &[u8],
     max_datagram_size: Option<usize>,
-) -> Result<Vec<Bytes>> {
+) -> Result<Vec<(Bytes, usize)>> {
     let max_datagram_size = max_datagram_size.unwrap_or(usize::MAX);
     let header_len = encoded_udp_header_len(address)?;
     let encode_one = |fragment_id: u8, fragment_count: u8, chunk: &[u8]| -> Result<Bytes> {
@@ -2487,7 +2785,7 @@ fn encode_udp_datagrams(
         Ok(Bytes::from(encoded))
     };
     if header_len + payload.len() <= max_datagram_size {
-        return Ok(vec![encode_one(0, 1, payload)?]);
+        return Ok(vec![(encode_one(0, 1, payload)?, payload.len())]);
     }
     ensure!(
         header_len < max_datagram_size,
@@ -2502,7 +2800,12 @@ fn encode_udp_datagrams(
     payload
         .chunks(fragment_payload_len)
         .enumerate()
-        .map(|(index, chunk)| encode_one(index as u8, fragment_count as u8, chunk))
+        .map(|(index, chunk)| {
+            Ok((
+                encode_one(index as u8, fragment_count as u8, chunk)?,
+                chunk.len(),
+            ))
+        })
         .collect()
 }
 
@@ -2562,7 +2865,7 @@ async fn reassemble_udp_message(
     );
     let Some(payload) = entry
         .fragments
-        .insert(message.fragment_id, message.payload)?
+        .insert(message.fragment_id, message.payload.to_vec())?
     else {
         return Ok(None);
     };
@@ -2575,7 +2878,7 @@ async fn reassemble_udp_message(
         fragment_id: 0,
         fragment_count: 1,
         address: entry.address,
-        payload,
+        payload: Bytes::from(payload),
     }))
 }
 

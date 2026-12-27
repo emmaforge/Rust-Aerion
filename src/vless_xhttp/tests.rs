@@ -107,14 +107,15 @@ async fn spawn_echo_server(transport: VlessTransportConfig) -> u16 {
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, peer)) = listener.accept().await else {
                 return;
             };
             let transport = transport.clone();
             tokio::spawn(async move {
-                let _ = crate::vless_transport::serve_server_transport(
+                let _ = crate::vless_transport::serve_server_transport_from(
                     stream,
                     &transport,
+                    Some(peer),
                     |mut stream| async move {
                         let mut buffer = vec![0u8; 65536];
                         loop {
@@ -250,6 +251,251 @@ async fn packet_up_reorders_and_rejects_duplicates() {
     )
     .await;
     assert!(read_head(&mut packet).await.contains("400"));
+}
+
+// ---------------------------------------------------------------------------
+// Pre-auth session bounds: source-IP binding, incomplete pool, rate
+// ---------------------------------------------------------------------------
+
+fn options_with_limits(limits: SessionLimits) -> Arc<XhttpOptions> {
+    Arc::new(XhttpOptions {
+        sessions: Arc::new(SessionTable::with_limits(limits)),
+        ..XhttpOptions::default()
+    })
+}
+
+fn small_limits() -> SessionLimits {
+    SessionLimits {
+        max_sessions: 16,
+        max_incomplete: 4,
+        max_incomplete_per_ip: 2,
+        max_new_per_ip_per_min: 100,
+        bind_ip: true,
+    }
+}
+
+fn peer(ip: &str) -> Option<SocketAddr> {
+    Some(format!("{ip}:12345").parse().unwrap())
+}
+
+#[tokio::test]
+async fn session_bound_to_first_leg_source_ip() {
+    let options = options_with_limits(small_limits());
+    let (session, handler) = options
+        .sessions
+        .get_or_create("bound-session", &options, peer("192.0.2.1"))
+        .unwrap();
+    assert!(handler.is_some());
+    // Same source joins; the IPv4-mapped form of it joins too.
+    let (joined, handler) = options
+        .sessions
+        .get_or_create("bound-session", &options, peer("192.0.2.1"))
+        .unwrap();
+    assert!(handler.is_none());
+    assert!(Arc::ptr_eq(&session, &joined));
+    assert!(
+        options
+            .sessions
+            .get_or_create("bound-session", &options, peer("[::ffff:192.0.2.1]"))
+            .is_ok()
+    );
+    // A different source is rejected and the session is untouched:
+    // known-id injection/preemption from another address fails,
+    // and the legitimate owner can still join afterwards.
+    let error =
+        match options
+            .sessions
+            .get_or_create("bound-session", &options, peer("198.51.100.9"))
+        {
+            Ok(_) => panic!("foreign leg must be rejected"),
+            Err(error) => error,
+        };
+    assert_eq!(reject_status(&error), 400);
+    assert!(!session.is_closed());
+    assert!(
+        options
+            .sessions
+            .get_or_create("bound-session", &options, peer("192.0.2.1"))
+            .is_ok()
+    );
+    session.close();
+}
+
+#[tokio::test]
+async fn incomplete_pool_caps_per_ip_and_global() {
+    let options = options_with_limits(small_limits());
+    // Per-IP cap: 2 incomplete from one source, third refused,
+    // another source still admitted.
+    let (first, _) = options
+        .sessions
+        .get_or_create("s1", &options, peer("192.0.2.1"))
+        .unwrap();
+    let (_second, _) = options
+        .sessions
+        .get_or_create("s2", &options, peer("192.0.2.1"))
+        .unwrap();
+    let error = match options
+        .sessions
+        .get_or_create("s3", &options, peer("192.0.2.1"))
+    {
+        Ok(_) => panic!("per-IP incomplete cap must refuse"),
+        Err(error) => error,
+    };
+    assert_eq!(reject_status(&error), 503);
+    let (_third, _) = options
+        .sessions
+        .get_or_create("s3", &options, peer("192.0.2.2"))
+        .unwrap();
+    let (_fourth, _) = options
+        .sessions
+        .get_or_create("s4", &options, peer("192.0.2.3"))
+        .unwrap();
+    // Global incomplete cap (4) now refuses any new session...
+    assert!(
+        options
+            .sessions
+            .get_or_create("s5", &options, peer("192.0.2.4"))
+            .is_err()
+    );
+    // ...until one session becomes established (both legs), which
+    // frees its incomplete slot without closing it.
+    assert!(!first.mark_download_attached());
+    assert!(!first.mark_stream_uplink());
+    let (_fifth, _) = options
+        .sessions
+        .get_or_create("s5", &options, peer("192.0.2.4"))
+        .unwrap();
+    // Closing an incomplete session also frees its slot.
+    _fifth.close();
+    assert!(
+        options
+            .sessions
+            .get_or_create("s6", &options, peer("192.0.2.5"))
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn new_session_creation_rate_limited_per_ip() {
+    let mut limits = small_limits();
+    limits.max_new_per_ip_per_min = 2;
+    let options = options_with_limits(limits);
+    for id in ["r1", "r2"] {
+        let (session, _) = options
+            .sessions
+            .get_or_create(id, &options, peer("192.0.2.1"))
+            .unwrap();
+        // Closing frees the incomplete slot but not the rate slot:
+        // create/close churn is what the rate limit bounds.
+        session.close();
+    }
+    let error = match options
+        .sessions
+        .get_or_create("r3", &options, peer("192.0.2.1"))
+    {
+        Ok(_) => panic!("creation rate limit must refuse"),
+        Err(error) => error,
+    };
+    assert_eq!(reject_status(&error), 429);
+    // Joining an existing session is not rate limited, and other
+    // sources are unaffected.
+    assert!(
+        options
+            .sessions
+            .get_or_create("r3", &options, peer("192.0.2.2"))
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn incomplete_deadline_runs_from_creation_not_activity() {
+    let options = options_with_limits(small_limits());
+    let (session, _) = options
+        .sessions
+        .get_or_create("idle-session", &options, peer("192.0.2.1"))
+        .unwrap();
+    session.touch();
+    assert!(!session.incomplete_expired(Instant::now()));
+    // Even with fresh activity, an incomplete session older than
+    // the timeout from creation is expired...
+    assert!(
+        session.incomplete_expired(
+            Instant::now() + INCOMPLETE_SESSION_TIMEOUT + Duration::from_secs(1)
+        )
+    );
+    // ...but an established session never expires this way.
+    assert!(!session.mark_download_attached());
+    assert!(!session.mark_stream_uplink());
+    assert!(!session.incomplete_expired(
+        Instant::now() + INCOMPLETE_SESSION_TIMEOUT + Duration::from_secs(3600)
+    ));
+    session.close();
+}
+
+/// End to end over HTTP/1.1: a packet post for a known session id
+/// from a different source IP (127.0.0.2) is rejected and does not
+/// disturb the session; the owner's post still echoes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn foreign_packet_post_rejected_session_survives() {
+    let transport = VlessTransportConfig::xhttp(
+        Some("/xhttp".to_string()),
+        Some("example.com".to_string()),
+        vec![],
+        Some("packet-up".to_string()),
+    )
+    .unwrap()
+    .for_server();
+    let port = spawn_echo_server(transport).await;
+    let session = "cccccccc-dddd-4eee-8fff-000000000000";
+    let mut download = raw_request(
+        port,
+        format!(
+            "GET /xhttp/{session} HTTP/1.1\r\nHost: example.com\r\n{}Connection: close\r\n\r\n",
+            padding_header()
+        ),
+    )
+    .await;
+    assert!(read_head(&mut download).await.contains("200"));
+
+    // Foreign source injects seq 0: rejected with 400.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let mut foreign = socket
+        .connect(format!("127.0.0.1:{port}").parse().unwrap())
+        .await
+        .unwrap();
+    foreign
+        .write_all(
+            format!(
+                "POST /xhttp/{session}/0 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n{}Connection: close\r\n\r\nEVIL",
+                padding_header()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    foreign.flush().await.unwrap();
+    assert!(read_head(&mut foreign).await.contains("400"));
+
+    // Owner's seq 0 is accepted and echoes; the foreign bytes
+    // never entered the stream.
+    let mut packet = raw_request(
+        port,
+        format!(
+            "POST /xhttp/{session}/0 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n{}Connection: close\r\n\r\nGOOD",
+            padding_header()
+        ),
+    )
+    .await;
+    assert!(read_head(&mut packet).await.contains("200"));
+    let echoed = tokio::time::timeout(Duration::from_secs(5), read_chunk(&mut download))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed, b"GOOD");
+    drop(download);
 }
 
 #[tokio::test]

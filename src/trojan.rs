@@ -1,12 +1,11 @@
 use crate::core::{CoreSession, ProxyCore, relay_bidirectional_counted};
-use crate::protocol::{ProxyTarget, constant_time_eq, target_name};
+use crate::protocol::{ProxyTarget, target_name};
 use crate::socket_protect;
 use crate::tls::{ServerTlsAcceptor, ServerTlsMaterial, TlsEchServerKeys};
 use crate::vless_transport::VlessTransportConfig;
 use crate::{reality, reality_tls_client, socks, tls, uot, utls, vless_transport};
 use anyhow::{Context, Result, bail, ensure};
 use rustls::pki_types::ServerName;
-use sha2::{Digest, Sha224};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -192,10 +191,14 @@ pub async fn run_trojan_server_with_core(
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept Trojan client")?;
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         let acceptor = acceptor.clone();
         let core = core.clone();
         let transport = transport.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             if let Err(error) =
                 handle_trojan_client(stream, acceptor, core, peer, transport, fallback, multiplex)
                     .await
@@ -263,7 +266,7 @@ async fn handle_trojan_socks_with_core(
                 }
             };
             socks::write_reply(&mut stream, socks::REPLY_SUCCEEDED).await?;
-            tracing::info!("Trojan proxying {}", target_name(&target));
+            tracing::debug!("Trojan proxying {}", target_name(&target));
             relay_bidirectional_counted(&mut stream, &mut server, session, "Trojan").await
         }
         socks::SocksRequest::UdpAssociate => {
@@ -315,7 +318,7 @@ async fn handle_trojan_udp_associate_counted(
         let writer = writer.clone();
         let session = session.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, peer) = udp
                     .recv_from(&mut buffer)
@@ -466,7 +469,7 @@ async fn handle_trojan_client(
             None => return Ok(()),
         },
     };
-    vless_transport::serve_server_transport(stream, &transport, |stream| {
+    vless_transport::serve_server_transport_from(stream, &transport, Some(peer), |stream| {
         handle_trojan_stream(stream, core.clone(), peer, fallback, multiplex)
     })
     .await
@@ -481,7 +484,7 @@ async fn handle_trojan_stream(
 ) -> Result<()> {
     let mut stream = CapturingStream::new(stream);
     match read_authenticated_trojan_request(&mut stream, &core).await {
-        Ok((credential, request)) => {
+        TrojanHandshake::Authenticated(credential, request) => {
             // Authenticated: the capture buffer is only needed for the
             // fallback path. Stop capturing so a long-lived connection
             // (especially a multiplex session) does not accumulate
@@ -500,35 +503,77 @@ async fn handle_trojan_stream(
                     let mut remote =
                         crate::server_routing::dial_tcp_routed(&session, &target, &mut stream)
                             .await?;
-                    tracing::info!("Trojan opened {}", target_name(&target));
+                    tracing::debug!("Trojan opened {}", target_name(&target));
                     relay_bidirectional_counted(&mut stream, &mut remote, session, "Trojan").await
                 }
                 TrojanRequest::UdpAssociate => relay_trojan_udp(stream, session).await,
             }
         }
-        Err(error) => {
+        TrojanHandshake::Unauthenticated(error) => {
             tracing::debug!("Trojan falling back after handshake failure: {error:?}");
             relay_trojan_fallback(stream, fallback).await
+        }
+        TrojanHandshake::AuthenticatedInvalid(error) => {
+            // The peer presented a *valid* auth hash but then sent
+            // a malformed/stalled request. Never relay the capture
+            // buffer to the fallback: it contains the reusable
+            // credential hash, which would land in the fallback
+            // server's logs. Close instead. (Only a full valid
+            // hash suppresses fallback; prefix matching would
+            // create a byte-by-byte hash-recovery oracle.)
+            tracing::debug!("Trojan closing authenticated-but-invalid request: {error:?}");
+            Err(error)
         }
     }
 }
 
-async fn read_authenticated_trojan_request<S>(
-    stream: &mut S,
-    core: &ProxyCore,
-) -> Result<(String, TrojanRequest)>
+enum TrojanHandshake {
+    Authenticated(Arc<str>, TrojanRequest),
+    /// No valid credential was presented; safe to fall back.
+    Unauthenticated(anyhow::Error),
+    /// A valid credential was presented but the request that
+    /// followed was malformed or stalled; must not fall back.
+    AuthenticatedInvalid(anyhow::Error),
+}
+
+async fn read_authenticated_trojan_request<S>(stream: &mut S, core: &ProxyCore) -> TrojanHandshake
 where
     S: AsyncRead + Unpin,
 {
+    // One deadline for the whole handshake, like every other
+    // server protocol: a slow-loris peer must not pin the
+    // connection (and its admission permit) indefinitely.
+    let deadline = tokio::time::Instant::now() + crate::io_util::HANDSHAKE_TIMEOUT;
     let mut auth_hex = [0u8; TROJAN_AUTH_LEN];
-    stream
-        .read_exact(&mut auth_hex)
-        .await
-        .context("read Trojan auth")?;
-    let credential = lookup_trojan_credential(core, &auth_hex)
-        .ok_or_else(|| anyhow::anyhow!("Trojan authentication failed"))?;
-    read_crlf(stream).await?;
-    Ok((credential, read_trojan_request(stream).await?))
+    match tokio::time::timeout_at(deadline, stream.read_exact(&mut auth_hex)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            return TrojanHandshake::Unauthenticated(
+                anyhow::Error::new(error).context("read Trojan auth"),
+            );
+        }
+        Err(_) => {
+            return TrojanHandshake::Unauthenticated(anyhow::anyhow!("read Trojan auth timed out"));
+        }
+    }
+    let Some(credential) = lookup_trojan_credential(core, &auth_hex) else {
+        return TrojanHandshake::Unauthenticated(anyhow::anyhow!("Trojan authentication failed"));
+    };
+    // Valid credential from here on: any failure is
+    // AuthenticatedInvalid so the captured hash is never relayed
+    // to the fallback server.
+    let request = tokio::time::timeout_at(deadline, async {
+        read_crlf(stream).await?;
+        read_trojan_request(stream).await
+    })
+    .await;
+    match request {
+        Ok(Ok(request)) => TrojanHandshake::Authenticated(credential, request),
+        Ok(Err(error)) => TrojanHandshake::AuthenticatedInvalid(error),
+        Err(_) => {
+            TrojanHandshake::AuthenticatedInvalid(anyhow::anyhow!("read Trojan request timed out"))
+        }
+    }
 }
 
 async fn relay_trojan_fallback<S>(
@@ -648,14 +693,15 @@ where
         async move {
             loop {
                 let (source, payload) = udp.recv().await.context("receive Trojan UDP response")?;
-                session.record_download(payload.len()).await?;
+                // Encode before charging so an encode failure
+                // does not bill an undelivered packet.
                 let packet = encode_trojan_udp_packet(&source, &payload)?;
-                writer
-                    .lock()
-                    .await
-                    .write_all(&packet)
-                    .await
-                    .context("write Trojan UDP response")?;
+                session.record_download(payload.len()).await?;
+                let written = writer.lock().await.write_all(&packet).await;
+                if written.is_err() {
+                    session.unrecord_download(payload.len());
+                }
+                written.context("write Trojan UDP response")?;
             }
         }
     };
@@ -676,7 +722,7 @@ where
     W: AsyncWrite + Unpin,
 {
     writer
-        .write_all(trojan_auth(password).as_bytes())
+        .write_all(&crate::protocol::trojan_auth_hex(password))
         .await
         .context("write Trojan auth")?;
     writer.write_all(b"\r\n").await?;
@@ -859,17 +905,6 @@ where
     Ok(u16::from_be_bytes(port))
 }
 
-fn trojan_auth(password: &str) -> String {
-    hex::encode(Sha224::digest(password.as_bytes()))
-}
-
-fn trojan_auth_hex(password: &str) -> [u8; TROJAN_AUTH_LEN] {
-    let encoded = trojan_auth(password);
-    let mut auth = [0u8; TROJAN_AUTH_LEN];
-    auth.copy_from_slice(encoded.as_bytes());
-    auth
-}
-
 fn ascii_lower_copy(bytes: &[u8; TROJAN_AUTH_LEN]) -> [u8; TROJAN_AUTH_LEN] {
     let mut lowered = *bytes;
     for byte in &mut lowered {
@@ -878,16 +913,16 @@ fn ascii_lower_copy(bytes: &[u8; TROJAN_AUTH_LEN]) -> [u8; TROJAN_AUTH_LEN] {
     lowered
 }
 
-fn lookup_trojan_credential(core: &ProxyCore, wire: &[u8; TROJAN_AUTH_LEN]) -> Option<String> {
+fn lookup_trojan_credential(core: &ProxyCore, wire: &[u8; TROJAN_AUTH_LEN]) -> Option<Arc<str>> {
+    // SHA224 hex for every credential is precomputed in the core
+    // snapshot map; the accept path only lowercases the wire
+    // bytes and does one O(1) lookup instead of an O(users)
+    // scan. The wire value is a hash of the password, so lookup
+    // timing cannot leak password bytes, and existence is
+    // already revealed by auth success vs fallback. See
+    // CredentialIndex in core.rs.
     let wire = ascii_lower_copy(wire);
-    let mut found = None;
-    for credential in core.known_credentials().iter() {
-        let expected = ascii_lower_copy(&trojan_auth_hex(credential));
-        if constant_time_eq(&wire, &expected) {
-            found = Some(credential.clone());
-        }
-    }
-    found
+    core.trojan_credentials().get(&wire).cloned()
 }
 
 #[cfg(test)]

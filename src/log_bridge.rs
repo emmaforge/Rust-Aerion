@@ -1,5 +1,12 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Per-subscriber queue depth. Log entries are droppable data:
+/// a subscriber that falls this far behind loses entries
+/// (counted in `LogBridge::dropped`) instead of pinning
+/// unbounded memory or backpressuring the logging task.
+const LOG_BRIDGE_QUEUE: usize = 1024;
 use tokio::sync::mpsc;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
@@ -15,7 +22,14 @@ pub struct LogEntry {
 
 #[derive(Clone, Default)]
 pub struct LogBridge {
-    subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<LogEntry>>>>,
+    subscribers: Arc<Mutex<Vec<mpsc::Sender<LogEntry>>>>,
+    /// Cached subscriber count so `on_event` can skip field
+    /// collection entirely when nobody is listening (the
+    /// common case: the layer may be installed with no
+    /// subscriber attached, and every event in the process
+    /// otherwise paid a BTreeMap plus per-field Strings).
+    subscriber_count: Arc<AtomicUsize>,
+    dropped: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -40,20 +54,42 @@ impl LogBridge {
         }
     }
 
-    pub fn subscribe(&self) -> mpsc::UnboundedReceiver<LogEntry> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.subscribers
+    pub fn subscribe(&self) -> mpsc::Receiver<LogEntry> {
+        let (tx, rx) = mpsc::channel(LOG_BRIDGE_QUEUE);
+        let mut subscribers = self
+            .subscribers
             .lock()
-            .expect("log bridge subscribers lock poisoned")
-            .push(tx);
+            .expect("log bridge subscribers lock poisoned");
+        subscribers.push(tx);
+        self.subscriber_count
+            .store(subscribers.len(), Ordering::Relaxed);
         rx
     }
 
+    /// Entries dropped because a subscriber's queue was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn has_subscribers(&self) -> bool {
+        self.subscriber_count.load(Ordering::Relaxed) > 0
+    }
+
     fn send(&self, entry: LogEntry) {
-        self.subscribers
+        let mut subscribers = self
+            .subscribers
             .lock()
-            .expect("log bridge subscribers lock poisoned")
-            .retain(|subscriber| subscriber.send(entry.clone()).is_ok());
+            .expect("log bridge subscribers lock poisoned");
+        subscribers.retain(|subscriber| match subscriber.try_send(entry.clone()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        });
+        self.subscriber_count
+            .store(subscribers.len(), Ordering::Relaxed);
     }
 }
 
@@ -62,6 +98,9 @@ where
     S: Subscriber,
 {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        if !self.bridge.has_subscribers() {
+            return;
+        }
         let metadata = event.metadata();
         let mut visitor = LogVisitor::default();
         event.record(&mut visitor);

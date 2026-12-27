@@ -237,7 +237,9 @@ impl MihomoRuleProvider {
     }
 
     fn load_rule_file(&self, name: &str, path: &Path) -> Result<Vec<String>> {
-        let text = std::fs::read_to_string(path)
+        // Capped regular-file read: operator-trusted, but a
+        // wrong path must not OOM/hang startup.
+        let text = crate::io_util::read_regular_file_to_string_capped(path, 64 * 1024 * 1024)
             .with_context(|| format!("read mihomo rule-provider {name} file {}", path.display()))?;
         match self
             .format

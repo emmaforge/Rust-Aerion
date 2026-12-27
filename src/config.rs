@@ -370,9 +370,26 @@ pub struct ServerFileConfig {
     pub nonce_pattern: Option<String>,
 }
 
+/// Cap on operator config files. Configs are operator-trusted,
+/// but a wrong path (log file, core dump, FIFO) must fail fast
+/// instead of OOMing or hanging startup; 16 MiB holds tens of
+/// thousands of nodes/users.
+pub(crate) const MAX_CONFIG_FILE_LEN: usize = 16 * 1024 * 1024;
+
+fn read_config_text(path: &Path, kind: &str) -> Result<String> {
+    crate::io_util::read_regular_file_to_string_capped(path, MAX_CONFIG_FILE_LEN).with_context(
+        || {
+            if kind.is_empty() {
+                format!("read config file {}", path.display())
+            } else {
+                format!("read {kind} config file {}", path.display())
+            }
+        },
+    )
+}
+
 pub fn load_config(path: &Path) -> Result<FileConfig> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("read config file {}", path.display()))?;
+    let text = read_config_text(path, "")?;
     if is_yaml(path) {
         let mut config: MihomoConfig = serde_yaml::from_str(&text)
             .with_context(|| format!("parse mihomo config file {}", path.display()))?;
@@ -401,8 +418,7 @@ pub fn load_config(path: &Path) -> Result<FileConfig> {
 }
 
 pub fn load_mihomo_config(path: &Path) -> Result<MihomoConfig> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("read mihomo config file {}", path.display()))?;
+    let text = read_config_text(path, "mihomo")?;
     let mut config: MihomoConfig = serde_yaml::from_str(&text)
         .with_context(|| format!("parse mihomo config file {}", path.display()))?;
     config.source_dir = path.parent().map(Path::to_path_buf);
@@ -410,15 +426,13 @@ pub fn load_mihomo_config(path: &Path) -> Result<MihomoConfig> {
 }
 
 pub fn load_xray_config(path: &Path) -> Result<XrayConfig> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("read xray config file {}", path.display()))?;
+    let text = read_config_text(path, "xray")?;
     serde_json::from_value(load_jsonc_value(&text)?)
         .with_context(|| format!("parse xray config file {}", path.display()))
 }
 
 pub fn load_singbox_config(path: &Path) -> Result<SingBoxConfig> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("read sing-box config file {}", path.display()))?;
+    let text = read_config_text(path, "sing-box")?;
     let mut config: SingBoxConfig = serde_json::from_value(load_jsonc_value(&text)?)
         .with_context(|| format!("parse sing-box config file {}", path.display()))?;
     config.source_dir = path.parent().map(Path::to_path_buf);

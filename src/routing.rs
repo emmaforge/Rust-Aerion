@@ -96,17 +96,33 @@ pub struct MatchInput<'a> {
 
 impl HeadlessRule {
     pub fn matches(&self, input: &MatchInput<'_>) -> bool {
+        self.matches_inner(input, false)
+    }
+
+    /// Like `matches`, for callers that already normalized
+    /// `input.domain` (the route-table decision path normalizes
+    /// once per packet; re-normalizing per headless rule was a
+    /// repeated scan of the same string).
+    pub(crate) fn matches_normalized_domain(&self, input: &MatchInput<'_>) -> bool {
+        self.matches_inner(input, true)
+    }
+
+    fn matches_inner(&self, input: &MatchInput<'_>, domain_normalized: bool) -> bool {
         match self {
-            Self::Default(rule) => rule.matches(input),
+            Self::Default(rule) => rule.matches_inner(input, domain_normalized),
             Self::Logical {
                 or_mode,
                 rules,
                 invert,
             } => {
                 let matched = if *or_mode {
-                    rules.iter().any(|rule| rule.matches(input))
+                    rules
+                        .iter()
+                        .any(|rule| rule.matches_inner(input, domain_normalized))
                 } else {
-                    rules.iter().all(|rule| rule.matches(input))
+                    rules
+                        .iter()
+                        .all(|rule| rule.matches_inner(input, domain_normalized))
                 };
                 matched != *invert
             }
@@ -125,11 +141,15 @@ impl HeadlessRule {
 
 impl HeadlessDefaultRule {
     pub fn matches(&self, input: &MatchInput<'_>) -> bool {
-        let matched = self.matches_conditions(input);
+        self.matches_inner(input, false)
+    }
+
+    fn matches_inner(&self, input: &MatchInput<'_>, domain_normalized: bool) -> bool {
+        let matched = self.matches_conditions(input, domain_normalized);
         matched != self.invert
     }
 
-    fn matches_conditions(&self, input: &MatchInput<'_>) -> bool {
+    fn matches_conditions(&self, input: &MatchInput<'_>, domain_normalized: bool) -> bool {
         if !self.networks.is_empty() && !self.networks.contains(&input.network) {
             return false;
         }
@@ -148,7 +168,11 @@ impl HeadlessDefaultRule {
             let Some(domain) = input.domain else {
                 return false;
             };
-            let domain = normalize_domain_cow(domain);
+            let domain = if domain_normalized {
+                Cow::Borrowed(domain)
+            } else {
+                normalize_domain_cow(domain)
+            };
             if !self.domains.iter().any(|m| m.matches(&domain))
                 && !self.domain_sets.iter().any(|s| s.matches_domain(&domain))
             {
@@ -212,13 +236,24 @@ pub enum DomainMatcher {
     Suffix(String),
     Keyword(String),
     Dotless(String),
-    Regex(Regex),
+    /// Boxed: a compiled `Regex` is far larger than the 24-byte
+    /// `String` variants, and geosite sets hold thousands of
+    /// matchers of which almost none are regexes — unboxed, every
+    /// matcher in the vec paid the regex size (data-oriented
+    /// design: size the common case, indirect the rare one).
+    Regex(Box<Regex>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A CIDR prefix in 18 bytes instead of the 32 an
+/// `(IpAddr, u8)` pair pads to: geoip sets hold tens of
+/// thousands of these and scan them linearly, so the smaller
+/// stride is also a cache-locality win. IPv4 networks live in
+/// the first 4 bytes with `v6 == false`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IpCidr {
-    network: IpAddr,
+    addr: [u8; 16],
     prefix: u8,
+    v6: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -254,11 +289,25 @@ impl RouteTable {
         network: RouteNetwork,
         context: &RouteContext,
     ) -> Result<RouteDecision> {
+        let needs_domain = self.rules.iter().any(|rule| rule.uses_domain());
+        self.try_decide_with_flags(target, network, context, needs_domain)
+    }
+
+    /// Decision with the table's `uses_domain` scan precomputed
+    /// by the caller (the server router caches it at build time;
+    /// rescanning every rule — including recursing into rule-sets
+    /// — per UDP packet was pure overhead).
+    pub(crate) fn try_decide_with_flags(
+        &self,
+        target: &ProxyTarget,
+        network: RouteNetwork,
+        context: &RouteContext,
+        needs_domain: bool,
+    ) -> Result<RouteDecision> {
         // Normalize the effective domain once per decision, not
         // once per rule evaluated (this runs per UDP packet).
         // Cow: already-normalized domains (the common case, and
         // sniffed domains are lowercased at the source) borrow.
-        let needs_domain = self.rules.iter().any(|rule| rule.uses_domain());
         let effective_domain: Option<Cow<'_, str>> = if needs_domain {
             match target {
                 ProxyTarget::Domain(host, _) => Some(normalize_domain_cow(host)),
@@ -342,8 +391,11 @@ impl RouteTable {
         name: impl AsRef<str>,
         path: impl AsRef<Path>,
     ) -> Result<()> {
-        let text = std::fs::read_to_string(path.as_ref())
-            .with_context(|| format!("read geoip route set {}", path.as_ref().display()))?;
+        // Capped regular-file read (geo lists are operator
+        // files; 64 MiB is far above real geoip/geosite text).
+        let text =
+            crate::io_util::read_regular_file_to_string_capped(path.as_ref(), 64 * 1024 * 1024)
+                .with_context(|| format!("read geoip route set {}", path.as_ref().display()))?;
         self.add_geoip_lines(name, text.lines())
     }
 
@@ -352,8 +404,9 @@ impl RouteTable {
         name: impl AsRef<str>,
         path: impl AsRef<Path>,
     ) -> Result<()> {
-        let text = std::fs::read_to_string(path.as_ref())
-            .with_context(|| format!("read geosite route set {}", path.as_ref().display()))?;
+        let text =
+            crate::io_util::read_regular_file_to_string_capped(path.as_ref(), 64 * 1024 * 1024)
+                .with_context(|| format!("read geosite route set {}", path.as_ref().display()))?;
         self.add_geosite_lines(name, text.lines())
     }
 }
@@ -427,7 +480,7 @@ impl RouteRule {
 
     /// Whether any condition of this rule reads the effective
     /// domain (directly, via geosite, or via a rule-set).
-    fn uses_domain(&self) -> bool {
+    pub(crate) fn uses_domain(&self) -> bool {
         !self.domains.is_empty()
             || !self.geosite_sets.is_empty()
             || self
@@ -583,10 +636,10 @@ impl RouteRule {
                 port: target_port(target),
                 network,
             };
-            let matched = self
-                .rule_sets
-                .iter()
-                .any(|set| set.iter().any(|rule| rule.matches(&input)));
+            let matched = self.rule_sets.iter().any(|set| {
+                set.iter()
+                    .any(|rule| rule.matches_normalized_domain(&input))
+            });
             if !matched {
                 return Ok(false);
             }
@@ -654,7 +707,7 @@ impl DomainMatcher {
             "route domain regex is too long ({} bytes)",
             pattern.len()
         );
-        Ok(Self::Regex(Regex::new(pattern)?))
+        Ok(Self::Regex(Box::new(Regex::new(pattern)?)))
     }
 
     pub fn wildcard(pattern: &str) -> Result<Self> {
@@ -819,11 +872,31 @@ impl IpCidr {
             IpAddr::V4(_) => ensure!(prefix <= 32, "invalid IPv4 prefix length {prefix}"),
             IpAddr::V6(_) => ensure!(prefix <= 128, "invalid IPv6 prefix length {prefix}"),
         }
-        Ok(Self { network, prefix })
+        let mut addr = [0u8; 16];
+        let v6 = match network {
+            IpAddr::V4(v4) => {
+                addr[..4].copy_from_slice(&v4.octets());
+                false
+            }
+            IpAddr::V6(v6) => {
+                addr = v6.octets();
+                true
+            }
+        };
+        Ok(Self { addr, prefix, v6 })
     }
 
     pub fn network(&self) -> IpAddr {
-        self.network
+        if self.v6 {
+            IpAddr::V6(std::net::Ipv6Addr::from(self.addr))
+        } else {
+            IpAddr::V4(std::net::Ipv4Addr::new(
+                self.addr[0],
+                self.addr[1],
+                self.addr[2],
+                self.addr[3],
+            ))
+        }
     }
 
     pub fn prefix(&self) -> u8 {
@@ -834,8 +907,9 @@ impl IpCidr {
         // Canonicalise IPv4-mapped IPv6 on both sides so a mapped
         // loopback/private address cannot bypass an IPv4 CIDR rule
         // (and vice versa).
-        let network = crate::srs::canonical_ip(self.network);
-        let prefix = match (self.network, network) {
+        let stored = self.network();
+        let network = crate::srs::canonical_ip(stored);
+        let prefix = match (stored, network) {
             (IpAddr::V6(_), IpAddr::V4(_)) => self.prefix.saturating_sub(96),
             _ => self.prefix,
         };
@@ -915,8 +989,13 @@ fn route_set_line(line: &str) -> Option<&str> {
 /// CIDRs blocked unconditionally by the server router (SSRF guard),
 /// mirroring xbnode's private-IP block in both kernels. Note this is
 /// deliberately wider than `is_private_ip`: CGNAT, benchmarking and
-/// documentation ranges are included.
+/// documentation ranges are included, as are the non-unicast ranges
+/// a proxy target must never be: `0.0.0.0/8` ("this network" —
+/// connecting to `0.0.0.0` reaches localhost on Linux, so it was a
+/// loopback bypass), `::/128` (unspecified), multicast
+/// (`224.0.0.0/4`, `ff00::/8`) and limited broadcast.
 pub const PRIVATE_BLOCK_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
     "10.0.0.0/8",
     "100.64.0.0/10",
     "127.0.0.0/8",
@@ -925,9 +1004,13 @@ pub const PRIVATE_BLOCK_CIDRS: &[&str] = &[
     "192.0.0.0/24",
     "192.168.0.0/16",
     "198.18.0.0/15",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+    "::/128",
+    "::1/128",
     "fc00::/7",
     "fe80::/10",
-    "::1/128",
+    "ff00::/8",
 ];
 
 pub fn is_private_ip(ip: IpAddr) -> bool {

@@ -11,6 +11,18 @@ use tokio::io::{
 const PIPE_CAPACITY: usize = 64 * 1024;
 const COPY_BUFFER_LEN: usize = 16 * 1024;
 const MAX_GRPC_FRAME: usize = 16 * 1024 * 1024;
+/// Bound on the decoded header list a peer may send us, server
+/// and client side alike (the `h2` default is 16 MiB). Legit
+/// VLESS/gRPC requests and responses carry a handful of small
+/// headers; 1 MiB matches the Naive/XHTTP h2 servers and the
+/// HTTP/3 field-section budget.
+const MAX_HEADER_LIST_SIZE: u32 = 1024 * 1024;
+
+fn h2_client_builder() -> h2::client::Builder {
+    let mut builder = h2::client::Builder::new();
+    builder.max_header_list_size(MAX_HEADER_LIST_SIZE);
+    builder
+}
 
 pub struct H2TransportStream {
     reader: DuplexStream,
@@ -56,7 +68,8 @@ pub async fn client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut client, connection) = h2::client::handshake(stream)
+    let (mut client, connection) = h2_client_builder()
+        .handshake(stream)
         .await
         .context("start VLESS HTTP/2 client connection")?;
     tokio::spawn(async move {
@@ -81,7 +94,8 @@ pub async fn grpc_client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut client, connection) = h2::client::handshake(stream)
+    let (mut client, connection) = h2_client_builder()
+        .handshake(stream)
         .await
         .context("start VLESS gRPC client connection")?;
     tokio::spawn(async move {
@@ -109,11 +123,19 @@ where
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
     let grpc = transport.kind == crate::vless_transport::VlessTransportKind::Grpc;
-    let mut connection = h2::server::Builder::new()
-        .max_concurrent_streams(128)
-        .handshake(stream)
-        .await
-        .context("accept proxy h2 connection")?;
+    // Bounded like every other server handshake: a peer that
+    // stalls inside the HTTP/2 preface/SETTINGS exchange must not
+    // pin the connection (and its admission permit) indefinitely.
+    let mut connection = tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        h2::server::Builder::new()
+            .max_concurrent_streams(128)
+            .max_header_list_size(MAX_HEADER_LIST_SIZE)
+            .handshake(stream),
+    )
+    .await
+    .context("accept proxy h2 connection timed out")?
+    .context("accept proxy h2 connection")?;
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -149,6 +171,16 @@ where
                         Err(error) => tracing::warn!("proxy h2 stream task failed: {error:?}"),
                     }
                 }
+            }
+            // Idle reaper: a connection with no active streams
+            // (never authenticated, or finished) must not pin its
+            // admission permit forever. The sleep restarts on
+            // every loop iteration, i.e. on every request or
+            // stream completion, so only a truly idle connection
+            // is closed; clients reopen on demand.
+            _ = tokio::time::sleep(std::time::Duration::from_secs(120)), if tasks.is_empty() => {
+                tracing::debug!("closing idle proxy h2 connection");
+                break;
             }
         }
     }
@@ -484,9 +516,10 @@ where
         length <= MAX_GRPC_FRAME,
         "gRPC frame length {length} exceeds {MAX_GRPC_FRAME}"
     );
-    let mut message = vec![0u8; length];
-    reader
-        .read_exact(&mut message)
+    // Incremental: the declared length is peer-controlled and
+    // pre-auth (up to 128 streams per connection), so never
+    // pre-allocate it (see io_util).
+    let message = crate::io_util::read_exact_incremental(reader, length)
         .await
         .context("read gRPC frame payload")?;
     let mut cursor = 0usize;

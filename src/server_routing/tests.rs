@@ -31,6 +31,22 @@ fn private_block_covers_xbnode_cidrs() {
         "[fc00::1]:80",
         "[fe80::1]:80",
         "[::1]:80",
+        // Non-unicast / unspecified ranges: 0.0.0.0 connects to
+        // localhost on Linux, so 0/8 was a loopback bypass.
+        "0.0.0.0:80",
+        "0.1.2.3:80",
+        "224.0.0.1:80",
+        "239.255.255.255:80",
+        "255.255.255.255:80",
+        "[::]:80",
+        "[ff02::1]:80",
+        // IPv4-mapped and Shadowrocket (`::ffff:0:a.b.c.d`) forms
+        // of blocked addresses must not bypass the IPv4 CIDRs.
+        "[::ffff:0.0.0.0]:80",
+        "[::ffff:127.0.0.1]:80",
+        "[::ffff:0:0.0.0.0]:80",
+        "[::ffff:0:127.0.0.1]:80",
+        "[::ffff:0:224.0.0.1]:80",
     ] {
         let target = ProxyTarget::Ip(target.parse().unwrap());
         assert_eq!(
@@ -41,7 +57,12 @@ fn private_block_covers_xbnode_cidrs() {
             "{target:?} must be blocked"
         );
     }
-    for target in ["8.8.8.8:53", "1.1.1.1:443", "[2606:4700:4700::1111]:53"] {
+    for target in [
+        "8.8.8.8:53",
+        "1.1.1.1:443",
+        "223.255.255.1:443",
+        "[2606:4700:4700::1111]:53",
+    ] {
         let target = ProxyTarget::Ip(target.parse().unwrap());
         assert_eq!(
             router
@@ -51,6 +72,42 @@ fn private_block_covers_xbnode_cidrs() {
             "{target:?} must pass"
         );
     }
+}
+
+/// The `private_block` flag alone (no block rule in the table, or
+/// the rule ordered after a direct/proxy rule) must still stop
+/// IP-literal targets in the block ranges, on TCP and UDP, and
+/// the DNS-rebinding resolved-address check must cover the
+/// unspecified/multicast ranges too.
+#[tokio::test]
+async fn private_block_flag_alone_blocks_ip_targets() {
+    let router = ServerRouter::new(table_with(vec![]), BTreeMap::new()).with_private_block(true);
+    for target in [
+        "0.0.0.0:80",
+        "0.9.9.9:80",
+        "224.0.0.1:53",
+        "[::]:80",
+        "[ff02::1]:53",
+        "[::ffff:0:127.0.0.1]:80",
+    ] {
+        let addr: SocketAddr = target.parse().unwrap();
+        assert!(router.resolved_ip_blocked(addr), "{target} resolved");
+        let target = ProxyTarget::Ip(addr);
+        assert_eq!(
+            router.check_udp(&target, None, b"payload").unwrap(),
+            UdpDecision::Block,
+            "{target:?} udp"
+        );
+        let error = match router.dial_tcp_no_sniff(&target, None).await {
+            Ok(_) => panic!("{target:?} dial must be blocked"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("private"),
+            "{target:?}: {error:#}"
+        );
+    }
+    assert!(!router.resolved_ip_blocked("8.8.8.8:53".parse().unwrap()));
 }
 
 #[test]
@@ -408,4 +465,81 @@ async fn routed_udp_relays_proxy_and_bills_once() {
     assert_eq!(snapshot.len(), 1);
     // 6 (proxy) + 7 (direct); the blocked packet is not billed.
     assert_eq!(snapshot[0].upload_bytes, 13);
+}
+
+/// Quota gate on the sniffed prefix: charge happens before the
+/// write, so a quota-exhausted session's peeked bytes are never
+/// delivered to the destination.
+#[tokio::test]
+async fn dial_tcp_quota_exhausted_sends_no_sniffed_prefix() {
+    use crate::core::{CoreUser, ProxyCore};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buffer = [0u8; 4096];
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            let _ = tx.send(buffer[..read].to_vec()).await;
+        }
+    });
+    // A protocol rule forces sniffing for IP targets.
+    let mut rule = RouteRule::new(RouteDecision::Block);
+    rule.protocols.push("bittorrent".to_string());
+    let router = ServerRouter::new(table_with(vec![rule]), BTreeMap::new())
+        .with_sniff_timeout(Duration::from_millis(500));
+
+    let mut user = CoreUser::password("u1", "secret");
+    user.quota_bytes = Some(4);
+    let core = ProxyCore::new(vec![user]).unwrap();
+    let session = core.authenticate("secret").await.unwrap();
+    session.record_upload(4).await.unwrap(); // quota exhausted
+
+    let (mut client, mut peer) = tokio::io::duplex(4096);
+    peer.write_all(b"hello destination").await.unwrap();
+    let target = ProxyTarget::Ip(addr);
+    let result = router
+        .dial_tcp(&target, None, &mut client, Some(&session))
+        .await;
+    assert!(result.is_err(), "quota-exhausted dial must fail");
+    // The destination connection was opened but must receive
+    // nothing (empty read on close, or no read at all).
+    match tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+        Ok(Some(bytes)) => assert!(bytes.is_empty(), "prefix leaked: {bytes:?}"),
+        Ok(None) | Err(_) => {}
+    }
+}
+
+#[tokio::test]
+async fn insert_pump_prunes_finished_handles() {
+    let pumps: StdMutex<Vec<tokio::task::JoinHandle<()>>> = StdMutex::new(Vec::new());
+    for _ in 0..3 {
+        insert_pump(&pumps, tokio::spawn(async {}));
+    }
+    // Let the spawned tasks finish, then insert one more.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let live = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    insert_pump(&pumps, live);
+    let pumps = pumps.lock().unwrap();
+    assert_eq!(pumps.len(), 1, "finished pumps must be pruned on insert");
+    pumps[0].abort();
+}
+
+#[tokio::test]
+async fn invalid_domain_rejected_before_tcp_and_udp_decision() {
+    // Even a block rule that would match the suffix must not be
+    // consulted first: validation errors on both transports.
+    let router = ServerRouter::new(table_with(vec![domain_block("example")]), BTreeMap::new());
+    let target = ProxyTarget::Domain("bad..example".to_string(), 443);
+    let tcp = router
+        .decide(&target, RouteNetwork::Tcp, &RouteContext::default())
+        .expect_err("TCP decide must validate first");
+    assert!(format!("{tcp:#}").contains("empty label"), "{tcp:#}");
+    assert!(router.check_udp(&target, None, b"payload").is_err());
+    match router.dial_tcp_no_sniff(&target, None).await {
+        Ok(_) => panic!("invalid domain must not dial"),
+        Err(error) => assert!(format!("{error:#}").contains("empty label"), "{error:#}"),
+    }
 }

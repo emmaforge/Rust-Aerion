@@ -264,3 +264,151 @@ fn xplus_xor_round_trip() {
     xplus_xor(b"key", &salt, &cipher, &mut back);
     assert_eq!(&back, plain);
 }
+
+#[tokio::test]
+async fn hysteria_v1_auth_follows_credential_rotation() -> Result<()> {
+    let (addr, core) = spawn_server(None).await?;
+    // Both configured users authenticate; a wrong one does not.
+    for (auth, expected) in [("user-a", true), ("user-b", true), ("wrong", false)] {
+        let connection = connect_client(addr, None).await?;
+        let (ok, _, _) = client_hello(&connection, auth).await?;
+        assert_eq!(ok, expected, "auth {auth}");
+        connection.close(VarInt::from_u32(0), b"done");
+    }
+    // After rotation only the new credential authenticates.
+    core.replace_users(vec![crate::core::CoreUser::password("user-c", "user-c")])?;
+    for (auth, expected) in [("user-a", false), ("user-c", true)] {
+        let connection = connect_client(addr, None).await?;
+        let (ok, _, _) = client_hello(&connection, auth).await?;
+        assert_eq!(ok, expected, "auth {auth} after rotation");
+        connection.close(VarInt::from_u32(0), b"done");
+    }
+    Ok(())
+}
+
+fn dummy_udp_session(
+    dead: bool,
+    healed_at: Option<Instant>,
+) -> (Arc<UdpSession>, mpsc::Receiver<(ProxyTarget, Vec<u8>)>) {
+    let (outbound, outbound_rx) = mpsc::channel(UDP_OUTBOUND_QUEUE);
+    let handle = |dead: bool| {
+        if dead {
+            tokio::spawn(async {})
+        } else {
+            tokio::spawn(std::future::pending())
+        }
+    };
+    (
+        Arc::new(UdpSession {
+            last_seen: Arc::new(StdMutex::new(Instant::now())),
+            drops: crate::io_util::DropCounter::new(),
+            outbound,
+            response_handle: StdMutex::new(handle(dead)),
+            send_handle: StdMutex::new(handle(false)),
+            healed_at,
+        }),
+        outbound_rx,
+    )
+}
+
+#[tokio::test]
+async fn udp_session_is_dead_when_a_task_finished() {
+    let (alive, _rx) = dummy_udp_session(false, None);
+    assert!(!alive.is_dead());
+    let (dead, _rx) = dummy_udp_session(true, None);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(dead.is_dead(), "finished response task marks session dead");
+}
+
+#[tokio::test]
+async fn dead_udp_session_heals_in_place_and_enqueues() {
+    let sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
+    let (dead, _dead_rx) = dummy_udp_session(true, None);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sessions.lock().await.insert(7, dead.clone());
+    let healed_rx = Arc::new(StdMutex::new(None));
+    let healed = {
+        let healed_rx = healed_rx.clone();
+        get_or_heal_udp_session(&sessions, 7, || async move {
+            let (session, rx) = dummy_udp_session(false, Some(Instant::now()));
+            *healed_rx.lock().unwrap() = Some(rx);
+            Ok(session)
+        })
+        .await
+        .expect("dead session must heal")
+    };
+    assert!(!Arc::ptr_eq(&healed, &dead));
+    assert!(Arc::ptr_eq(sessions.lock().await.get(&7).unwrap(), &healed));
+    // The datagram that triggered the heal can enqueue on it.
+    healed
+        .outbound
+        .try_send((
+            ProxyTarget::Ip("127.0.0.1:53".parse().unwrap()),
+            b"ping".to_vec(),
+        ))
+        .unwrap();
+    // A live session is returned as-is, create not called.
+    let again = get_or_heal_udp_session(&sessions, 7, || async {
+        panic!("create must not run for a live session")
+    })
+    .await
+    .unwrap();
+    assert!(Arc::ptr_eq(&again, &healed));
+}
+
+#[tokio::test]
+async fn closed_udp_session_id_is_not_revived() {
+    let sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
+    // Unknown id: miss drops, create never runs.
+    assert!(
+        get_or_heal_udp_session(&sessions, 9, || async {
+            panic!("create must not run for a missing session")
+        })
+        .await
+        .is_none()
+    );
+    // Entry removed while the heal binds (stream closed): the
+    // healed session must not be installed.
+    let (dead, _rx) = dummy_udp_session(true, None);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sessions.lock().await.insert(9, dead);
+    let removing = sessions.clone();
+    let result = get_or_heal_udp_session(&sessions, 9, || async move {
+        removing.lock().await.remove(&9);
+        Ok(dummy_udp_session(false, Some(Instant::now())).0)
+    })
+    .await;
+    assert!(result.is_none());
+    assert!(sessions.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn udp_session_heal_is_rate_limited() {
+    let sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
+    // Died immediately after a heal: no second heal within 1s.
+    let (dead, _rx) = dummy_udp_session(true, Some(Instant::now()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sessions.lock().await.insert(3, dead.clone());
+    assert!(
+        get_or_heal_udp_session(&sessions, 3, || async {
+            panic!("create must not run inside the heal interval")
+        })
+        .await
+        .is_none()
+    );
+    assert!(Arc::ptr_eq(sessions.lock().await.get(&3).unwrap(), &dead));
+    // Once the interval has passed, healing resumes.
+    let (dead, _rx) = dummy_udp_session(
+        true,
+        Some(Instant::now() - UDP_SESSION_HEAL_INTERVAL - Duration::from_millis(1)),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sessions.lock().await.insert(3, dead);
+    assert!(
+        get_or_heal_udp_session(&sessions, 3, || async {
+            Ok(dummy_udp_session(false, Some(Instant::now())).0)
+        })
+        .await
+        .is_some()
+    );
+}

@@ -71,7 +71,13 @@ const MAX_KEYS: usize = 8;
 const MAX_PADDING_SEGMENTS: usize = 33;
 const MAX_SESSIONS: usize = 4096;
 const MAX_RESUMPTIONS_PER_SESSION: usize = 1024;
+/// Client-side handshake bound (protects the local dialer).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Server-side handshake bound, aligned with every other server
+/// protocol (`io_util::HANDSHAKE_TIMEOUT`): the old shared 120s
+/// let a slow-loris peer pin a connection and admission permit
+/// eight times longer than any other inbound.
+const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum XorMode {
@@ -1433,14 +1439,24 @@ impl VlessEncryptionServer {
     fn store_session(&self, ticket: [u8; TICKET_LEN], pfs_key: Vec<u8>, seconds: i64) {
         let mut sessions = lock_unpoisoned(&self.sessions);
         let now = Instant::now();
-        sessions.retain(|_, session| session.expires > now);
-        if sessions.len() >= MAX_SESSIONS
-            && let Some(oldest) = sessions
-                .iter()
-                .min_by_key(|(_, session)| session.expires)
-                .map(|(ticket, _)| *ticket)
-        {
-            sessions.remove(&oldest);
+        // Only scan for expired entries when the table is full:
+        // the retain was O(table) on every handshake, so a filled
+        // table made each new handshake pay a 4096-entry scan.
+        // Expired entries below the cap are reaped on resumption
+        // lookup or when the table next fills.
+        if sessions.len() >= MAX_SESSIONS {
+            sessions.retain(|_, session| session.expires > now);
+        }
+        if sessions.len() >= MAX_SESSIONS {
+            // Full of unexpired tickets: do not evict an existing
+            // ticket to store this one. Storing happens before
+            // user authentication (anyone with the server public
+            // key can complete this handshake), so evict-oldest
+            // let an unauthenticated flood flush every legitimate
+            // 0-RTT ticket. The new client simply gets no usable
+            // ticket and falls back to a full handshake on
+            // resumption, exactly as if its ticket had expired.
+            return;
         }
         sessions.insert(
             ticket,
@@ -1468,7 +1484,7 @@ impl VlessEncryptionServer {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, self.accept_inner(stream, vision))
+        tokio::time::timeout(SERVER_HANDSHAKE_TIMEOUT, self.accept_inner(stream, vision))
             .await
             .map_err(|_| anyhow::anyhow!("VLESS encryption handshake timed out"))?
     }

@@ -11,8 +11,11 @@ fn relay_buffer_starts_small_grows_to_max_and_pools() {
     assert_eq!(buffer.0.len(), RELAY_BUFFER_INITIAL);
     buffer.grow_if_full(RELAY_BUFFER_INITIAL);
     assert_eq!(buffer.0.len(), RELAY_BUFFER_INITIAL * 2);
-    buffer.grow_if_full(RELAY_BUFFER_INITIAL * 2);
-    assert_eq!(buffer.0.len(), RELAY_BUFFER_MAX);
+    while buffer.0.len() < RELAY_BUFFER_MAX {
+        let len = buffer.0.len();
+        buffer.grow_if_full(len);
+        assert_eq!(buffer.0.len(), (len * 2).min(RELAY_BUFFER_MAX));
+    }
     buffer.grow_if_full(RELAY_BUFFER_MAX);
     assert_eq!(buffer.0.len(), RELAY_BUFFER_MAX);
     drop(buffer);
@@ -61,6 +64,33 @@ async fn buffered_writers_flush_without_waiting_for_fin() -> Result<()> {
     client.shutdown().await?;
     timeout(Duration::from_secs(2), task).await???;
     assert_eq!(remote.read(&mut [0; 1]).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_full_chunk_flushes_when_next_read_blocks() -> Result<()> {
+    // A chunk that exactly fills the relay buffer defers its flush;
+    // with no further data the deferred flush must still run
+    // instead of leaving the bytes in the buffered writer.
+    let (mut client, left) = duplex(RELAY_BUFFER_INITIAL * 2);
+    let (mut remote, right) = duplex(RELAY_BUFFER_INITIAL * 2);
+    let (lr, lw) = tokio::io::split(left);
+    let (rr, rw) = tokio::io::split(right);
+    let task = tokio::spawn(relay_split_counted(
+        lr,
+        BufWriter::with_capacity(RELAY_BUFFER_INITIAL * 2, lw),
+        rr,
+        BufWriter::with_capacity(RELAY_BUFFER_INITIAL * 2, rw),
+        CoreSession::disabled(),
+        "exact-full",
+    ));
+    let payload = vec![7u8; RELAY_BUFFER_INITIAL];
+    client.write_all(&payload).await?;
+    let mut received = vec![0u8; RELAY_BUFFER_INITIAL];
+    timeout(Duration::from_secs(2), remote.read_exact(&mut received)).await??;
+    assert_eq!(received, payload);
+    client.shutdown().await?;
+    timeout(Duration::from_secs(2), task).await???;
     Ok(())
 }
 
@@ -264,5 +294,62 @@ async fn half_close_counts_both_directions_exactly() -> Result<()> {
     let stats = core.snapshot().await;
     assert_eq!(stats[0].upload_bytes, 8);
     assert_eq!(stats[0].download_bytes, 13);
+    Ok(())
+}
+
+#[test]
+fn udp_buffer_acquires_requested_size_and_pools() {
+    let mut buffer = UdpBuffer::acquire(1500);
+    assert_eq!(buffer.len(), 1500);
+    buffer[0] = 7;
+    drop(buffer);
+    let buffer = UdpBuffer::acquire(65535 + 512);
+    assert_eq!(buffer.len(), 65535 + 512);
+}
+
+#[tokio::test]
+async fn cancelled_write_refunds_unwritten_remainder() -> Result<()> {
+    // Writer accepts 30 bytes, then pends forever: dropping the
+    // write future (sibling direction finished / session
+    // cancelled) must refund the 70 unwritten bytes.
+    struct PendAfter {
+        remaining: usize,
+    }
+    impl AsyncWrite for PendAfter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.remaining == 0 {
+                return std::task::Poll::Pending;
+            }
+            let n = self.remaining.min(buf.len());
+            self.remaining -= n;
+            std::task::Poll::Ready(Ok(n))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let core = ProxyCore::new(vec![CoreUser::password("user", "secret")])?;
+    let session = core.authenticate("secret").await?;
+    session.record_upload(100).await?;
+    let mut writer = PendAfter { remaining: 30 };
+    let buffer = [7u8; 100];
+    let write = write_counted(&mut writer, &buffer, &session, true);
+    assert!(timeout(Duration::from_millis(100), write).await.is_err());
+    let stats = core.snapshot().await;
+    assert_eq!(stats[0].upload_bytes, 30, "only written bytes stay billed");
     Ok(())
 }

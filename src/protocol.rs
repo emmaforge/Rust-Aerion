@@ -1,6 +1,6 @@
 use crate::padding::{PADDING_CHECKPOINT, PaddingScheme};
 use anyhow::{Context, Result, bail, ensure};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha224, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -47,6 +47,20 @@ impl ProxyTarget {
         }
     }
 
+    /// Validate a domain target against the egress policy
+    /// (see `validate_domain_target`). IP targets always pass.
+    /// Enforced at every egress boundary (direct dial, routed
+    /// dial/UDP decision, SOCKS encoding, UDP resolution), so a
+    /// malformed name from any wire protocol is refused before
+    /// it can reach a resolver, an authority-formatted request,
+    /// or a log line.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            ProxyTarget::Ip(_) => Ok(()),
+            ProxyTarget::Domain(host, _) => validate_domain_target(host),
+        }
+    }
+
     pub fn port(&self) -> u16 {
         match self {
             ProxyTarget::Ip(addr) => addr.port(),
@@ -77,6 +91,72 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     ip
 }
 
+/// Domain-target policy for proxy destinations.
+///
+/// Allowed: dot-separated labels of Unicode alphanumerics,
+/// `-` and `_` (underscore is explicitly permitted: SRV-style
+/// names such as `_dmarc.example.com` and the mux
+/// `_BrutalBwExchange` pseudo-host are legitimate targets),
+/// one optional trailing dot, total length <= 253, labels
+/// 1..=63 bytes, no leading/trailing hyphen per label.
+///
+/// Rejected: empty names, whitespace/control characters
+/// (including CR/LF — log and header injection), and every
+/// authority/URL metacharacter (`@ ? # / \\ : [ ] %` and
+/// friends) that could make a downstream authority parser see
+/// a different host than the router did. Also rejected:
+/// IP-lookalike names whose final label is all digits (or a
+/// single hex `0x…` label), which some resolvers parse as
+/// inet_aton-style addresses (`2130706433`, `0x7f.0.0.1`)
+/// bypassing IP-literal private-range checks.
+pub fn validate_domain_target(host: &str) -> Result<()> {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    ensure!(!name.is_empty(), "domain target is empty");
+    ensure!(name.len() <= 253, "domain target is too long");
+    let mut last_label = "";
+    for label in name.split('.') {
+        ensure!(!label.is_empty(), "domain target has an empty label");
+        ensure!(label.len() <= 63, "domain target label is too long");
+        ensure!(
+            !label.starts_with('-') && !label.ends_with('-'),
+            "domain target label starts or ends with a hyphen"
+        );
+        for ch in label.chars() {
+            ensure!(
+                ch.is_alphanumeric() || ch == '-' || ch == '_',
+                "domain target contains forbidden character {ch:?}"
+            );
+        }
+        last_label = label;
+    }
+    ensure!(
+        !last_label.bytes().all(|b| b.is_ascii_digit()),
+        "domain target looks like an IP address"
+    );
+    ensure!(
+        !(name.len() > 2
+            && (name.starts_with("0x") || name.starts_with("0X"))
+            && name[2..].bytes().all(|b| b.is_ascii_hexdigit())),
+        "domain target looks like a hex IP address"
+    );
+    Ok(())
+}
+
+/// Escape a host for logs/errors: control, whitespace and
+/// quote/backslash characters become `\u{…}` so a hostile
+/// target cannot forge log lines even before validation runs.
+pub fn escape_host_for_log(host: &str) -> String {
+    let mut out = String::with_capacity(host.len());
+    for ch in host.chars() {
+        if ch.is_control() || ch.is_whitespace() || ch == '"' || ch == '\\' {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct Frame {
     pub cmd: u8,
@@ -86,6 +166,17 @@ pub struct Frame {
 
 pub fn password_hash(password: &str) -> [u8; 32] {
     Sha256::digest(password.as_bytes()).into()
+}
+
+/// Trojan wire credential: lowercase hex of SHA224(password),
+/// 56 ASCII bytes. Precomputed per credential in the core
+/// snapshot so the accept path never re-hashes every user's
+/// password per connection.
+pub fn trojan_auth_hex(password: &str) -> [u8; 56] {
+    let digest = Sha224::digest(password.as_bytes());
+    let mut out = [0u8; 56];
+    hex::encode_to_slice(digest, &mut out).expect("56 hex chars for 28 bytes");
+    out
 }
 
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -423,13 +514,13 @@ fn encode_frame(cmd: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 pub fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(v6) => v6
-            .ip()
-            .to_ipv4_mapped()
-            .map(|v4| SocketAddr::from((v4, v6.port())))
-            .unwrap_or(addr),
-        other => other,
+    // Same unwrapping as `canonical_ip` (mapped and Shadowrocket
+    // forms), so an address canonicalised here cannot reappear in
+    // a form routing/private checks would not recognise. A
+    // still-IPv6 address keeps its flowinfo/scope_id.
+    match (addr, canonical_ip(addr.ip())) {
+        (SocketAddr::V6(_), IpAddr::V4(v4)) => SocketAddr::from((v4, addr.port())),
+        _ => addr,
     }
 }
 
@@ -449,6 +540,7 @@ pub fn encode_target(target: &ProxyTarget) -> Result<Vec<u8>> {
             }
         },
         ProxyTarget::Domain(host, port) => {
+            validate_domain_target(host)?;
             ensure!(host.len() <= u8::MAX as usize, "domain too long");
             encoded.push(0x03);
             encoded.push(host.len() as u8);
@@ -481,6 +573,7 @@ pub fn decode_target(payload: &[u8]) -> Result<(ProxyTarget, &[u8])> {
             );
             let host = String::from_utf8(payload[2..port_offset].to_vec())
                 .context("decode domain target")?;
+            validate_domain_target(&host)?;
             let port = u16::from_be_bytes([payload[port_offset], payload[port_offset + 1]]);
             Ok((ProxyTarget::Domain(host, port), &payload[port_offset + 2..]))
         }
@@ -501,11 +594,12 @@ pub fn decode_target(payload: &[u8]) -> Result<(ProxyTarget, &[u8])> {
 pub fn target_name(target: &ProxyTarget) -> String {
     match target {
         ProxyTarget::Ip(addr) => addr.to_string(),
-        ProxyTarget::Domain(host, port) => format!("{host}:{port}"),
+        ProxyTarget::Domain(host, port) => format!("{}:{port}", escape_host_for_log(host)),
     }
 }
 
 pub async fn resolve_target_addr(target: &ProxyTarget) -> Result<SocketAddr> {
+    target.validate()?;
     match target {
         ProxyTarget::Ip(addr) => Ok(*addr),
         ProxyTarget::Domain(host, port) => tokio::net::lookup_host((host.as_str(), *port))
@@ -517,10 +611,23 @@ pub async fn resolve_target_addr(target: &ProxyTarget) -> Result<SocketAddr> {
 }
 
 pub fn parse_uuid(value: &str) -> Result<[u8; 16]> {
-    let normalized = value.chars().filter(|ch| *ch != '-').collect::<String>();
-    ensure!(normalized.len() == 32, "invalid UUID length");
+    // Stack-only: this runs per client connection in several
+    // protocol handlers; the old form allocated a filtered
+    // String first.
+    let mut hex_digits = [0u8; 32];
+    let mut len = 0usize;
+    for ch in value.chars() {
+        if ch == '-' {
+            continue;
+        }
+        ensure!(len < 32, "invalid UUID length");
+        ensure!(ch.is_ascii(), "decode UUID: non-ASCII character");
+        hex_digits[len] = ch as u8;
+        len += 1;
+    }
+    ensure!(len == 32, "invalid UUID length");
     let mut uuid = [0u8; 16];
-    hex::decode_to_slice(normalized, &mut uuid).context("decode UUID")?;
+    hex::decode_to_slice(hex_digits, &mut uuid).context("decode UUID")?;
     Ok(uuid)
 }
 

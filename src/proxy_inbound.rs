@@ -205,9 +205,13 @@ pub async fn run_socks_server_listener_with_core(
                 return Err(error).context("accept SOCKS server client");
             }
         };
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         let config = config.clone();
         let core = core.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             if let Err(error) = handle_socks_server_client(stream, config, core, peer).await {
                 tracing::warn!("SOCKS server client {peer} failed: {error:?}");
             }
@@ -252,7 +256,7 @@ async fn handle_socks_server_client(
                 }
             };
             socks::write_reply(&mut stream, socks::REPLY_SUCCEEDED).await?;
-            tracing::info!("SOCKS server proxying {}", target_name(&target));
+            tracing::debug!("SOCKS server proxying {}", target_name(&target));
             relay_bidirectional_counted(&mut stream, &mut remote, session, "SOCKS server").await
         }
         SocksCommand::UdpAssociate => {
@@ -467,7 +471,7 @@ async fn handle_socks_udp_associate(
         let client_addr = client_addr.clone();
         let session = session.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, from) = timeout(SOCKS_UDP_IDLE_TIMEOUT, udp.recv_from(&mut buffer))
                     .await
@@ -606,10 +610,14 @@ pub async fn run_http_server_listener_with_core(
                 return Err(error).context("accept HTTP proxy client");
             }
         };
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         let config = config.clone();
         let core = core.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             let result = match acceptor {
                 Some(acceptor) => match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                     Ok(Ok(stream)) => handle_http_server_client(stream, config, core, peer).await,
@@ -700,7 +708,7 @@ where
                 }
             };
         write_http_status(&mut stream, 200, "Connection Established", &[]).await?;
-        tracing::info!("HTTP proxy CONNECT {}", target_name(&target));
+        tracing::debug!("HTTP proxy CONNECT {}", target_name(&target));
         // Bytes already read past the head are tunnel payload: relay
         // them through the counted path by chaining them in front of
         // the client stream.
@@ -768,7 +776,7 @@ where
         session.unrecord_upload(forwarded.len());
         return Err(error).context("write forwarded HTTP request head");
     }
-    tracing::info!("HTTP proxy {} {}", head.method, target_name(&target));
+    tracing::debug!("HTTP proxy {} {}", head.method, target_name(&target));
     let (reader, writer) = tokio::io::split(stream);
     let reader = std::io::Cursor::new(head.pending).chain(reader);
     let (remote_reader, remote_writer) = tokio::io::split(&mut remote);

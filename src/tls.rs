@@ -9,12 +9,19 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const MAX_EARLY_DATA_SIZE: u32 = 64 * 1024;
+/// Caps on operator-supplied TLS material. A certificate chain
+/// is a few KiB (1 MiB is already absurd headroom for a long
+/// chain with cross-signs); a private key is smaller still.
+/// The caps plus the regular-file check keep a config path
+/// pointing at a huge file or a FIFO from OOMing or hanging
+/// startup (see `io_util::read_regular_file_capped`).
+pub(crate) const MAX_CERT_FILE_LEN: usize = 1024 * 1024;
+pub(crate) const MAX_KEY_FILE_LEN: usize = 256 * 1024;
 
 pub use crate::tls_ech::TlsEchServerKeys;
 
@@ -891,9 +898,9 @@ fn build_server_config(
 }
 
 pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let file =
-        File::open(path).with_context(|| format!("open certificate {}", DisplayPath(path)))?;
-    let mut reader = BufReader::new(file);
+    let bytes = crate::io_util::read_regular_file_capped(path, MAX_CERT_FILE_LEN)
+        .with_context(|| format!("read certificate {}", DisplayPath(path)))?;
+    let mut reader = BufReader::new(bytes.as_slice());
     let certs = rustls_pemfile::certs(&mut reader)
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("read certificate {}", DisplayPath(path)))?;
@@ -905,6 +912,10 @@ pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
 }
 
 pub(crate) fn load_certs_from_pem(label: &str, pem: &str) -> Result<Vec<CertificateDer<'static>>> {
+    ensure!(
+        pem.len() <= MAX_CERT_FILE_LEN,
+        "{label} exceeds the {MAX_CERT_FILE_LEN}-byte limit"
+    );
     let mut reader = BufReader::new(pem.as_bytes());
     let certs = rustls_pemfile::certs(&mut reader)
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -914,15 +925,19 @@ pub(crate) fn load_certs_from_pem(label: &str, pem: &str) -> Result<Vec<Certific
 }
 
 pub(crate) fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    let file =
-        File::open(path).with_context(|| format!("open private key {}", DisplayPath(path)))?;
-    let mut reader = BufReader::new(file);
+    let bytes = crate::io_util::read_regular_file_capped(path, MAX_KEY_FILE_LEN)
+        .with_context(|| format!("read private key {}", DisplayPath(path)))?;
+    let mut reader = BufReader::new(bytes.as_slice());
     rustls_pemfile::private_key(&mut reader)
         .with_context(|| format!("read private key {}", DisplayPath(path)))?
         .with_context(|| format!("private key file contains no key: {}", DisplayPath(path)))
 }
 
 pub(crate) fn load_key_from_pem(label: &str, pem: &str) -> Result<PrivateKeyDer<'static>> {
+    ensure!(
+        pem.len() <= MAX_KEY_FILE_LEN,
+        "{label} exceeds the {MAX_KEY_FILE_LEN}-byte limit"
+    );
     let mut reader = BufReader::new(pem.as_bytes());
     rustls_pemfile::private_key(&mut reader)
         .with_context(|| format!("read {label}"))?

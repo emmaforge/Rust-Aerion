@@ -24,8 +24,20 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
-const AUTH_ID_REPLAY_TTL: Duration = Duration::from_secs(120);
-const SESSION_HISTORY_TTL: Duration = Duration::from_secs(180);
+/// AuthID timestamps are accepted within ± this many seconds of
+/// server time, so one AuthID stays valid for a 2× window span.
+const AUTH_TIMESTAMP_WINDOW_SECS: i64 = 120;
+/// Replay entries must outlive the whole validity span of the
+/// AuthID they record: an AuthID first presented at the earliest
+/// accepted instant (timestamp − window) can be replayed until
+/// timestamp + window, i.e. up to 2×window after first sight
+/// (plus up to ~2s of whole-second truncation at both ends).
+/// The old 120s/180s TTLs expired inside that span, reopening a
+/// replay gap of up to ~120s (AuthID) / ~60s (session). 300s
+/// covers the span with margin for clock granularity; the cost
+/// is proportionally longer retention in the bounded cache.
+const AUTH_ID_REPLAY_TTL: Duration = Duration::from_secs(300);
+const SESSION_HISTORY_TTL: Duration = Duration::from_secs(300);
 const VERSION: u8 = 0x01;
 
 struct VmessReplayFilter {
@@ -273,24 +285,33 @@ pub async fn run_vmess_server_with_core(config: VmessServerConfig, core: ProxyCo
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept VMess client")?;
+        let Some(admission) = crate::admission::try_admit(peer) else {
+            continue;
+        };
         let acceptor = acceptor.clone();
         let users = users.clone();
         let core = core.clone();
         let transport = transport.clone();
         let replay = replay.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             let result = async {
                 let stream = accept_vmess_transport(stream, acceptor).await?;
-                vless_transport::serve_server_transport(stream, &transport, |stream| {
-                    handle_vmess_client(
-                        stream,
-                        users.clone(),
-                        core.clone(),
-                        peer,
-                        replay.clone(),
-                        multiplex,
-                    )
-                })
+                vless_transport::serve_server_transport_from(
+                    stream,
+                    &transport,
+                    Some(peer),
+                    |stream| {
+                        handle_vmess_client(
+                            stream,
+                            users.clone(),
+                            core.clone(),
+                            peer,
+                            replay.clone(),
+                            multiplex,
+                        )
+                    },
+                )
                 .await
             }
             .await;
@@ -362,7 +383,7 @@ async fn handle_vmess_socks(
                 }
             };
             socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
-            tracing::info!("VMess proxying {}", target_name(&target));
+            tracing::debug!("VMess proxying {}", target_name(&target));
             relay_vmess_client_tcp(local, server, keys, session).await
         }
         socks::SocksRequest::UdpAssociate => {
@@ -442,7 +463,10 @@ async fn accept_vmess_transport(
 ) -> Result<VmessTransport> {
     match acceptor {
         Some(acceptor) => Ok(Box::new(
-            acceptor.accept(stream).await.context("accept VMess TLS")?,
+            tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                .await
+                .map_err(|_| anyhow::anyhow!("accept VMess TLS timed out"))?
+                .context("accept VMess TLS")?,
         )),
         None => Ok(Box::new(stream)),
     }
@@ -450,14 +474,21 @@ async fn accept_vmess_transport(
 
 async fn handle_vmess_client(
     mut stream: VmessTransport,
-    users: HashMap<[u8; 16], String>,
+    users: Arc<[VmessUser]>,
     core: ProxyCore,
     peer: SocketAddr,
     replay: Arc<VmessReplayFilter>,
     multiplex: crate::sing_mux::MultiplexServerOptions,
 ) -> Result<()> {
-    let (request, credential) =
-        read_vmess_request(&mut stream, &users, Some(replay.as_ref())).await?;
+    // Bounded like the VLESS request read: a client stalling
+    // before/inside the VMess header must not pin the connection
+    // (and its admission permit) indefinitely.
+    let (request, credential) = tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        read_vmess_request(&mut stream, &users, Some(replay.as_ref())),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("read VMess request timed out"))??;
     let session = core.authenticate_from(&credential, peer).await?;
     match request.command {
         CMD_TCP if crate::sing_mux::is_mux_destination(&request.target) => {
@@ -472,7 +503,7 @@ async fn handle_vmess_client(
             let remote =
                 crate::server_routing::dial_tcp_routed_no_sniff(&session, &request.target).await?;
             write_vmess_response_header(&mut stream, &request).await?;
-            tracing::info!("VMess opened {}", target_name(&request.target));
+            tracing::debug!("VMess opened {}", target_name(&request.target));
             relay_vmess_tcp(stream, remote, request, session).await
         }
         CMD_UDP => {
@@ -640,8 +671,7 @@ async fn relay_vmess_tcp(
                 return Ok::<(), anyhow::Error>(());
             }
             uplink_session.record_upload(read).await?;
-            remote_writer
-                .write_all(&buffer[..read])
+            crate::relay::write_counted(&mut remote_writer, &buffer[..read], &uplink_session, true)
                 .await
                 .context("write VMess TCP uplink")?;
         }
@@ -657,10 +687,14 @@ async fn relay_vmess_tcp(
                 return Ok::<(), anyhow::Error>(());
             }
             session.record_download(read).await?;
-            client_writer
-                .write_all_plain(&buffer[..read])
-                .await
-                .context("write VMess TCP downlink body")?;
+            // Refund exactly the plaintext not fully handed to
+            // the writer (completed frames stay billed; a
+            // part-written frame is undeliverable and refunded).
+            let (delivered, written) = client_writer.write_all_plain_counted(&buffer[..read]).await;
+            if written.is_err() {
+                session.unrecord_download(read - delivered);
+            }
+            written.context("write VMess TCP downlink body")?;
         }
     };
     let result = tokio::select! {
@@ -777,7 +811,7 @@ async fn handle_vmess_udp_associate(
         let peer = peer.clone();
         let tunnels = tunnels.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, next_peer) = udp
                     .recv_from(&mut buffer)
@@ -868,7 +902,7 @@ async fn handle_vmess_packetaddr_associate(
         let udp = udp.clone();
         let peer = peer.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let (read, next_peer) = udp
                     .recv_from(&mut buffer)
@@ -962,7 +996,7 @@ async fn handle_vmess_xudp_associate(
         let udp = udp.clone();
         let peer = peer.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
+            let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             let mut is_new = true;
             let mut global_id = [0u8; 8];
             getrandom::fill(&mut global_id).context("generate VMess XUDP GlobalID")?;
@@ -1128,10 +1162,11 @@ async fn relay_vmess_udp(
                 .await
                 .context("receive VMess UDP payload")?;
             session.record_download(payload.len()).await?;
-            client_writer
-                .write_packet_plain(&payload)
-                .await
-                .context("write VMess UDP response packet")?;
+            let written = client_writer.write_packet_plain(&payload).await;
+            if written.is_err() {
+                session.unrecord_download(payload.len());
+            }
+            written.context("write VMess UDP response packet")?;
         }
     };
     tokio::select! {
@@ -1179,12 +1214,15 @@ where
                 .recv()
                 .await
                 .context("receive VMess XUDP UDP response")?;
-            session.record_download(payload.len()).await?;
+            // Encode before charging: an encode failure must
+            // not bill an undelivered packet.
             let packet = vless_xudp::encode_response_packet(&source, &payload)?;
-            client_writer
-                .write_packet_plain(&packet)
-                .await
-                .context("write VMess XUDP response packet")?;
+            session.record_download(payload.len()).await?;
+            let written = client_writer.write_packet_plain(&packet).await;
+            if written.is_err() {
+                session.unrecord_download(payload.len());
+            }
+            written.context("write VMess XUDP response packet")?;
         }
     };
     tokio::select! {
@@ -1227,12 +1265,13 @@ where
                 .recv()
                 .await
                 .context("receive VMess packetaddr UDP response")?;
-            session.record_download(payload.len()).await?;
             let packet = encode_vmess_packetaddr_packet(&source, &payload)?;
-            client_writer
-                .write_packet_plain(&packet)
-                .await
-                .context("write VMess packetaddr response packet")?;
+            session.record_download(payload.len()).await?;
+            let written = client_writer.write_packet_plain(&packet).await;
+            if written.is_err() {
+                session.unrecord_download(payload.len());
+            }
+            written.context("write VMess packetaddr response packet")?;
         }
     };
     tokio::select! {
@@ -1331,7 +1370,7 @@ where
 
 async fn read_vmess_request<R>(
     reader: &mut R,
-    users: &HashMap<[u8; 16], String>,
+    users: &[VmessUser],
     replay: Option<&VmessReplayFilter>,
 ) -> Result<(VmessRequest, String)>
 where
@@ -1343,21 +1382,27 @@ where
         .await
         .context("read VMess auth id")?;
     let now = unix_time();
-    for (user, credential) in users {
-        let cmd_key = vmess_cmd_key(user);
-        if decode_auth_id(&cmd_key, &auth_id)
-            .map(|timestamp| (timestamp - now).abs() <= 120)
+    for user in users {
+        // cmd_key (MD5) and the auth-id KDF key are precomputed
+        // per user at server start; per connection this loop is
+        // one AES block decrypt per candidate user.
+        if decode_auth_id_with_key(&user.auth_key, &auth_id)
+            .map(|timestamp| (timestamp - now).abs() <= AUTH_TIMESTAMP_WINDOW_SECS)
             .unwrap_or(false)
         {
             if let Some(replay) = replay {
                 replay.check_auth_id(auth_id)?;
             }
-            let header = open_vmess_aead_header(reader, &cmd_key, &auth_id).await?;
+            let header = open_vmess_aead_header(reader, &user.cmd_key, &auth_id).await?;
             let request = parse_vmess_header(&header)?;
             if let Some(replay) = replay {
-                replay.check_session(*user, request.request_body_key, request.request_body_iv)?;
+                replay.check_session(
+                    user.uuid,
+                    request.request_body_key,
+                    request.request_body_iv,
+                )?;
             }
-            return Ok((request, credential.clone()));
+            return Ok((request, user.credential.to_string()));
         }
     }
     bail!("VMess authentication failed")
@@ -1688,16 +1733,37 @@ fn decode_vmess_packetaddr_packet(data: &[u8]) -> Result<(ProxyTarget, &[u8])> {
     }
 }
 
-fn vmess_users(user_id: &str, users: &[String]) -> Result<HashMap<[u8; 16], String>> {
-    let mut map = HashMap::new();
+/// One VMess server user with derived keys precomputed once at
+/// startup. The table is shared by Arc; previously the whole
+/// HashMap was cloned per accepted connection and every
+/// candidate user paid an MD5 + nested-HMAC KDF per auth attempt.
+struct VmessUser {
+    uuid: [u8; 16],
+    cmd_key: [u8; 16],
+    auth_key: [u8; 16],
+    credential: Arc<str>,
+}
+
+fn vmess_users(user_id: &str, users: &[String]) -> Result<Arc<[VmessUser]>> {
+    let mut table: Vec<VmessUser> = Vec::new();
     for credential in std::iter::once(user_id).chain(users.iter().map(String::as_str)) {
         let credential = credential.trim();
         if credential.is_empty() {
             continue;
         }
-        map.insert(parse_uuid(credential)?, credential.to_string());
+        let uuid = parse_uuid(credential)?;
+        if table.iter().any(|user| user.uuid == uuid) {
+            continue;
+        }
+        let cmd_key = vmess_cmd_key(&uuid);
+        table.push(VmessUser {
+            uuid,
+            cmd_key,
+            auth_key: kdf16(&cmd_key, AUTH_ID_ENCRYPTION_KEY_SALT, &[]),
+            credential: Arc::from(credential),
+        });
     }
-    Ok(map)
+    Ok(table.into())
 }
 
 fn vmess_cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
@@ -1720,9 +1786,8 @@ fn create_auth_id(cmd_key: &[u8; 16], timestamp: i64) -> Result<[u8; 16]> {
     Ok(aes_128_ecb_encrypt(&key, &plain))
 }
 
-fn decode_auth_id(cmd_key: &[u8; 16], auth_id: &[u8; 16]) -> Result<i64> {
-    let key = kdf16(cmd_key, AUTH_ID_ENCRYPTION_KEY_SALT, &[]);
-    let plain = aes_128_ecb_decrypt(&key, auth_id);
+fn decode_auth_id_with_key(key: &[u8; 16], auth_id: &[u8; 16]) -> Result<i64> {
+    let plain = aes_128_ecb_decrypt(key, auth_id);
     let mut timestamp = [0u8; 8];
     timestamp.copy_from_slice(&plain[..8]);
     let mut checksum = [0u8; 4];

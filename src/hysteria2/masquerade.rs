@@ -20,15 +20,151 @@ use rustls::pki_types::ServerName;
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsConnector;
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_UPSTREAM_HEAD_LEN: usize = 64 * 1024;
 const MAX_REQUEST_BODY_LEN: usize = 16 * 1024 * 1024;
+/// Aggregate bounds for unauthenticated masquerade work.
+///
+/// Per-request caps alone do not bound memory: a prober needs
+/// no credentials, each connection may open up to 1024 H3
+/// streams, and every proxy-mode request could buffer a
+/// 16 MiB body — unbounded tasks x 16 MiB across connections.
+/// So masquerade serving is capped process-wide: at most
+/// [`MAX_CONCURRENT_MASQUERADE_TASKS`] requests are served at
+/// once (excess streams are dropped, not queued), and the
+/// request bodies buffered for proxying share one
+/// [`MAX_AGGREGATE_MASQUERADE_BODY_LEN`] byte budget. Response
+/// bodies already stream in 32 KiB chunks and upstream heads
+/// cap at 64 KiB, so the task cap bounds those too
+/// (32 x ~96 KiB). A single legitimate decoy request keeps the
+/// full 16 MiB per-request allowance; only concurrency is
+/// rationed.
+pub(crate) const MAX_CONCURRENT_MASQUERADE_TASKS: usize = 32;
+pub(crate) const MAX_AGGREGATE_MASQUERADE_BODY_LEN: usize = 32 * 1024 * 1024;
+
+/// Process-wide masquerade budget: one permit per serving
+/// task, and one shared byte counter for buffered request
+/// bodies.
+///
+/// The body budget is a single counter, not a semaphore permit
+/// per chunk: the old per-chunk `Vec<OwnedSemaphorePermit>`
+/// let a prober sending 1-byte DATA chunks turn a 16 MiB body
+/// into ~16M permit objects (hundreds of MiB of Vec) while
+/// staying inside every byte cap. A reservation is now one
+/// `usize` of accounting no matter how the body was chunked.
+#[derive(Clone)]
+pub(crate) struct MasqueradeLimiter {
+    tasks: Arc<Semaphore>,
+    body_budget: Arc<BodyBudget>,
+}
+
+struct BodyBudget {
+    total: usize,
+    used: Mutex<usize>,
+}
+
+/// One request's claim on the aggregate body budget. Grows by
+/// exact bytes as chunks arrive; dropping it returns every
+/// reserved byte at once.
+pub(crate) struct BodyReservation {
+    budget: Arc<BodyBudget>,
+    reserved: usize,
+}
+
+impl BodyReservation {
+    /// Reserve `len` more bytes, before copying the chunk that
+    /// needs them, so a refused chunk is never buffered.
+    pub(crate) fn reserve(&mut self, len: usize) -> Result<()> {
+        let mut used = self
+            .budget
+            .used
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        ensure!(
+            used.checked_add(len)
+                .is_some_and(|next| next <= self.budget.total),
+            "masquerade aggregate request-body budget of {} bytes is exhausted",
+            self.budget.total
+        );
+        *used += len;
+        self.reserved += len;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn reserved_bytes(&self) -> usize {
+        self.reserved
+    }
+}
+
+impl Drop for BodyReservation {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            let mut used = self
+                .budget
+                .used
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *used = used.saturating_sub(self.reserved);
+        }
+    }
+}
+
+impl MasqueradeLimiter {
+    pub(crate) fn global() -> &'static Self {
+        static GLOBAL: OnceLock<MasqueradeLimiter> = OnceLock::new();
+        GLOBAL.get_or_init(|| {
+            Self::with_limits(
+                MAX_CONCURRENT_MASQUERADE_TASKS,
+                MAX_AGGREGATE_MASQUERADE_BODY_LEN,
+            )
+        })
+    }
+
+    fn with_limits(tasks: usize, body_bytes: usize) -> Self {
+        Self {
+            tasks: Arc::new(Semaphore::new(tasks)),
+            body_budget: Arc::new(BodyBudget {
+                total: body_bytes,
+                used: Mutex::new(0),
+            }),
+        }
+    }
+
+    /// Take a serving slot without queueing: `None` when the
+    /// aggregate cap is reached and the caller must drop the
+    /// request stream instead of spawning unbounded work.
+    pub(crate) fn try_acquire_task(&self) -> Option<OwnedSemaphorePermit> {
+        self.tasks.clone().try_acquire_owned().ok()
+    }
+
+    /// Start one request's body reservation against the shared
+    /// aggregate budget. Held until the buffered body is
+    /// written upstream, so concurrent probers share the cap
+    /// instead of each getting a private 16 MiB.
+    fn body_reservation(&self) -> BodyReservation {
+        BodyReservation {
+            budget: self.body_budget.clone(),
+            reserved: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn body_budget_used(&self) -> usize {
+        *self
+            .body_budget
+            .used
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MasqueradeConfig {
@@ -334,6 +470,7 @@ impl ProxyUrl {
 /// caller only logs.
 pub(crate) async fn serve_masquerade<S>(
     config: Option<&MasqueradeConfig>,
+    limiter: &MasqueradeLimiter,
     request: http::Request<()>,
     stream: &mut h3::server::RequestStream<S, Bytes>,
 ) -> Result<()>
@@ -379,7 +516,7 @@ where
         }
         Some(MasqueradeConfig::File { directory }) => serve_file(directory, &request, stream).await,
         Some(MasqueradeConfig::Proxy { url, rewrite_host }) => {
-            match serve_proxy(url, *rewrite_host, &request, stream).await {
+            match serve_proxy(url, *rewrite_host, limiter, &request, stream).await {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     tracing::debug!(?error, "masquerade proxy upstream failed");
@@ -557,6 +694,7 @@ fn is_hop_by_hop(name: &str) -> bool {
 async fn serve_proxy<S>(
     url: &str,
     rewrite_host: bool,
+    limiter: &MasqueradeLimiter,
     request: &http::Request<()>,
     stream: &mut h3::server::RequestStream<S, Bytes>,
 ) -> Result<()>
@@ -568,6 +706,11 @@ where
     // decoy web traffic, and a hard cap keeps a probing client
     // from making the node buffer unbounded data.
     let mut body = Vec::new();
+    // Aggregate budget reservation (single counter, chunk-count
+    // independent), held until the body has been written
+    // upstream below. Reserved per chunk *before* copying, so
+    // a refused chunk is never buffered.
+    let mut body_reservation = limiter.body_reservation();
     while let Some(chunk) = stream
         .recv_data()
         .await
@@ -577,6 +720,7 @@ where
             body.len() + chunk.remaining() <= MAX_REQUEST_BODY_LEN,
             "masquerade request body exceeds {MAX_REQUEST_BODY_LEN} bytes"
         );
+        body_reservation.reserve(chunk.remaining())?;
         body.extend_from_slice(chunk.chunk());
     }
     let path_and_query = request
@@ -636,6 +780,11 @@ where
     })
     .await
     .context("masquerade upstream write timed out")??;
+    // Body is upstream now; return its bytes to the aggregate
+    // budget before streaming the (already chunk-bounded)
+    // response, so a slow response does not pin body budget.
+    drop(body);
+    drop(body_reservation);
 
     let (status, headers, mut reader) =
         tokio::time::timeout(UPSTREAM_TIMEOUT, read_upstream_head(&mut upstream))
@@ -1023,5 +1172,59 @@ mod tests {
             "no listing, no index"
         );
         Ok(())
+    }
+    #[test]
+    fn limiter_caps_concurrent_tasks_without_queueing() {
+        let limiter = MasqueradeLimiter::with_limits(2, 100);
+        let first = limiter.try_acquire_task().expect("first slot");
+        let _second = limiter.try_acquire_task().expect("second slot");
+        assert!(
+            limiter.try_acquire_task().is_none(),
+            "third concurrent masquerade task must be refused, not queued"
+        );
+        drop(first);
+        assert!(limiter.try_acquire_task().is_some(), "slot freed on drop");
+    }
+
+    #[test]
+    fn limiter_shares_one_aggregate_body_budget() {
+        // Two probers buffering bodies draw from the same pool:
+        // 60 + 40 fills a 100-byte budget, one more byte fails
+        // even though each request is under its own cap.
+        let limiter = MasqueradeLimiter::with_limits(32, 100);
+        let mut first = limiter.body_reservation();
+        first.reserve(60).expect("first body");
+        let mut second = limiter.body_reservation();
+        second.reserve(40).expect("second body");
+        assert!(second.reserve(1).is_err());
+        drop(first);
+        let mut third = limiter.body_reservation();
+        third.reserve(60).expect("budget freed on drop");
+        // A single chunk larger than the whole budget is refused
+        // and reserves nothing.
+        let mut fourth = limiter.body_reservation();
+        assert!(fourth.reserve(101).is_err());
+        assert_eq!(fourth.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn limiter_one_byte_chunks_do_not_amplify_reservation() {
+        // Regression: per-chunk semaphore permits in a Vec let
+        // 1-byte DATA chunks amplify a bounded body into an
+        // unbounded permit list. The reservation is one counter:
+        // a million 1-byte chunks reserve exactly a million
+        // bytes of accounting, nothing per chunk.
+        let limiter = MasqueradeLimiter::with_limits(32, MAX_AGGREGATE_MASQUERADE_BODY_LEN);
+        let mut reservation = limiter.body_reservation();
+        let mut body = Vec::new();
+        for _ in 0..1_000_000 {
+            reservation.reserve(1).expect("within aggregate budget");
+            body.push(0u8);
+        }
+        assert_eq!(reservation.reserved_bytes(), 1_000_000);
+        assert_eq!(limiter.body_budget_used(), 1_000_000);
+        assert_eq!(body.len(), 1_000_000);
+        drop(reservation);
+        assert_eq!(limiter.body_budget_used(), 0, "all bytes freed on drop");
     }
 }

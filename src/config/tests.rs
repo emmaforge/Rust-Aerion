@@ -109,3 +109,18 @@ fn strips_json_comments_without_touching_strings() -> Result<()> {
     assert_eq!(value["n"], 1);
     Ok(())
 }
+
+#[test]
+fn load_config_rejects_oversize_and_non_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.toml");
+    std::fs::write(&big, vec![b'#'; MAX_CONFIG_FILE_LEN + 1]).unwrap();
+    let error = load_config(&big).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("over the"),
+        "config cap error: {error:#}"
+    );
+    // Directory path refused without opening (FIFO same check).
+    assert!(load_config(dir.path()).is_err());
+    assert!(load_mihomo_config(dir.path()).is_err());
+}
