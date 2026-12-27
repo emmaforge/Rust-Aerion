@@ -1,13 +1,13 @@
 # Architecture
 
-Aerion is a Rust crate (`src/lib.rs`) plus an optional CLI (`src/main.rs`). Integrators such as NodeRS and XBClient depend on the crate, not on the CLI.
+Aerion is a Rust crate (`src/lib.rs`) plus an optional CLI (`src/main.rs`). Integrators such as RsNode and the upstream client depend on the crate, not on the CLI.
 
 ## Layers
 
 ```text
 ┌─────────────────────────────────────────────────────────┐
 │  Integrator                                             │
-│  NodeRS panel sync · XBClient UI / VpnService / Electron│
+│  RsNode panel sync · upstream-client UI / VpnService / Electron│
 └───────────────────────────┬─────────────────────────────┘
                             │ ClientConfig / *ServerConfig
                             │ ProxyCore · LogBridge · TUN
@@ -34,20 +34,20 @@ Aerion is a Rust crate (`src/lib.rs`) plus an optional CLI (`src/main.rs`). Inte
 ## Integration contract
 
 - Protocol modules expose connection capability only. Profile selection, subscription parsing, and product policy stay in the integrator.
-- Server runtimes accept a `ProxyCore` so NodeRS can own users and accounting without panel code inside Aerion.
-- Client runtimes expose a local SOCKS listener (and TUN helpers) so XBClient can attach `VpnService` or a desktop TUN without reimplementing protocols.
+- Server runtimes accept a `ProxyCore` so RsNode can own users and accounting without panel code inside Aerion.
+- Client runtimes expose a local SOCKS listener (and TUN helpers) so the upstream client can attach `VpnService` or a desktop TUN without reimplementing protocols.
 - Unimplemented transports, plugins, and config fields return errors. Silent downgrade is not allowed.
 
 ## Typical call paths
 
-**NodeRS (server)**
+**RsNode (server)**
 
 1. Pull node config and users from Xboard.
 2. Map panel fields to `*ServerConfig`.
 3. Fill `ProxyCore` and start `run_*_server_with_core`.
 4. Snapshot traffic / online IPs and report them back to the panel.
 
-**XBClient (client)**
+**the upstream client (client)**
 
 1. Turn a subscription node JSON (or mihomo YAML) into a client config.
 2. Start a local SOCKS listener, then TUN or system proxy in front of it.

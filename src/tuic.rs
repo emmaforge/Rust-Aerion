@@ -802,7 +802,7 @@ async fn handle_tuic_connection(
         // User removed at the panel (quota/expire/ban): close the
         // whole QUIC connection once the authenticated session is
         // cancelled, so no fresh streams/datagrams can be opened
-        // on it. (NodeRS also restarts the TUIC listener on
+        // on it. (RsNode also restarts the TUIC listener on
         // credential change; this covers the core-only path.)
         let connection = connection.clone();
         let auth = auth.clone();

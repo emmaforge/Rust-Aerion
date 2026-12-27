@@ -8,7 +8,7 @@
 //! before: direct, unfiltered.
 //!
 //! Decision order is whatever order the table was built in; the
-//! NodeRS compiler builds: private-IP block, block toggles
+//! RsNode compiler builds: private-IP block, block toggles
 //! (ads/BT/PT/SMTP/antivirus/competitor/abuse), panel custom routes,
 //! panel routes, default direct. See `block_rules` below.
 
@@ -1108,7 +1108,7 @@ impl Drop for RoutedUdpSocket {
 /// Toggle state for the built-in block rules. Every rule defaults
 /// off, matching xbnode: nothing is blocked until the operator
 /// turns it on (the private-IP SSRF block is separate and always
-/// on in the NodeRS table builder).
+/// on in the RsNode table builder).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BlockToggles {
     pub ads: bool,

@@ -21,7 +21,7 @@ Integrators can subscribe to `CoreEvent` for:
 - session open / close / cancel
 - traffic records
 
-NodeRS uses snapshots for panel reports. XBClient can attach the same event stream on protocols that start with a `ProxyCore`.
+RsNode uses snapshots for panel reports. the upstream client can attach the same event stream on protocols that start with a `ProxyCore`.
 
 ## Server entry points
 

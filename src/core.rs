@@ -102,7 +102,7 @@ struct CoreInner {
     session_seq: AtomicU64,
     events: Arc<CoreEventBus>,
     /// Server-side routing for this node instance, when the
-    /// embedding application (NodeRS) configured one. Shared by all
+    /// embedding application (RsNode) configured one. Shared by all
     /// protocol handlers serving this core; hot-swappable so geo
     /// rule-set refreshes do not need a listener restart.
     server_router: RwLock<Option<Arc<crate::server_routing::ServerRouter>>>,

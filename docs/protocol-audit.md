@@ -34,6 +34,6 @@
 
 默认 `ci.yml` 覆盖格式检查、编译检查、单元与网络测试、Windows / Linux / macOS、iOS device / simulator、Android arm64，以及 Sudoku 官方互通。Linux 另运行不启用可选服务端 ECH 的完整库测试及 VMess 认证长度加密的 release 微基准；该结果衡量密钥缓存开销，不是整条代理链路吞吐率。
 
-在 [CI 37157293608](https://github.com/MoeclubM/Aerion/actions/runs/37157293608) 中，同一 Linux runner 对 4,096 次认证长度加密的测量为：AES 从 3.51 ms 降至 0.56 ms，ChaCha 从 9.36 ms 降至 5.62 ms。微基准测量短且含输出缓冲分配，数值会随机器及调度变化，不作为端到端吞吐承诺。
+在上游时期的 [CI 37157293608](https://github.com/MoeclubM/Aerion/actions/runs/37157293608) 中（历史测量，非本仓库当前数据），同一 Linux runner 对 4,096 次认证长度加密的测量为：AES 从 3.51 ms 降至 0.56 ms，ChaCha 从 9.36 ms 降至 5.62 ms。微基准测量短且含输出缓冲分配，数值会随机器及调度变化，不作为端到端吞吐承诺。
 
 所有未实现能力继续显式报错。未提供上游互通或生产流量验证的分支，不据此宣称完全符合官方协议。

@@ -28,4 +28,4 @@ These are also noted in `AGENTS.md` and the protocol modules:
 | VLESS Encryption (ML-KEM) | Server `decryption` implemented (native/xorpub/random, 0-RTT tickets, relay chains, Vision direct bypass). Client `encryption` is implemented in `vless_encryption` but not yet wired into outbound config mappers, which still reject it |
 | Local Clash/Xray extra inbounds | Runner is SOCKS (and TUN), not a full inbound suite |
 
-Integrators (NodeRS, XBClient) should keep the same fail-closed rule when mapping panel or subscription fields: reject the node rather than starting a weaker protocol.
+Integrators (RsNode, the upstream client) should keep the same fail-closed rule when mapping panel or subscription fields: reject the node rather than starting a weaker protocol.

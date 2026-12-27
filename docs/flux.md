@@ -4,7 +4,7 @@ Flux aggregates TCP, QUIC and HTTP transport channels into one authenticated log
 
 ## Client compatibility
 
-`type: flux` is an Aerion extension using a YAML envelope compatible with the existing proxy and routing configuration. Stock Mihomo and Clash do not implement this protocol. Panels use a separate Aerion subscription adapter: Xboard selects it with `flag=aerion` / `flag=xbclient`, and PxBoard with `format=aerion` / `format=xbclient` or the matching flag. Without an explicit adapter selection, an Aerion/XBClient identity selects the Aerion adapter. Explicit Mihomo/Clash selection always excludes Flux, even when `types=flux` or a Flux capability header is present. Filtering happens before proxy entries and group membership are produced.
+`type: flux` is an Aerion extension using a YAML envelope compatible with the existing proxy and routing configuration. Stock Mihomo and Clash do not implement this protocol. Panels use a separate Aerion subscription adapter: Xboard selects it with `flag=aerion` / `flag=xbclient`, and PxBoard with `format=aerion` / `format=xbclient` or the matching flag. Without an explicit adapter selection, an Aerion/the upstream client identity selects the Aerion adapter. Explicit Mihomo/Clash selection always excludes Flux, even when `types=flux` or a Flux capability header is present. Filtering happens before proxy entries and group membership are produced.
 
 Within the Aerion adapter, an explicit supported-protocol list that excludes Flux takes precedence over the capability header and user agent. `types=all` uses the selected adapter's supported protocols; it never changes adapters. Standard protocol field serializers and YAML templates can be shared without sharing custom protocol admission or Mihomo version requirements.
 
@@ -12,7 +12,7 @@ Public subscriptions contain only dialing parameters. Listener addresses, local 
 
 ## Authentication
 
-Wire version 2 is required; version 1 is rejected. Deploy the matching Aerion dependency on NodeRS and XBClient together.
+Wire version 2 is required; version 1 is rejected. Deploy the matching Aerion dependency on RsNode and the upstream client together.
 
 On `obfs` channels, each side uses an X25519 keypair (`private_key` on server, `public_key` in client configuration):
 - Stream transports (`tcp` / `http`) perform an ephemeral X25519 forward-secret handshake followed by two-stage ChaCha20-Poly1305 AEAD framing with implicit sequence nonces, random early-frame padding and a 65,536-entry replay cache, exporting a 32-byte channel binding.
@@ -40,7 +40,7 @@ Stopping or cancelling a client listener cancels its owned maintenance and busin
 
 ## Server reloads
 
-NodeRS owns `FluxServerState` independently of a listener generation. Replacing listeners or certificates preserves the logical session registry, replay records, target sockets, rate limiters and traffic counters. Existing accepted TCP channels can drain; QUIC channels reconnect and resume against the same state. A configuration update may briefly pause traffic during rebinding. Final node shutdown and revoked user credentials still cancel sessions deliberately.
+RsNode owns `FluxServerState` independently of a listener generation. Replacing listeners or certificates preserves the logical session registry, replay records, target sockets, rate limiters and traffic counters. Existing accepted TCP channels can drain; QUIC channels reconnect and resume against the same state. A configuration update may briefly pause traffic during rebinding. Final node shutdown and revoked user credentials still cancel sessions deliberately.
 
 ## Resolution
 

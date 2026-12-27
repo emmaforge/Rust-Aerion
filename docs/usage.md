@@ -1,6 +1,6 @@
 # Usage
 
-The CLI runs the same crate APIs as NodeRS and XBClient. Prefer a config file over one-off flags when more than one profile exists.
+The CLI runs the same crate APIs as RsNode and the upstream client. Prefer a config file over one-off flags when more than one profile exists.
 
 Validation is workflow-only. Use `.github/workflows/ci.yml` and wait for GitHub Actions; do not treat a local `target/` cache as acceptance.
 

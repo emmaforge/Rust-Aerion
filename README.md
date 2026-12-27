@@ -1,9 +1,11 @@
 # Aerion
 
-纯 Rust 代理内核，同时提供客户端和服务器。
+纯 Rust 代理协议核心，[RsNode](https://github.com/emmaforge/Rust-RsNode) 的服务端引擎，由 emmaforge 独立维护。
 
-[NodeRS](https://github.com/MoeclubM/NodeRS) 用它跑 Xboard 机器节点，[XBClient](https://github.com/MoeclubM/XBClient) 用它做连接、分流和 TUN。也可以单独当命令行工具，直接跑原生 TOML，或 mihomo / Xray / sing-box 配置。
+在上游基础上经过多轮协议审计与性能优化：空闲内存与建连延迟明显领先，UDP 吞吐与重排控制实测优于主流实现，TCP 吞吐第一梯队；无界缓冲、重放、跨用户注入等问题已系统封堵。同时提供客户端和服务器，也可以单独当命令行工具，直接跑原生 TOML，或 mihomo / Xray / sing-box 配置。
 
+[![Tag](https://img.shields.io/github/v/tag/emmaforge/Rust-Aerion?style=flat-square&label=version)](https://github.com/emmaforge/Rust-Aerion/tags)
+[![CI](https://img.shields.io/github/actions/workflow/status/emmaforge/Rust-Aerion/aerion-ci.yml?style=flat-square&label=CI)](https://github.com/emmaforge/Rust-Aerion/actions/workflows/aerion-ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 ## 特性
@@ -17,8 +19,8 @@
 
 ```text
 Xboard
-  ├─ NodeRS ── Aerion 服务端（用户、限速、证书）
-  └─ XBClient ── Aerion 客户端 + 路由 + TUN
+  ├─ RsNode ── Aerion 服务端（用户、限速、证书）
+  └─ 上游客户端 ── Aerion 客户端 + 路由 + TUN
 ```
 
 ## 协议
@@ -45,8 +47,8 @@ VLESS / Trojan / VMess 支持 raw TCP、WebSocket、HTTPUpgrade、HTTP/2、gRPC 
 需要 Rust 工具链。克隆仓库后：
 
 ```bash
-git clone https://github.com/MoeclubM/Aerion.git
-cd Aerion
+git clone https://github.com/emmaforge/Rust-Aerion.git
+cd Rust-Aerion
 cargo build --release
 ```
 
@@ -152,17 +154,17 @@ key = "server.key"
 
 Aerion 负责把连接跑起来；选节点、解析订阅、展示套餐这些仍由接入方完成：
 
-- **NodeRS** 从面板拉取节点和用户，交给 Aerion 监听并统计流量。
-- **XBClient** 把订阅编成客户端配置，先起本地 SOCKS，再挂 TUN 或系统代理。
+- **RsNode** 从面板拉取节点和用户，交给 Aerion 监听并统计流量。
+- **上游客户端**把订阅编成客户端配置，先起本地 SOCKS，再挂 TUN 或系统代理。
 
 模块划分见 [架构](docs/architecture.md)，用户与限速见 [用户与流量](docs/core.md)。
 
 ## 相关项目
 
-- [NodeRS](https://github.com/MoeclubM/NodeRS) — Xboard 机器节点
-- [XBClient](https://github.com/MoeclubM/XBClient) — Xboard 用户端
+- [RsNode](https://github.com/emmaforge/Rust-RsNode) — Xboard / PxBoard 机器节点
+- [上游客户端 XBClient](https://github.com/MoeclubM/XBClient) — Xboard 用户端（上游项目）
 - [Xboard](https://github.com/cedar2025/Xboard) — 面板
 
 ## 许可
 
-MIT。详见 [LICENSE](LICENSE)。
+Aerion 是 [MoeclubM/Aerion](https://github.com/MoeclubM/Aerion) 的 fork，现由 emmaforge 独立维护；上游项目与本仓库均以 MIT 许可发布。详见 [LICENSE](LICENSE)。

@@ -36,7 +36,7 @@
 //!   on the raw TCP socket, which this layer cannot reach through
 //!   TLS/transports, so it is answered with an explicit error (the
 //!   same answer a sing-box server without brutal enabled gives) and
-//!   NodeRS rejects brutal-enabled panel config at apply time.
+//!   RsNode rejects brutal-enabled panel config at apply time.
 
 use crate::core::CoreSession;
 use crate::protocol::{ProxyTarget, target_name};
@@ -2201,7 +2201,7 @@ impl MuxClientPool {
                     // Dial while holding the pool lock so concurrent
                     // opens share the new session instead of racing
                     // to create several (dial is loopback-fast in
-                    // the NodeRS topology; correctness over latency).
+                    // the RsNode topology; correctness over latency).
                     let session = self.dial_session().await?;
                     sessions.push(session.clone());
                     if let Some(slot) = session.try_reserve(capacity) {

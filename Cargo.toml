@@ -2,6 +2,10 @@
 name = "aerion"
 version = "0.2.6"
 edition = "2024"
+description = "Pure-Rust proxy protocol core; server engine of RsNode, independently maintained by emmaforge"
+license = "MIT"
+repository = "https://github.com/emmaforge/Rust-Aerion"
+homepage = "https://github.com/emmaforge/Rust-Aerion"
 
 [features]
 default = ["server-ech"]
@@ -85,5 +89,5 @@ tempfile = "3.27.0"
 # library must stay unwind-safe for embedders) and NOT
 # target-cpu=native (release binaries run on unknown VPS CPUs).
 # Note: profiles are ignored when Aerion is a dependency, so
-# RsNode/NodeRS builds are unaffected either way.
+# RsNode/RsNode builds are unaffected either way.
 lto = "thin"

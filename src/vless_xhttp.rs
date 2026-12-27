@@ -866,7 +866,7 @@ fn classify(
         rest
     };
     // Host check mirrors Xray (404 on mismatch) when a host is
-    // configured. NodeRS only forwards an explicitly configured
+    // configured. RsNode only forwards an explicitly configured
     // host, so the connect address never false-rejects.
     if let Some(expected) = transport
         .host

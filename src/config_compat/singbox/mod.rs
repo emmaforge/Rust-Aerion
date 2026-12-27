@@ -576,7 +576,7 @@ pub struct SingBoxVlessOutbound {
     #[serde(default)]
     pub encryption: Option<String>,
     /// Xray mux.cool client (panel/xray shape carried through
-    /// NodeRS conversion); distinct from sing-mux `multiplex`.
+    /// RsNode conversion); distinct from sing-mux `multiplex`.
     #[serde(default)]
     pub mux: bool,
     #[serde(default)]
@@ -1139,7 +1139,7 @@ pub struct SingBoxTransportOptions {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     /// XHTTP `extra` options object (panel/xray shape carried in
-    /// sing-box-shaped transport JSON by NodeRS conversion).
+    /// sing-box-shaped transport JSON by RsNode conversion).
     #[serde(default, rename = "extra")]
     pub xhttp_extra: Option<Value>,
     #[serde(flatten)]
