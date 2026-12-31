@@ -200,6 +200,11 @@ async fn fin_and_connection_close_interrupt_rate_limited_streams() -> Result<()>
                 );
             }
             if !close_connection {
+                // Server caps heartbeat replies at 10/s
+                // (anti-flood); the pre-FIN heartbeat above may
+                // be <100ms old on a fast host, so wait out the
+                // window instead of hanging on a dropped reply.
+                tokio::time::sleep(Duration::from_millis(120)).await;
                 write_frame(&mut stream, aerion::protocol::CMD_HEART_REQUEST, 0, &[]).await?;
                 // Burst download frames may precede the response.
                 loop {
