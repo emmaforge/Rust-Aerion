@@ -127,3 +127,17 @@ async fn direct_switches_after_all_cached_padding() {
     );
     assert!(control.read_direct());
 }
+
+#[tokio::test]
+async fn encodes_payloads_larger_than_one_frame() {
+    let user = [7u8; 16];
+    let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let encoded = encode_continue_frame(&user, true, &payload).expect("encode large continue");
+    let mut reader = VisionReader::new(encoded.as_slice(), user);
+    let mut decoded = Vec::new();
+    reader
+        .read_to_end(&mut decoded)
+        .await
+        .expect("decode large continue");
+    assert_eq!(decoded, payload);
+}

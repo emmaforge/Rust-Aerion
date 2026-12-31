@@ -30,6 +30,7 @@ async fn socks_udp_associate_reaches_udp_target_through_uot() -> Result<()> {
     let server_task = tokio::spawn(run_server_listener(
         server_listener,
         ServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             password: "test-password".to_string(),
             users: Vec::new(),
@@ -40,6 +41,7 @@ async fn socks_udp_associate_reaches_udp_target_through_uot() -> Result<()> {
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
             ech: None,
+            multiplex: Default::default(),
         },
     ));
 
@@ -48,6 +50,7 @@ async fn socks_udp_associate_reaches_udp_target_through_uot() -> Result<()> {
     let client_task = tokio::spawn(run_client_listener(
         client_listener,
         ClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".to_string(),
             server_port: server_addr.port(),
@@ -61,6 +64,7 @@ async fn socks_udp_associate_reaches_udp_target_through_uot() -> Result<()> {
             pinned_cert_sha256: Vec::new(),
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
+            multiplex: Default::default(),
         },
         None,
     ));
@@ -113,6 +117,7 @@ async fn socks_udp_associate_reaches_udp_target_through_shadowsocks_uot() -> Res
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_shadowsocks_server_with_core(
         ShadowsocksServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             method: "aes-128-gcm".to_string(),
             password: "test-password".to_string(),

@@ -4,6 +4,7 @@ package main
 
 import (
     "context"
+    "errors"
     "encoding/binary"
     "flag"
     "fmt"
@@ -32,6 +33,9 @@ func main() {
     mask := flag.String("mask", "raw", "raw or ws")
     halfClose := flag.Bool("half-close", false, "close the TCP write side before reading the response")
     flag.Parse()
+    if *mode != "server" && *mode != "client" { fmt.Fprintln(os.Stderr, "invalid -mode"); os.Exit(2) }
+    if *mask != "raw" && *mask != "ws" { fmt.Fprintln(os.Stderr, "invalid -mask"); os.Exit(2) }
+    if *mode == "client" && *target == "" { fmt.Fprintln(os.Stderr, "client requires -target"); os.Exit(2) }
     cfg := &config.Config{Key:*key, AEAD:*aead, ASCII:*ascii, PaddingMin:5, PaddingMax:15, EnablePureDownlink:*pure}
     cfg.HTTPMask.Disable = true
     table, err := sudoku.NewTableWithCustom(*key, *ascii, *custom)
@@ -40,11 +44,21 @@ func main() {
         maskServer := httpmask.NewTunnelServer(httpmask.TunnelServerOptions{Mode:"ws",AuthKey:*key,PathRoot:"edge"})
         listener, err := net.Listen("tcp", *addr)
         must(err)
+        connSem := make(chan struct{}, 64)
         fmt.Println(listener.Addr())
         for {
             raw, err := listener.Accept()
-            must(err)
+            if err != nil {
+                // audit24 L23: a transient accept error must
+                // not panic the interop server.
+                fmt.Fprintln(os.Stderr, "accept:", err)
+                if errors.Is(err, net.ErrClosed) { return }
+                time.Sleep(10 * time.Millisecond)
+                continue
+            }
+            connSem <- struct{}{}
             go func() {
+                defer func() { <-connSem }()
                 defer raw.Close()
                 if *mask == "ws" {
                     result, wrapped, err := maskServer.HandleConn(raw)
@@ -77,9 +91,17 @@ func main() {
     must(err)
     p, err := strconv.Atoi(port)
     must(err)
-    ip := net.ParseIP(host).To4()
-    if ip == nil { panic("test destination must be IPv4") }
-    address := append([]byte{1}, ip...)
+    if p < 1 || p > 65535 { fmt.Fprintln(os.Stderr, "target port out of range"); os.Exit(2) }
+    // audit24 L23: IPv6 and domain targets too (SOCKS atyp).
+    var address []byte
+    if ip4 := net.ParseIP(host).To4(); ip4 != nil {
+        address = append([]byte{1}, ip4...)
+    } else if ip := net.ParseIP(host); ip != nil {
+        address = append([]byte{4}, ip.To16()...)
+    } else {
+        if len(host) > 255 { panic("test destination host too long") }
+        address = append([]byte{3, byte(len(host))}, host...)
+    }
     address = binary.BigEndian.AppendUint16(address, uint16(p))
     must(tunnel.WriteKIPMessage(conn, tunnel.KIPTypeOpenTCP, address))
     payload, err := io.ReadAll(os.Stdin)

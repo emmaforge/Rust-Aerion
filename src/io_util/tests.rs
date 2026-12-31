@@ -295,3 +295,52 @@ fn capped_regular_file_read_rejects_fifo_without_hanging() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     assert_eq!(read_regular_file_capped(&link, 1024).unwrap(), b"linked");
 }
+
+#[test]
+fn queued_bytes_release_saturates_and_reserve_never_exceeds_cap() {
+    let queued = AtomicUsize::new(0);
+    assert!(try_reserve_queued_bytes(&queued, 60, 100));
+    assert!(!try_reserve_queued_bytes(&queued, 41, 100));
+    assert_eq!(queued.load(Ordering::Relaxed), 60);
+    // Double release saturates at zero instead of wrapping.
+    release_queued_bytes(&queued, 60);
+    release_queued_bytes(&queued, 60);
+    assert_eq!(queued.load(Ordering::Relaxed), 0);
+    assert!(try_reserve_queued_bytes(&queued, 100, 100));
+}
+
+#[tokio::test]
+async fn restartable_queue_zero_capacity_does_not_panic() {
+    let queue = RestartableQueue::new(0, |mut receiver: mpsc::Receiver<u8>| {
+        tokio::spawn(async move { while receiver.recv().await.is_some() {} })
+    });
+    queue.sender().try_send(1).expect("queue accepts packet");
+}
+
+#[test]
+fn random_below_stays_in_bounds() {
+    for bound in [1u64, 2, 3, 16, 1000] {
+        for _ in 0..64 {
+            assert!(random_below(bound).expect("random") < bound);
+        }
+    }
+    assert!(random_below(0).is_err());
+}
+
+#[test]
+fn audit18_env_bool_spellings() {
+    for (raw, want) in [
+        ("1", Some(true)),
+        ("TRUE", Some(true)),
+        (" yes ", Some(true)),
+        ("on", Some(true)),
+        ("0", Some(false)),
+        ("False", Some(false)),
+        ("no", Some(false)),
+        ("off", Some(false)),
+        ("maybe", None),
+        ("", None),
+    ] {
+        assert_eq!(parse_env_bool(raw), want, "{raw:?}");
+    }
+}

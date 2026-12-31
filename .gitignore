@@ -3,3 +3,12 @@
 **/*.rs.bk
 __pycache__/
 *.pyc
+
+# Runtime certificate/recovery state (private keys; never commit)
+certs/
+*.certs/
+acme/
+.rsnode-recovery/
+*.pem
+*.key
+*.crt

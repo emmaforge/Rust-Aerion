@@ -10,7 +10,7 @@
 //! by ignoring the options), which every mainstream stack accepts.
 
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -56,12 +56,14 @@ struct FlowKey {
     remote: SocketAddr,
 }
 
+type UdpFlows = StdMutex<HashMap<FlowKey, mpsc::Sender<(SocketAddr, Vec<u8>)>>>;
+
 pub struct Stack {
     local_addresses: Vec<IpAddr>,
     mtu: u16,
     outbound: mpsc::Sender<Vec<u8>>,
     tcp: StdMutex<HashMap<FlowKey, mpsc::Sender<TcpSegment>>>,
-    udp: StdMutex<HashMap<FlowKey, mpsc::Sender<(SocketAddr, Vec<u8>)>>>,
+    udp: UdpFlows,
     next_port: AtomicU16,
 }
 
@@ -87,7 +89,13 @@ impl Stack {
             outbound,
             tcp: StdMutex::new(HashMap::new()),
             udp: StdMutex::new(HashMap::new()),
-            next_port: AtomicU16::new(32768),
+            // Random ephemeral start: sequential ports from a
+            // fixed base made flow guessing trivial.
+            next_port: AtomicU16::new({
+                let mut bytes = [0u8; 2];
+                let _ = getrandom::fill(&mut bytes);
+                32768u16.wrapping_add(u16::from_le_bytes(bytes) % 32768)
+            }),
         })
     }
 
@@ -105,12 +113,8 @@ impl Stack {
     }
 
     fn allocate_port(&self) -> u16 {
-        loop {
-            let port = self.next_port.fetch_add(1, Ordering::Relaxed);
-            if port >= 1024 {
-                return port;
-            }
-        }
+        let raw = self.next_port.fetch_add(1, Ordering::Relaxed);
+        32768u16.wrapping_add(raw.wrapping_sub(32768) % 32768)
     }
 
     /// Register an any-remote UDP associate flow for `local_ip`,
@@ -156,6 +160,9 @@ impl Stack {
     }
 
     fn send_packet(&self, packet: Vec<u8>) {
+        if packet.is_empty() {
+            return;
+        }
         // IP semantics: drop when the tunnel queue is full; TCP
         // retransmission and UDP applications cope.
         let _ = self.outbound.try_send(packet);
@@ -168,7 +175,7 @@ impl Stack {
         };
         match parsed.protocol {
             PROTO_TCP => {
-                let Some(segment) = parse_tcp(parsed.payload) else {
+                let Some(segment) = parse_tcp(parsed.src, parsed.dst, parsed.payload) else {
                     return;
                 };
                 let key = FlowKey {
@@ -220,7 +227,9 @@ impl Stack {
                 }
             }
             PROTO_UDP => {
-                let Some((src_port, dst_port, payload)) = parse_udp(parsed.payload) else {
+                let Some((src_port, dst_port, payload)) =
+                    parse_udp(parsed.src, parsed.dst, parsed.payload)
+                else {
                     return;
                 };
                 let key = FlowKey {
@@ -257,7 +266,20 @@ impl Stack {
     }
 
     pub async fn connect(self: &Arc<Self>, target: &ProxyTarget) -> Result<WgTcpStream> {
-        let remote = resolve_target(target, &self.local_addresses).await?;
+        // Try every resolved address with a usable local
+        // family, not just the first.
+        let candidates = resolve_targets(target, &self.local_addresses).await?;
+        let mut last_error = None;
+        for remote in candidates {
+            match self.connect_remote(remote).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("wireguard connect failed")))
+    }
+
+    async fn connect_remote(self: &Arc<Self>, remote: SocketAddr) -> Result<WgTcpStream> {
         let local_ip = self.local_for(remote.ip())?;
         let (segment_tx, segment_rx) = mpsc::channel(256);
         // Cap check and insertion under the same lock acquisition:
@@ -279,8 +301,8 @@ impl Stack {
                     local: SocketAddr::new(local_ip, self.allocate_port()),
                     remote,
                 };
-                if !table.contains_key(&key) {
-                    table.insert(key, segment_tx);
+                if let std::collections::hash_map::Entry::Vacant(e) = table.entry(key) {
+                    e.insert(segment_tx);
                     break key;
                 }
                 // Collision: segment_tx is still ours to retry with
@@ -292,6 +314,9 @@ impl Stack {
         let shared = Arc::new(TcpShared {
             write_space: Notify::new(),
             closed: AtomicBool::new(false),
+            app_written: std::sync::atomic::AtomicU64::new(0),
+            wire_sent: std::sync::atomic::AtomicU64::new(0),
+            flush_waker: StdMutex::new(None),
             write_waker: StdMutex::new(None),
             send_queued_bytes: AtomicUsize::new(0),
         });
@@ -299,7 +324,30 @@ impl Stack {
         let (established_tx, established_rx) = oneshot::channel();
         let stack = self.clone();
         let connection_shared = shared.clone();
-        tokio::spawn(async move {
+        // Guard removes the table entry even if run() panics
+        // (audit14 L-36) AND if the spawn is refused / aborted
+        // before first poll (audit15 L-13): it is constructed
+        // outside the future and moved in, so dropping the
+        // unpolled future still drops the guard.
+        struct TableGuard {
+            stack: Arc<Stack>,
+            key: FlowKey,
+        }
+        impl Drop for TableGuard {
+            fn drop(&mut self) {
+                self.stack
+                    .tcp
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&self.key);
+            }
+        }
+        let guard = TableGuard {
+            stack: stack.clone(),
+            key,
+        };
+        crate::client_tasks::spawn_client_task(async move {
+            let _guard = guard;
             let mut connection = TcpConnection::new(
                 stack.clone(),
                 key,
@@ -310,11 +358,6 @@ impl Stack {
                 established_tx,
             );
             connection.run().await;
-            stack
-                .tcp
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&key);
         });
         // SOCKS CONNECT semantics: report success only once the
         // tunnel TCP handshake completes (or fail explicitly).
@@ -336,10 +379,7 @@ impl Stack {
 
     /// SOCKS UDP ASSOCIATE over the tunnel.
     pub async fn udp_associate(self: &Arc<Self>, mut control: TcpStream) -> Result<()> {
-        let bind_ip = match control.local_addr()?.ip() {
-            ip if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            ip => ip,
-        };
+        let bind_ip = crate::protocol::associate_bind_ip(control.local_addr()?.ip());
         let local = Arc::new(
             UdpSocket::bind(SocketAddr::new(bind_ip, 0))
                 .await
@@ -359,22 +399,37 @@ impl Stack {
         // demultiplexed by source and re-encoded for the client.
         let mut flows: HashMap<IpAddr, FlowKey> = HashMap::new();
         let (reply_tx, mut reply_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
+        let control_ip = control.peer_addr().map(|addr| addr.ip()).ok();
         let mut client: Option<SocketAddr> = None;
+        let mut last_activity = Instant::now();
+        let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
         loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    idle_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                    // Idle bound aligned with dns-direct (300s):
+                    // a half-open client must not pin flows.
+                    if last_activity.elapsed() >= Duration::from_secs(300) {
+                        break;
+                    }
+                    continue;
+                }
                 received = local.recv_from(&mut buffer) => {
                     let (read, from) = received.context("receive wireguard SOCKS UDP packet")?;
-                    match client {
-                        None => client = Some(from),
-                        Some(addr) if addr != from => continue,
-                        _ => {}
+                    if !crate::protocol::udp_peer_allowed(control_ip, from.ip()) {
+                        continue;
                     }
                     let Ok((target, payload)) =
                         crate::uot::parse_socks_udp_packet(&buffer[..read])
                     else {
                         continue;
                     };
+                    match client {
+                        None => client = Some(from),
+                        Some(addr) if addr != from => continue,
+                        _ => {}
+                    }
                     let Ok(remote) = resolve_target(&target, &self.local_addresses).await else {
                         continue;
                     };
@@ -391,6 +446,10 @@ impl Stack {
                             key
                         }
                     };
+                    if payload.len() > u16::MAX as usize - 28 {
+                        continue; // dropped: no activity credit
+                    }
+                    last_activity = Instant::now();
                     self.send_packet(build_udp(
                         key.local.ip(),
                         remote.ip(),
@@ -403,6 +462,7 @@ impl Stack {
                     let Some((source, payload)) = reply else {
                         break;
                     };
+                    last_activity = Instant::now();
                     if let Some(client) = client {
                         let packet = crate::uot::encode_socks_udp_packet(
                             &ProxyTarget::Ip(source),
@@ -442,27 +502,38 @@ impl Stack {
 }
 
 async fn resolve_target(target: &ProxyTarget, local_addresses: &[IpAddr]) -> Result<SocketAddr> {
+    Ok(resolve_targets(target, local_addresses).await?[0])
+}
+
+async fn resolve_targets(
+    target: &ProxyTarget,
+    local_addresses: &[IpAddr],
+) -> Result<Vec<SocketAddr>> {
     match target {
-        ProxyTarget::Ip(addr) => Ok(*addr),
+        ProxyTarget::Ip(addr) => Ok(vec![*addr]),
         ProxyTarget::Domain(host, port) => {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), *port))
+            let addrs: Vec<SocketAddr> = crate::io_util::lookup_host_timeout(host.as_str(), *port)
                 .await
-                .with_context(|| format!("resolve wireguard destination {host}:{port}"))?
-                .collect();
+                .with_context(|| format!("resolve wireguard destination {host}:{port}"))?;
             ensure!(
                 !addrs.is_empty(),
                 "wireguard destination {host}:{port} resolved to no addresses"
             );
-            // Prefer a family we have a local address for.
-            Ok(addrs
+            // Usable-family addresses first, in resolver order.
+            let mut usable: Vec<SocketAddr> = addrs
                 .iter()
                 .copied()
-                .find(|addr| {
+                .filter(|addr| {
                     local_addresses
                         .iter()
                         .any(|local| local.is_ipv4() == addr.is_ipv4())
                 })
-                .unwrap_or(addrs[0]))
+                .collect();
+            if usable.is_empty() {
+                usable = addrs;
+            }
+            usable.dedup();
+            Ok(usable)
         }
     }
 }
@@ -470,6 +541,11 @@ async fn resolve_target(target: &ProxyTarget, local_addresses: &[IpAddr]) -> Res
 struct TcpShared {
     write_space: Notify,
     closed: AtomicBool,
+    /// Bytes accepted by poll_write / bytes first transmitted on
+    /// the wire; poll_flush waits for the latter to catch up.
+    app_written: std::sync::atomic::AtomicU64,
+    wire_sent: std::sync::atomic::AtomicU64,
+    flush_waker: StdMutex<Option<std::task::Waker>>,
     /// Bytes accepted by `poll_write` but not yet ACKed
     /// (in the write channel or in `send_buffer`); capped at
     /// MAX_SEND_BUFFER_BYTES.
@@ -484,16 +560,16 @@ impl TcpShared {
     /// many were granted (0 = budget exhausted, backpressure).
     fn try_reserve_send(&self, want: usize) -> usize {
         let mut granted = 0;
-        let _ =
-            self.send_queued_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
-                    granted = want.min(MAX_SEND_BUFFER_BYTES.saturating_sub(queued));
-                    if granted == 0 {
-                        None
-                    } else {
-                        Some(queued + granted)
-                    }
-                });
+        let _ = self
+            .send_queued_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                granted = want.min(MAX_SEND_BUFFER_BYTES.saturating_sub(queued));
+                if granted == 0 {
+                    None
+                } else {
+                    Some(queued + granted)
+                }
+            });
         granted
     }
 
@@ -501,11 +577,11 @@ impl TcpShared {
         if bytes == 0 {
             return;
         }
-        let _ =
-            self.send_queued_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
-                    Some(queued.saturating_sub(bytes))
-                });
+        let _ = self
+            .send_queued_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                Some(queued.saturating_sub(bytes))
+            });
         self.wake_writer();
     }
 
@@ -592,13 +668,27 @@ impl AsyncWrite for WgTcpStream {
                 .write_waker
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cx.waker().clone());
+            // Re-check after registering (audit14 M-C): an ACK may
+            // have released budget and called wake_writer before
+            // the waker landed; without this the write can park
+            // forever once the peer has acked everything.
+            if self.shared.closed.load(Ordering::Relaxed)
+                || self.shared.send_queued_bytes.load(Ordering::Relaxed) < MAX_SEND_BUFFER_BYTES
+            {
+                cx.waker().wake_by_ref();
+            }
             return Poll::Pending;
         }
         match self
             .write_tx
             .try_send(WriteEvent::Data(buf[..chunk].to_vec()))
         {
-            Ok(()) => Poll::Ready(Ok(chunk)),
+            Ok(()) => {
+                self.shared
+                    .app_written
+                    .fetch_add(chunk as u64, Ordering::Relaxed);
+                Poll::Ready(Ok(chunk))
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.shared.release_send(chunk);
                 *self
@@ -606,6 +696,10 @@ impl AsyncWrite for WgTcpStream {
                     .write_waker
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cx.waker().clone());
+                // Re-check after registering (audit14 M-C).
+                if self.write_tx.capacity() > 0 || self.write_tx.is_closed() {
+                    cx.waker().wake_by_ref();
+                }
                 Poll::Pending
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -615,8 +709,35 @@ impl AsyncWrite for WgTcpStream {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        // Flush means transmitted on the wire at least once, not
+        // merely queued in the channel.
+        if self.shared.wire_sent.load(Ordering::Acquire)
+            >= self.shared.app_written.load(Ordering::Acquire)
+        {
+            return Poll::Ready(Ok(()));
+        }
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        *self
+            .shared
+            .flush_waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cx.waker().clone());
+        // Re-check after registering to avoid a lost wakeup,
+        // including close (audit15 L-01: teardown between the
+        // closed check and waker registration took an empty
+        // waker slot, so flush parked forever).
+        if self.shared.wire_sent.load(Ordering::Acquire)
+            >= self.shared.app_written.load(Ordering::Acquire)
+        {
+            return Poll::Ready(Ok(()));
+        }
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        Poll::Pending
     }
 
     fn poll_shutdown(
@@ -633,6 +754,11 @@ impl AsyncWrite for WgTcpStream {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                         Some(cx.waker().clone());
+                    // Re-check after registering (audit14 M-C):
+                    // otherwise the FIN may never be queued.
+                    if self.write_tx.capacity() > 0 || self.write_tx.is_closed() {
+                        cx.waker().wake_by_ref();
+                    }
                     return Poll::Pending;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -686,6 +812,14 @@ struct TcpConnection {
     fin_queued: bool,
     fin_sent: bool,
     out_of_order: BTreeMap<u32, Vec<u8>>,
+    /// In-order data waiting for app channel space. deliver()
+    /// never blocks the connection task (which also drives
+    /// retransmit/ACK timers); bounded by RECV_WINDOW bytes.
+    pending_deliver: VecDeque<Vec<u8>>,
+    pending_deliver_bytes: usize,
+    /// FIN received while pending_deliver is non-empty: close
+    /// the app channel only after it drains.
+    eof_pending: bool,
     srtt: Option<Duration>,
     rttvar: Duration,
     rto: Duration,
@@ -695,6 +829,13 @@ struct TcpConnection {
     rtt_sample: Option<(u32, Instant)>,
     started: Instant,
     time_wait_until: Option<Instant>,
+    /// Last inbound progress (data delivered / valid ACK) while
+    /// in FinWait2/LastAck. audit13 M-E added a 120s cap so a
+    /// peer that never sends its FIN cannot pin this task
+    /// forever; audit14 M-A made it a no-progress cap (like
+    /// relay half-close drain) so a slow but progressing
+    /// download after our FIN is not RST-truncated at 120s.
+    closing_progress: Option<Instant>,
     app_closed: bool,
     established: Option<oneshot::Sender<std::result::Result<(), String>>>,
 }
@@ -734,6 +875,9 @@ impl TcpConnection {
             fin_queued: false,
             fin_sent: false,
             out_of_order: BTreeMap::new(),
+            pending_deliver: VecDeque::new(),
+            pending_deliver_bytes: 0,
+            eof_pending: false,
             srtt: None,
             rttvar: Duration::from_millis(200),
             rto: Duration::from_secs(1),
@@ -742,6 +886,7 @@ impl TcpConnection {
             rtt_sample: None,
             started: Instant::now(),
             time_wait_until: None,
+            closing_progress: None,
             app_closed: false,
             established: Some(established),
         }
@@ -754,7 +899,13 @@ impl TcpConnection {
     }
 
     fn send_segment(&self, seq: u32, flags: u8, payload: &[u8], options: Option<&[u8]>) {
-        let window = (RECV_WINDOW >> WSCALE).min(65535) as u16;
+        // Advertise only free receive space: buffered in-order
+        // and out-of-order bytes shrink the window so a slow
+        // app does not invite retransmit storms.
+        let ooo_bytes: usize = self.out_of_order.values().map(|v| v.len()).sum();
+        let used = (self.pending_deliver_bytes + ooo_bytes) as u32;
+        let free = RECV_WINDOW.saturating_sub(used);
+        let window = (free >> WSCALE).min(65535) as u16;
         self.stack.send_packet(build_tcp(
             self.key.local.ip(),
             self.key.remote.ip(),
@@ -798,9 +949,16 @@ impl TcpConnection {
     async fn run(&mut self) {
         self.send_syn();
         let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Receivers live outside `self` during the loop so the
+        // select futures do not borrow fields the handlers
+        // mutate through `&mut self`.
+        let mut segments = std::mem::replace(&mut self.segments, mpsc::channel(1).1);
+        let mut writes = std::mem::replace(&mut self.writes, mpsc::channel(1).1);
         loop {
+            let app_tx = self.app_tx.clone();
             tokio::select! {
-                segment = self.segments.recv() => {
+                segment = segments.recv() => {
                     match segment {
                         Some(segment) => {
                             if self.handle_segment(segment).await {
@@ -810,7 +968,7 @@ impl TcpConnection {
                         None => break,
                     }
                 }
-                write = self.writes.recv(), if !self.app_closed => {
+                write = writes.recv(), if !self.app_closed => {
                     self.shared.wake_writer();
                     match write {
                         Some(WriteEvent::Data(data)) => {
@@ -835,6 +993,28 @@ impl TcpConnection {
                         }
                     }
                 }
+                permit = app_tx.reserve(), if !self.pending_deliver.is_empty() => {
+                    match permit {
+                        Ok(permit) => {
+                            if let Some(data) = self.pending_deliver.pop_front() {
+                                self.pending_deliver_bytes -= data.len();
+                                permit.send(data);
+                            }
+                            if self.pending_deliver.is_empty() && self.eof_pending {
+                                self.eof_pending = false;
+                                let (dead_tx, _dead_rx) = mpsc::channel(1);
+                                let old = std::mem::replace(&mut self.app_tx, dead_tx);
+                                drop(old);
+                            }
+                        }
+                        Err(_) => {
+                            // App gone; drop pending data.
+                            self.pending_deliver.clear();
+                            self.pending_deliver_bytes = 0;
+                            self.eof_pending = false;
+                        }
+                    }
+                }
                 _ = tick.tick() => {
                     if self.on_tick() {
                         break;
@@ -852,6 +1032,15 @@ impl TcpConnection {
         }
         self.shared.send_queued_bytes.store(0, Ordering::Relaxed);
         self.shared.closed.store(true, Ordering::Relaxed);
+        if let Some(waker) = self
+            .shared
+            .flush_waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            waker.wake();
+        }
         self.shared.write_space.notify_waiters();
         self.shared.wake_writer();
     }
@@ -859,8 +1048,20 @@ impl TcpConnection {
     /// Returns true when the connection task should end.
     fn on_tick(&mut self) -> bool {
         let now = Instant::now();
-        if self.state == TcpState::SynSent && now.duration_since(self.started) > CONNECT_TIMEOUT {
+        if self.state == TcpState::SynSent
+            && now.saturating_duration_since(self.started) > CONNECT_TIMEOUT
+        {
             return true;
+        }
+        if matches!(self.state, TcpState::FinWait2 | TcpState::LastAck) {
+            let since = *self.closing_progress.get_or_insert(now);
+            if now.saturating_duration_since(since) > Duration::from_secs(120) {
+                self.send_segment(self.snd_nxt(), TCP_RST | TCP_ACK, &[], None);
+                self.state = TcpState::Closed;
+                return true;
+            }
+        } else {
+            self.closing_progress = None;
         }
         if self.state == TcpState::TimeWait {
             if self.time_wait_until.is_some_and(|until| now >= until) {
@@ -936,6 +1137,18 @@ impl TcpConnection {
                 self.rtt_sample = Some((seq.wrapping_add(chunk as u32), Instant::now()));
             }
             self.sent_len += chunk;
+            self.shared
+                .wire_sent
+                .fetch_add(chunk as u64, Ordering::Relaxed);
+            if let Some(waker) = self
+                .shared
+                .flush_waker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                waker.wake();
+            }
             self.arm_retransmit();
         }
         // FIN after all data is transmitted.
@@ -959,8 +1172,26 @@ impl TcpConnection {
     /// Returns true when the connection task should end.
     async fn handle_segment(&mut self, segment: TcpSegment) -> bool {
         if segment.flags & TCP_RST != 0 {
-            self.state = TcpState::Closed;
-            return true;
+            // RFC 5961-style validation: blind RSTs must not kill
+            // the connection. Exact sequence (or SYN-ACK ack in
+            // SynSent) accepts; in-window gets a challenge ACK.
+            let acceptable = match self.state {
+                TcpState::SynSent => {
+                    segment.flags & TCP_ACK != 0 && segment.ack == self.iss.wrapping_add(1)
+                }
+                TcpState::Closed => true,
+                _ => segment.seq == self.rcv_nxt,
+            };
+            if acceptable {
+                self.state = TcpState::Closed;
+                return true;
+            }
+            if self.state != TcpState::SynSent
+                && segment.seq.wrapping_sub(self.rcv_nxt) < RECV_WINDOW
+            {
+                self.send_ack();
+            }
+            return false;
         }
         match self.state {
             TcpState::SynSent => {
@@ -991,10 +1222,16 @@ impl TcpConnection {
             }
             TcpState::Closed => true,
             _ => {
-                // ACK processing.
+                // ACK processing. A duplicate ACK only counts
+                // toward fast retransmit when it carries no data,
+                // no FIN/SYN, and an unchanged window.
                 if segment.flags & TCP_ACK != 0 {
-                    self.process_ack(segment.ack);
-                    self.snd_wnd = u32::from(segment.window) << self.peer_wscale;
+                    let window = u32::from(segment.window) << self.peer_wscale;
+                    let dup_candidate = segment.payload.is_empty()
+                        && segment.flags & (TCP_FIN | TCP_SYN) == 0
+                        && window == self.snd_wnd;
+                    self.process_ack(segment.ack, dup_candidate);
+                    self.snd_wnd = window;
                 }
                 let mut ack_needed = false;
                 let payload_len = segment.payload.len() as u32;
@@ -1028,12 +1265,12 @@ impl TcpConnection {
         }
     }
 
-    fn process_ack(&mut self, ack: u32) {
+    fn process_ack(&mut self, ack: u32, dup_candidate: bool) {
         let acked = ack.wrapping_sub(self.snd_una);
         let max_ackable = self.sent_len as u32 + u32::from(self.fin_sent);
         if acked == 0 {
             // Duplicate ACK (only counts with data in flight).
-            if self.sent_len > 0 {
+            if dup_candidate && self.sent_len > 0 {
                 self.dup_acks += 1;
                 if self.dup_acks == 3 {
                     self.ssthresh = (self.cwnd / 2).max(2 * self.mss());
@@ -1055,6 +1292,7 @@ impl TcpConnection {
         }
         self.dup_acks = 0;
         self.retransmit_count = 0;
+        self.note_closing_progress();
         // RTT sample (Karn: only segments never retransmitted are
         // tracked; rtt_sample is cleared on timeout).
         if let Some((sample_seq, sent_at)) = self.rtt_sample
@@ -1076,11 +1314,14 @@ impl TcpConnection {
                 .clamp(Duration::from_millis(200), Duration::from_secs(60));
             self.rtt_sample = None;
         }
-        // Congestion control.
+        // Congestion control (appropriate byte counting): grow
+        // by acked bytes capped at one MSS per ACK, so ACK
+        // splitting cannot inflate cwnd.
+        let acked_bytes = (acked as usize).min(self.mss());
         if self.cwnd < self.ssthresh {
-            self.cwnd += self.mss();
+            self.cwnd += acked_bytes;
         } else {
-            self.cwnd += (self.mss() * self.mss()) / self.cwnd.max(1);
+            self.cwnd += (self.mss() * acked_bytes) / self.cwnd.max(1);
         }
         // Advance snd_una; drop acked bytes from the buffer (the
         // SYN was acked at handshake, so acked counts data + FIN).
@@ -1129,13 +1370,8 @@ impl TcpConnection {
                 return true;
             }
             let payload = payload[old..].to_vec();
-            self.deliver(payload).await;
-            loop {
-                let next = self.out_of_order.remove(&self.rcv_nxt);
-                match next {
-                    Some(data) => self.deliver(data).await,
-                    None => break,
-                }
+            if self.deliver(payload) {
+                self.drain_out_of_order();
             }
             return true;
         }
@@ -1144,38 +1380,149 @@ impl TcpConnection {
             return true;
         }
         if offset == 0 {
-            self.deliver(payload).await;
-            // Drain buffered contiguous segments.
-            loop {
-                let next = self.out_of_order.remove(&self.rcv_nxt);
-                match next {
-                    Some(data) => self.deliver(data).await,
-                    None => break,
-                }
+            if self.deliver(payload) {
+                self.drain_out_of_order();
             }
         } else {
-            let total: usize = self.out_of_order.values().map(Vec::len).sum();
-            if total + payload.len() <= RECV_WINDOW as usize {
-                self.out_of_order.entry(seq).or_insert(payload);
+            // Merge overlapping buffered segments: drop entries
+            // fully covered by the new one, skip if an existing
+            // entry fully covers it.
+            let end = seq.wrapping_add(payload.len() as u32);
+            let covered = self.out_of_order.iter().any(|(start, data)| {
+                seq.wrapping_sub(*start) < (1 << 31)
+                    && end.wrapping_sub(start.wrapping_add(data.len() as u32)) >= (1 << 31)
+            });
+            if !covered {
+                self.out_of_order.retain(|start, data| {
+                    let entry_end = start.wrapping_add(data.len() as u32);
+                    !(start.wrapping_sub(seq) < (1 << 31)
+                        && entry_end.wrapping_sub(end) >= (1 << 31))
+                });
+                let total: usize = self.out_of_order.values().map(Vec::len).sum();
+                if total + payload.len() <= RECV_WINDOW as usize {
+                    self.out_of_order.insert(seq, payload);
+                }
             }
         }
         true
     }
 
-    async fn deliver(&mut self, data: Vec<u8>) {
+    fn drain_out_of_order(&mut self) {
+        loop {
+            // Find a buffered segment starting at or before
+            // rcv_nxt with a new tail (overlaps included).
+            let candidate = self
+                .out_of_order
+                .iter()
+                .find(|(start, data)| {
+                    let start_offset = start.wrapping_sub(self.rcv_nxt);
+                    let end_offset = start
+                        .wrapping_add(data.len() as u32)
+                        .wrapping_sub(self.rcv_nxt);
+                    (start_offset == 0 || start_offset >= (1 << 31))
+                        && end_offset != 0
+                        && end_offset < (1 << 31)
+                })
+                .map(|(start, _)| *start);
+            let Some(start) = candidate else {
+                // Purge fully-old entries so they cannot pin the
+                // receive window.
+                let rcv_nxt = self.rcv_nxt;
+                self.out_of_order.retain(|start, data| {
+                    start.wrapping_add(data.len() as u32).wrapping_sub(rcv_nxt) < (1 << 31)
+                });
+                break;
+            };
+            let data = self.out_of_order.remove(&start).expect("candidate exists");
+            let old = self.rcv_nxt.wrapping_sub(start) as usize;
+            if old >= data.len() {
+                continue;
+            }
+            if !self.deliver(data[old..].to_vec()) {
+                break;
+            }
+        }
+    }
+
+    /// Queue in-order data for the app without blocking the
+    /// connection task. Returns false when the pending budget is
+    /// full: rcv_nxt does not advance, so the peer retransmits
+    /// after the app drains.
+    fn note_closing_progress(&mut self) {
+        if matches!(self.state, TcpState::FinWait2 | TcpState::LastAck) {
+            self.closing_progress = Some(Instant::now());
+        }
+    }
+
+    fn deliver(&mut self, data: Vec<u8>) -> bool {
+        // audit15 L-14: closing progress counts only data
+        // actually delivered/queued. Previously note ran before
+        // queueing, so retransmitting the same segment into a
+        // full pending buffer (or to a vanished app) refreshed
+        // the FinWait2/LastAck deadline forever.
+        if self.app_tx.is_closed()
+            && matches!(
+                self.state,
+                TcpState::SynSent
+                    | TcpState::Established
+                    | TcpState::FinWait1
+                    | TcpState::FinWait2
+                    | TcpState::LastAck
+            )
+        {
+            // Local consumer gone: RST instead of ACKing data
+            // nobody will read and pinning the slot.
+            self.send_segment(self.snd_nxt(), TCP_RST | TCP_ACK, &[], None);
+            self.state = TcpState::Closed;
+            return false;
+        }
+        if self.pending_deliver.is_empty() {
+            let len = data.len() as u32;
+            match self.app_tx.try_send(data) {
+                Ok(()) => {
+                    if len > 0 {
+                        self.note_closing_progress();
+                    }
+                    self.rcv_nxt = self.rcv_nxt.wrapping_add(len);
+                    return true;
+                }
+                Err(mpsc::error::TrySendError::Full(data)) => {
+                    return self.queue_deliver(data);
+                }
+                Err(mpsc::error::TrySendError::Closed(_data)) => {
+                    // Post-FIN dead channel (handle_fin swapped
+                    // it): swallow without progress.
+                    return true;
+                }
+            }
+        }
+        self.queue_deliver(data)
+    }
+
+    fn queue_deliver(&mut self, data: Vec<u8>) -> bool {
+        if self.pending_deliver_bytes + data.len() > RECV_WINDOW as usize {
+            return false;
+        }
+        if !data.is_empty() {
+            self.note_closing_progress();
+        }
         self.rcv_nxt = self.rcv_nxt.wrapping_add(data.len() as u32);
-        // Bounded channel applies backpressure; if the app is gone
-        // the connection is torn down by the write side / RST.
-        let _ = self.app_tx.send(data).await;
+        self.pending_deliver_bytes += data.len();
+        self.pending_deliver.push_back(data);
+        true
     }
 
     async fn handle_fin(&mut self) {
         self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-        // Signal EOF to the application by closing the channel:
-        // replace sender with a dead one.
-        let (dead_tx, _dead_rx) = mpsc::channel(1);
-        let old = std::mem::replace(&mut self.app_tx, dead_tx);
-        drop(old);
+        // Signal EOF to the application by closing the channel,
+        // after any pending data has drained.
+        if self.pending_deliver.is_empty() {
+            let (dead_tx, _dead_rx) = mpsc::channel(1);
+            let old = std::mem::replace(&mut self.app_tx, dead_tx);
+            drop(old);
+        } else {
+            self.eof_pending = true;
+        }
         match self.state {
             TcpState::Established => {
                 self.state = TcpState::CloseWait;
@@ -1230,6 +1577,12 @@ fn parse_ip(packet: &[u8]) -> Option<ParsedIp<'_>> {
             if frag & 0x3fff != 0 {
                 return None;
             }
+            if packet[8] == 0 {
+                return None; // TTL 0 never legitimately arrives
+            }
+            if checksum(&packet[..ihl]) != 0 {
+                return None; // bad IPv4 header checksum
+            }
             Some(ParsedIp {
                 src: IpAddr::V4(Ipv4Addr::new(
                     packet[12], packet[13], packet[14], packet[15],
@@ -1249,17 +1602,48 @@ fn parse_ip(packet: &[u8]) -> Option<ParsedIp<'_>> {
             if 40 + payload_len > packet.len() {
                 return None;
             }
+            if packet[7] == 0 {
+                return None; // hop limit 0
+            }
             let mut src = [0u8; 16];
             src.copy_from_slice(&packet[8..24]);
             let mut dst = [0u8; 16];
             dst.copy_from_slice(&packet[24..40]);
-            // Extension headers are not walked; only plain
-            // TCP/UDP next-header packets are accepted.
+            // Walk extension headers (hop-by-hop, routing,
+            // destination options, AH) to the upper layer;
+            // fragments and ESP are dropped (no reassembly /
+            // no payload visibility).
+            let end = 40 + payload_len;
+            let mut protocol = packet[6];
+            let mut offset = 40usize;
+            loop {
+                let header_len = match protocol {
+                    0 | 43 | 60 => {
+                        if offset + 2 > end {
+                            return None;
+                        }
+                        (packet[offset + 1] as usize + 1) * 8
+                    }
+                    51 => {
+                        if offset + 2 > end {
+                            return None;
+                        }
+                        (packet[offset + 1] as usize + 2) * 4
+                    }
+                    44 | 50 => return None,
+                    _ => break,
+                };
+                if header_len < 8 || offset + header_len > end {
+                    return None;
+                }
+                protocol = packet[offset];
+                offset += header_len;
+            }
             Some(ParsedIp {
                 src: IpAddr::V6(Ipv6Addr::from(src)),
                 dst: IpAddr::V6(Ipv6Addr::from(dst)),
-                protocol: packet[6],
-                payload: &packet[40..40 + payload_len],
+                protocol,
+                payload: &packet[offset..end],
             })
         }
         _ => None,
@@ -1267,6 +1651,11 @@ fn parse_ip(packet: &[u8]) -> Option<ParsedIp<'_>> {
 }
 
 fn build_ip(src: IpAddr, dst: IpAddr, protocol: u8, payload: &[u8]) -> Vec<u8> {
+    // Never truncate the u16 length fields: oversize payloads
+    // are dropped (empty packet), not emitted malformed.
+    if payload.len() > u16::MAX as usize - 40 {
+        return Vec::new();
+    }
     match (src, dst) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
             let total = 20 + payload.len();
@@ -1300,11 +1689,11 @@ fn build_ip(src: IpAddr, dst: IpAddr, protocol: u8, payload: &[u8]) -> Vec<u8> {
 
 fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(*chunk));
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = remainder {
         sum += u32::from(*last) << 8;
     }
     while sum >> 16 != 0 {
@@ -1371,13 +1760,16 @@ struct ParsedTcp {
     inner: TcpSegment,
 }
 
-fn parse_tcp(segment: &[u8]) -> Option<ParsedTcp> {
+fn parse_tcp(src: IpAddr, dst: IpAddr, segment: &[u8]) -> Option<ParsedTcp> {
     if segment.len() < 20 {
         return None;
     }
     let header_len = (segment[12] >> 4) as usize * 4;
     if header_len < 20 || segment.len() < header_len {
         return None;
+    }
+    if pseudo_checksum(src, dst, PROTO_TCP, segment) != 0 {
+        return None; // bad TCP checksum
     }
     let mut mss = None;
     let mut wscale = None;
@@ -1388,11 +1780,11 @@ fn parse_tcp(segment: &[u8]) -> Option<ParsedTcp> {
             1 => options = &options[1..],
             kind => {
                 if options.len() < 2 {
-                    break;
+                    return None; // malformed option, not padding
                 }
                 let len = options[1] as usize;
                 if len < 2 || options.len() < len {
-                    break;
+                    return None;
                 }
                 match kind {
                     2 if len == 4 => {
@@ -1423,6 +1815,9 @@ fn parse_tcp(segment: &[u8]) -> Option<ParsedTcp> {
 }
 
 fn build_udp(src: IpAddr, dst: IpAddr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    if payload.len() > u16::MAX as usize - 8 {
+        return Vec::new();
+    }
     let mut segment = vec![0u8; 8 + payload.len()];
     segment[0..2].copy_from_slice(&src_port.to_be_bytes());
     segment[2..4].copy_from_slice(&dst_port.to_be_bytes());
@@ -1436,12 +1831,21 @@ fn build_udp(src: IpAddr, dst: IpAddr, src_port: u16, dst_port: u16, payload: &[
     build_ip(src, dst, PROTO_UDP, &segment)
 }
 
-fn parse_udp(segment: &[u8]) -> Option<(u16, u16, &[u8])> {
+fn parse_udp(src: IpAddr, dst: IpAddr, segment: &[u8]) -> Option<(u16, u16, &[u8])> {
     if segment.len() < 8 {
         return None;
     }
     let len = u16::from_be_bytes([segment[4], segment[5]]) as usize;
     if len < 8 || len > segment.len() {
+        return None;
+    }
+    let wire_checksum = u16::from_be_bytes([segment[6], segment[7]]);
+    if wire_checksum == 0 {
+        // Zero checksum is legal only for IPv4 UDP.
+        if dst.is_ipv6() {
+            return None;
+        }
+    } else if pseudo_checksum(src, dst, PROTO_UDP, &segment[..len]) != 0 {
         return None;
     }
     Some((
@@ -1459,6 +1863,9 @@ mod tests {
         TcpShared {
             write_space: Notify::new(),
             closed: AtomicBool::new(false),
+            app_written: std::sync::atomic::AtomicU64::new(0),
+            wire_sent: std::sync::atomic::AtomicU64::new(0),
+            flush_waker: StdMutex::new(None),
             write_waker: StdMutex::new(None),
             send_queued_bytes: AtomicUsize::new(0),
         }
@@ -1515,21 +1922,26 @@ mod tests {
         let local_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let stack = Stack::new(vec![local_ip], 1280, outbound_tx);
         // Occupy the port the allocator will hand out first
-        // (counter starts at 32768), as a wrapped counter
-        // colliding with a live associate flow would.
+        // (random start), as a wrapped counter colliding with a
+        // live associate flow would.
         let (other_tx, _other_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1);
+        let first_port = stack.next_port.load(Ordering::Relaxed);
         let existing = FlowKey {
-            local: SocketAddr::new(local_ip, 32768),
+            local: SocketAddr::new(local_ip, first_port),
             remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         };
-        stack.udp.lock().unwrap().insert(existing, other_tx.clone());
+        stack
+            .udp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(existing, other_tx.clone());
         let (reply_tx, _reply_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1);
         let key = stack
             .allocate_udp_flow(local_ip, &reply_tx)
             .expect("allocation must retry past the collision");
         assert_ne!(key.local, existing.local);
         // The pre-existing flow was not evicted or stolen.
-        let table = stack.udp.lock().unwrap();
+        let table = stack.udp.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             table
                 .get(&existing)

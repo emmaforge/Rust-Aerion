@@ -1,5 +1,7 @@
 use crate::protocol::{ProxyTarget, target_name};
 use anyhow::{Context, Result};
+#[cfg(any(windows, not(target_os = "linux")))]
+use anyhow::{bail, ensure};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -55,9 +57,27 @@ pub fn is_fake_ip(ip: IpAddr) -> bool {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+/// Whether a configured/injected resolver address may be
+/// queried over the protected socket.
+///
+/// Loopback resolvers ARE usable: systemd-resolved's stub
+/// (127.0.0.53 / 127.0.0.54), Docker's embedded DNS
+/// (127.0.0.11), NetworkManager/dnsmasq and a local
+/// AdGuard/Pi-hole (127.0.0.1 / ::1) are the OS-configured
+/// resolver on a large share of Linux desktops and containers,
+/// and excluding them left protected DNS with no server at all
+/// (fail-closed, no resolution at all) on exactly those
+/// hosts. Querying the
+/// stub over the protected socket mirrors what the OS does;
+/// if its upstream is the TUN fake-IP DNS, the answer is
+/// fake-IP and is filtered by the caller, so this cannot
+/// silently reintroduce fake-IP results. Unspecified,
+/// multicast and fake-IP addresses stay excluded, as do
+/// link-local addresses without a scope (see
+/// [`is_usable_dns_addr`]).
+#[cfg(any(windows, unix))]
 fn is_usable_dns_ip(ip: IpAddr) -> bool {
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || is_fake_ip(ip) {
+    if ip.is_unspecified() || ip.is_multicast() || is_fake_ip(ip) {
         return false;
     }
     match ip {
@@ -72,6 +92,60 @@ fn is_usable_dns_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Address-level check: an IPv6 link-local resolver (the
+/// `fe80::1` a router advertises via RA) is usable only with
+/// a scope id naming the link; scopeless link-local would
+/// fail or, worse, egress the wrong interface.
+#[cfg(any(windows, unix))]
+fn is_usable_dns_addr(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() => v6.scope_id() != 0,
+        _ => is_usable_dns_ip(addr.ip()),
+    }
+}
+
+/// Parse one resolv.conf `nameserver` value, including the
+/// scoped form glibc accepts (`fe80::1%eth0`, `fe80::1%3`).
+/// Returns `None` for unparseable values and for a named
+/// scope this platform cannot resolve to an interface index.
+#[cfg(unix)]
+fn parse_resolv_nameserver(value: &str) -> Option<SocketAddr> {
+    let (ip_text, scope_text) = match value.split_once('%') {
+        Some((ip, scope)) => (ip, Some(scope)),
+        None => (value, None),
+    };
+    let ip: IpAddr = ip_text.parse().ok()?;
+    let scope_id = match scope_text {
+        None => 0,
+        Some(scope) => match scope.parse::<u32>() {
+            Ok(index) => index,
+            Err(_) => interface_index(scope)?,
+        },
+    };
+    let addr = match ip {
+        IpAddr::V4(v4) => SocketAddr::V4(std::net::SocketAddrV4::new(v4, 53)),
+        IpAddr::V6(v6) => SocketAddr::V6(std::net::SocketAddrV6::new(v6, 53, 0, scope_id)),
+    };
+    is_usable_dns_addr(addr).then_some(addr)
+}
+
+#[cfg(all(unix, any(target_os = "linux", target_os = "ios")))]
+fn interface_index(name: &str) -> Option<u32> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: if_nametoindex takes a NUL-terminated name and
+    // returns 0 on failure; no memory is retained.
+    let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "ios"))))]
+fn interface_index(_name: &str) -> Option<u32> {
+    // No libc dependency on this target: numeric scopes
+    // (`fe80::1%3`) still parse above.
+    None
+}
+
+#[cfg(any(test, windows))]
 pub(crate) fn is_tunnel_or_vpn_adapter(if_type: u32, name: &str, description: &str) -> bool {
     // 24 = IF_TYPE_SOFTWARE_LOOPBACK, 53 = IF_TYPE_PROP_VIRTUAL (Wintun/Tailscale/WireGuard),
     // 131 = IF_TYPE_TUNNEL.
@@ -102,6 +176,7 @@ pub(crate) fn is_tunnel_or_vpn_adapter(if_type: u32, name: &str, description: &s
         .any(|kw| name_lower.contains(kw) || desc_lower.contains(kw))
 }
 
+#[cfg(any(test, windows))]
 pub(crate) fn is_hypervisor_bridge_adapter(name: &str, description: &str) -> bool {
     let name_lower = name.to_ascii_lowercase();
     let desc_lower = description.to_ascii_lowercase();
@@ -120,29 +195,99 @@ pub struct OutboundInterface {
     pub ipv6_index: Option<u32>,
 }
 
+// Process-global by design: the embedding host (Android VPN
+// service / desktop TUN app) owns exactly one protector and one
+// outbound interface per process. Running several independent
+// cores with different protectors in one process is not
+// supported; the last setter wins.
 static SOCKET_PROTECTOR: RwLock<Option<SocketProtector>> = RwLock::new(None);
+/// Host-injected protected DNS servers (iOS/Android hosts read
+/// them from NetworkExtension / ConnectivityManager, where no
+/// resolv.conf exists). Preferred over platform collection.
+static INJECTED_DNS_SERVERS: RwLock<Vec<SocketAddr>> = RwLock::new(Vec::new());
+/// Hardcoded public resolvers leak every queried name to third
+/// parties; they are opt-in only, never a silent default.
+static ALLOW_PUBLIC_DNS_FALLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Inject the host's protected DNS servers. Loopback stub /
+/// local resolvers (127.0.0.53, 127.0.0.11, 127.0.0.1, ::1)
+/// and scoped link-local resolvers (`[fe80::1%3]:53`) are
+/// accepted; unspecified, multicast, fake-IP and scopeless
+/// link-local entries are dropped **with a warning** so the
+/// host can tell its injection was filtered instead of
+/// discovering it via fail-closed resolution.
+pub fn set_protected_dns_servers(servers: Vec<SocketAddr>) {
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    for server in servers {
+        let server = if server.port() == 0 {
+            SocketAddr::new(server.ip(), 53)
+        } else {
+            server
+        };
+        if is_usable_dns_addr(server) {
+            if !accepted.contains(&server) {
+                accepted.push(server);
+            }
+        } else {
+            rejected.push(server);
+        }
+    }
+    if !rejected.is_empty() {
+        tracing::warn!(
+            rejected = ?rejected,
+            "host-injected protected DNS servers filtered out (unspecified/multicast/fake-IP/scopeless link-local); protected DNS may fail closed"
+        );
+    }
+    *INJECTED_DNS_SERVERS
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = accepted;
+}
+
+pub fn clear_protected_dns_servers() {
+    INJECTED_DNS_SERVERS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+pub fn set_public_dns_fallback_allowed(allowed: bool) {
+    ALLOW_PUBLIC_DNS_FALLBACK.store(allowed, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn public_dns_fallback_allowed() -> bool {
+    // audit19 L12: env read cached once; an unknown spelling
+    // warned on every resolution attempt before.
+    static ENV_ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ALLOW_PUBLIC_DNS_FALLBACK.load(std::sync::atomic::Ordering::SeqCst)
+        || *ENV_ALLOWED
+            .get_or_init(|| crate::io_util::env_bool("AERION_ALLOW_PUBLIC_DNS_FALLBACK", false))
+}
 static OUTBOUND_INTERFACE: RwLock<Option<OutboundInterface>> = RwLock::new(None);
 
 pub fn set_socket_protector<F>(protector: F)
 where
     F: Fn(i32) -> Result<()> + Send + Sync + 'static,
 {
-    *SOCKET_PROTECTOR
-        .write()
-        .expect("socket protector lock poisoned") = Some(Arc::new(protector));
+    *SOCKET_PROTECTOR.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(protector));
 }
 
 pub fn clear_socket_protector() {
-    *SOCKET_PROTECTOR
-        .write()
-        .expect("socket protector lock poisoned") = None;
+    *SOCKET_PROTECTOR.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub fn set_outbound_interface(interface: OutboundInterface) {
-    let mut guard = OUTBOUND_INTERFACE
-        .write()
-        .expect("outbound interface lock poisoned");
-    let changed = guard.as_ref() != Some(&interface);
+    // Log after releasing the lock: a log subscriber that
+    // re-enters this module would otherwise deadlock.
+    let changed = {
+        let mut guard = OUTBOUND_INTERFACE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = guard.as_ref() != Some(&interface);
+        *guard = Some(interface.clone());
+        changed
+    };
     if changed {
         tracing::info!(
             name = ?interface.name,
@@ -151,13 +296,12 @@ pub fn set_outbound_interface(interface: OutboundInterface) {
             "Aerion outbound interface updated"
         );
     }
-    *guard = Some(interface);
 }
 
 pub fn clear_outbound_interface() {
     *OUTBOUND_INTERFACE
         .write()
-        .expect("outbound interface lock poisoned") = None;
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub fn detect_default_outbound_interface() -> Option<OutboundInterface> {
@@ -168,38 +312,55 @@ pub fn detect_default_outbound_interface() -> Option<OutboundInterface> {
     #[cfg(target_os = "linux")]
     {
         let table = std::fs::read_to_string("/proc/net/route").ok()?;
-        for line in table.lines().skip(1) {
-            let mut cols = line.split_whitespace();
-            let Some(iface) = cols.next() else {
-                continue;
-            };
-            let Some(dest) = cols.next() else {
-                continue;
-            };
-            if dest == "00000000"
-                && !iface.starts_with("tun")
-                && !iface.starts_with("utun")
-                && !iface.starts_with("wg")
-                && !iface.starts_with("tailscale")
-                && !iface.starts_with("zt")
-                && !iface.starts_with("clash")
-                && !iface.starts_with("sing")
-                && !iface.starts_with("Meta")
-                && !iface.starts_with("neto")
-            {
-                return Some(OutboundInterface {
-                    name: Some(iface.to_string()),
-                    ipv4_index: None,
-                    ipv6_index: None,
-                });
-            }
-        }
-        return None;
+        parse_linux_default_route_interface(&table).map(|iface| OutboundInterface {
+            name: Some(iface),
+            ipv4_index: None,
+            ipv6_index: None,
+        })
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
     }
+}
+
+/// Pick the interface of the lowest-metric IPv4 default route
+/// from `/proc/net/route` contents, skipping known tunnel/VPN
+/// interfaces. (The first default route in the file is not
+/// necessarily the one the kernel prefers.)
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_default_route_interface(table: &str) -> Option<String> {
+    const TUNNEL_PREFIXES: [&str; 9] = [
+        "tun",
+        "utun",
+        "wg",
+        "tailscale",
+        "zt",
+        "clash",
+        "sing",
+        "Meta",
+        "neto",
+    ];
+    let mut best: Option<(u32, &str)> = None;
+    for line in table.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+        if cols.len() < 7 || cols[1] != "00000000" {
+            continue;
+        }
+        let iface = cols[0];
+        if TUNNEL_PREFIXES
+            .iter()
+            .any(|prefix| iface.starts_with(prefix))
+        {
+            continue;
+        }
+        let metric: u32 = cols[6].parse().unwrap_or(u32::MAX);
+        if best.is_none_or(|(best_metric, _)| metric < best_metric) {
+            best = Some((metric, iface));
+        }
+    }
+    best.map(|(_, iface)| iface.to_string())
 }
 
 pub fn configure_udp_socket_buffers(socket: &Socket) {
@@ -323,7 +484,7 @@ pub fn is_message_too_large(error: &std::io::Error) -> bool {
 pub fn protect_socket_fd(fd: i32) -> Result<()> {
     let protector = SOCKET_PROTECTOR
         .read()
-        .expect("socket protector lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clone();
     if let Some(protector) = protector {
         protector(fd)?;
@@ -357,6 +518,17 @@ pub async fn connect_proxy_target(target: &ProxyTarget) -> Result<TcpStream> {
 }
 
 pub async fn resolve_host_non_fakeip(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        resolve_host_non_fakeip_inner(host, port),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("resolve_host_non_fakeip timed out"))?
+}
+
+pub async fn resolve_host_non_fakeip_inner(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     let trimmed_host = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     if trimmed_host.is_empty()
         || trimmed_host.eq_ignore_ascii_case("invalid")
@@ -383,11 +555,11 @@ pub async fn resolve_host_non_fakeip(host: &str, port: u16) -> Result<Vec<Socket
 
     let has_tunnel_protection = SOCKET_PROTECTOR
         .read()
-        .expect("socket protector lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .is_some()
         || OUTBOUND_INTERFACE
             .read()
-            .expect("outbound interface lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .is_some();
     let mut saw_fake_ip = false;
     let mut lookup_err = None;
@@ -447,9 +619,18 @@ pub async fn resolve_host_non_fakeip(host: &str, port: u16) -> Result<Vec<Socket
 
 /// DNS servers the OS/physical adapters are configured with
 /// (Windows adapter list / `/etc/resolv.conf`), excluding
-/// loopback, fake-IP and tunnel-adapter entries. Empty when the
-/// platform exposes none.
+/// fake-IP and tunnel-adapter entries. Loopback stub/local
+/// resolvers and scoped link-local resolvers are kept (see
+/// [`is_usable_dns_ip`]). Empty when the platform exposes
+/// none.
 fn collect_configured_dns_servers() -> Vec<SocketAddr> {
+    let injected = INJECTED_DNS_SERVERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if !injected.is_empty() {
+        return injected;
+    }
     let mut servers = Vec::new();
     #[cfg(windows)]
     {
@@ -459,18 +640,16 @@ fn collect_configured_dns_servers() -> Vec<SocketAddr> {
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
         for line in resolv.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             if let Some(rest) = line.strip_prefix("nameserver")
-                && let Ok(ip) = rest.trim().parse::<IpAddr>()
-                && is_usable_dns_ip(ip)
+                && let Some(value) = rest.split_whitespace().next()
+                && let Some(sa) = parse_resolv_nameserver(value)
+                && !servers.contains(&sa)
             {
-                let sa = SocketAddr::new(ip, 53);
-                if !servers.contains(&sa) {
-                    servers.push(sa);
-                }
+                servers.push(sa);
             }
         }
     }
@@ -482,18 +661,30 @@ fn collect_configured_dns_servers() -> Vec<SocketAddr> {
 /// sequentially): racing hardcoded public resolvers alongside
 /// them leaks every name to third parties and lets the fastest
 /// — possibly spoofed or split-horizon-wrong — answer win. The
-/// public fallback list is only for hosts with no usable
-/// configured resolver at all.
+/// public fallback list is used only when the host explicitly
+/// opted in (`set_public_dns_fallback_allowed` /
+/// `AERION_ALLOW_PUBLIC_DNS_FALLBACK=1`): silently querying
+/// hardcoded public resolvers on platforms without a readable
+/// configured list (iOS/Android) leaked every name and broke
+/// split-horizon answers. With no configured/injected resolver
+/// and no opt-in, protected DNS fails closed.
 fn collect_protected_dns_servers() -> Vec<SocketAddr> {
-    select_dns_servers(collect_configured_dns_servers())
+    select_dns_servers(
+        collect_configured_dns_servers(),
+        public_dns_fallback_allowed(),
+    )
 }
 
-fn select_dns_servers(mut configured: Vec<SocketAddr>) -> Vec<SocketAddr> {
+fn select_dns_servers(mut configured: Vec<SocketAddr>, allow_public: bool) -> Vec<SocketAddr> {
     if !configured.is_empty() {
         configured.truncate(3);
         return configured;
     }
-    FALLBACK_DNS_SERVERS.to_vec()
+    if allow_public {
+        FALLBACK_DNS_SERVERS.to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 fn random_dns_tx_id() -> u16 {
@@ -513,35 +704,54 @@ fn random_dns_tx_id() -> u16 {
 async fn resolve_via_protected_udp_dns(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     // Fresh random transaction IDs per resolution (never the old
     // fixed 0x4101/0x4102, which made off-path spoofing trivial).
-    let id_a = random_dns_tx_id();
-    let mut id_aaaa = random_dns_tx_id();
-    if id_aaaa == id_a {
-        id_aaaa = id_aaaa.wrapping_add(1);
+    let servers = collect_protected_dns_servers();
+    if servers.is_empty() {
+        anyhow::bail!(
+            "no configured or host-injected DNS resolver for protected resolution of {host}; \
+             public fallback is opt-in only (set_public_dns_fallback_allowed(true) or \
+             AERION_ALLOW_PUBLIC_DNS_FALLBACK=1; see docs/limitations.md)"
+        );
     }
-    let q_a = build_dns_query(host, 1, id_a)?;
-    let q_aaaa = build_dns_query(host, 28, id_aaaa)?;
     // Sequential per-server queries over a *connected* UDP socket
     // (kernel drops datagrams from any other source), stopping at
-    // the first server that answers validly.
-    for server in collect_protected_dns_servers() {
-        match query_dns_server(server, host, &q_a, id_a, &q_aaaa, id_aaaa).await {
-            Ok(Some(ips)) => {
-                let addrs: Vec<SocketAddr> = ips
-                    .into_iter()
-                    .filter(|ip| !is_fake_ip(*ip))
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect();
-                if !addrs.is_empty() {
-                    return Ok(addrs);
-                }
-                // Empty (NXDOMAIN/NODATA) or all-fake-IP answer:
-                // correctness first — a split-horizon or filtering
-                // resolver must not mask a later server that can
-                // answer, so keep trying instead of returning empty.
-                continue;
+    // the first server that answers validly. A CNAME-only answer
+    // is chased against the same server (bounded rounds).
+    for server in servers {
+        let mut chase_name = host.to_string();
+        for _round in 0..4 {
+            let id_a = random_dns_tx_id();
+            let mut id_aaaa = random_dns_tx_id();
+            if id_aaaa == id_a {
+                id_aaaa = id_aaaa.wrapping_add(1);
             }
-            Ok(None) => continue, // no valid answer; try next server
-            Err(_) => continue,
+            let q_a = build_dns_query(&chase_name, 1, id_a)?;
+            let q_aaaa = build_dns_query(&chase_name, 28, id_aaaa)?;
+            match query_dns_server(server, &chase_name, &q_a, id_a, &q_aaaa, id_aaaa).await {
+                Ok(Some((ips, cname_target))) => {
+                    if ips.is_empty()
+                        && let Some(target) = cname_target
+                        && !target.eq_ignore_ascii_case(&chase_name)
+                    {
+                        chase_name = target;
+                        continue;
+                    }
+                    let addrs: Vec<SocketAddr> = ips
+                        .into_iter()
+                        .filter(|ip| !is_fake_ip(*ip))
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect();
+                    if !addrs.is_empty() {
+                        return Ok(addrs);
+                    }
+                    // Empty (NXDOMAIN/NODATA) or all-fake-IP answer:
+                    // correctness first — a split-horizon or filtering
+                    // resolver must not mask a later server that can
+                    // answer, so keep trying instead of returning empty.
+                    break;
+                }
+                Ok(None) => break, // no valid answer; try next server
+                Err(_) => break,
+            }
         }
     }
     Ok(Vec::new())
@@ -558,14 +768,8 @@ async fn query_dns_server(
     id_a: u16,
     q_aaaa: &[u8],
     id_aaaa: u16,
-) -> Result<Option<Vec<IpAddr>>> {
-    let sock = match bind_dual_stack_udp().await {
-        Ok(sock) => sock,
-        Err(_) if server.is_ipv4() => {
-            bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?
-        }
-        Err(error) => return Err(error),
-    };
+) -> Result<Option<(Vec<IpAddr>, Option<String>)>> {
+    let sock = bind_dns_query_socket(server)?;
     connect_dual_stack(&sock, server)
         .await
         .context("connect protected DNS socket")?;
@@ -573,6 +777,7 @@ async fn query_dns_server(
     sock.send(q_aaaa).await.context("send DNS AAAA query")?;
     let expected_source = dual_stack_dest(sock.local_addr()?, server);
     let mut out: Vec<IpAddr> = Vec::new();
+    let mut cname_target: Option<String> = None;
     let mut got_a = false;
     let mut got_aaaa = false;
     let mut buf = [0u8; 1500];
@@ -619,6 +824,9 @@ async fn query_dns_server(
                 // answer), so a spoofed packet cannot suppress
                 // the genuine response still in flight.
                 if let Some(ips) = parse_dns_answers(&buf[..n], host, qtype, id) {
+                    if cname_target.is_none() {
+                        cname_target = extract_cname_target(&buf[..n], host);
+                    }
                     *got = true;
                     for ip in ips {
                         if !out.contains(&ip) {
@@ -632,7 +840,7 @@ async fn query_dns_server(
         }
     }
     if got_a || got_aaaa {
-        Ok(Some(out))
+        Ok(Some((out, cname_target)))
     } else {
         Ok(None)
     }
@@ -660,13 +868,39 @@ fn build_dns_query(host: &str, qtype: u16, tx_id: u16) -> Result<Vec<u8>> {
     pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
     pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
     pkt.extend_from_slice(&[0; 6]); // AN/NS/AR = 0
-    for label in host.trim_end_matches('.').split('.') {
+    let name = host.trim_end_matches('.');
+    anyhow::ensure!(
+        !name.is_empty() && name.len() <= 253,
+        "invalid DNS name {host}"
+    );
+    // 0x20 case randomization: extra spoofing entropy beyond
+    // the 16-bit TXID; the parser compares case-insensitively.
+    let mut case_bits = [0u8; 32];
+    let _ = getrandom::fill(&mut case_bits);
+    let mut bit = 0usize;
+    for label in name.split('.') {
         anyhow::ensure!(
-            !label.is_empty() && label.len() <= 63,
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
             "invalid DNS label in {host}"
         );
         pkt.push(label.len() as u8);
-        pkt.extend_from_slice(label.as_bytes());
+        for b in label.bytes() {
+            let upper = case_bits[bit / 8] >> (bit % 8) & 1 == 1;
+            bit += 1;
+            pkt.push(if b.is_ascii_alphabetic() {
+                if upper {
+                    b.to_ascii_uppercase()
+                } else {
+                    b.to_ascii_lowercase()
+                }
+            } else {
+                b
+            });
+        }
     }
     pkt.push(0);
     pkt.extend_from_slice(&qtype.to_be_bytes());
@@ -728,6 +962,37 @@ fn decode_dns_name(pkt: &[u8], pos: usize) -> Option<(String, usize)> {
 /// mismatch, or answer records outside the CNAME chain starting
 /// at the queried name / of unexpected type or class. A valid
 /// NXDOMAIN/NODATA yields `Some(vec![])`.
+/// Last CNAME target in a validated answer's chain, if any.
+/// Only called after `parse_dns_answers` accepted the packet.
+fn extract_cname_target(pkt: &[u8], host: &str) -> Option<String> {
+    let ancount = u16::from_be_bytes([*pkt.get(6)?, *pkt.get(7)?]) as usize;
+    let (_, mut pos) = decode_dns_name(pkt, 12)?;
+    pos += 4;
+    let mut chain = vec![host.trim_end_matches('.').to_ascii_lowercase()];
+    let mut last = None;
+    for _ in 0..ancount {
+        let (name, next) = decode_dns_name(pkt, pos)?;
+        if next + 10 > pkt.len() {
+            return last;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+        let rdata = next + 10;
+        if rdata + rdlen > pkt.len() {
+            return last;
+        }
+        if rtype == 5
+            && chain.contains(&name)
+            && let Some((target, _)) = decode_dns_name(pkt, rdata)
+        {
+            chain.push(target.clone());
+            last = Some(target);
+        }
+        pos = rdata + rdlen;
+    }
+    last
+}
+
 fn parse_dns_answers(pkt: &[u8], host: &str, qtype: u16, tx_id: u16) -> Option<Vec<IpAddr>> {
     if pkt.len() < 12 {
         return None;
@@ -834,6 +1099,17 @@ fn parse_dns_answers(pkt: &[u8], host: &str, qtype: u16, tx_id: u16) -> Option<V
 }
 
 pub async fn connect_tcp_host_port(host: &str, port: u16) -> Result<TcpStream> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        connect_tcp_host_port_inner(host, port),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect_tcp_host_port timed out"))?
+}
+
+pub async fn connect_tcp_host_port_inner(host: &str, port: u16) -> Result<TcpStream> {
     let addrs = resolve_host_non_fakeip(host, port)
         .await
         .with_context(|| format!("resolve TCP peer {host}:{port}"))?;
@@ -992,16 +1268,55 @@ async fn connect_tcp_addr_inner(addr: SocketAddr) -> Result<TcpStream> {
     #[cfg(unix)]
     {
         protect_socket_fd(socket.as_raw_fd())?;
-        apply_unix_outbound_interface(&socket, is_loopback);
+        apply_unix_outbound_interface(&socket, is_loopback)?;
     }
     #[cfg(windows)]
     {
-        apply_windows_outbound_interface(&socket, addr.is_ipv6(), false, is_loopback);
+        apply_windows_outbound_interface(&socket, addr.is_ipv6(), false, is_loopback)?;
     }
     socket
         .connect(addr)
         .await
         .with_context(|| format!("connect TCP peer {addr}"))
+}
+
+/// Socket for one protected DNS query: family-matched to the
+/// server, protector applied, but **not** bound to the
+/// outbound interface when the server is loopback or
+/// link-local — `SO_BINDTODEVICE eth0` cannot reach
+/// 127.0.0.53, and a scoped `fe80::1%eth0` already names its
+/// link. Remote servers keep the interface binding that
+/// keeps the query off the TUN default route.
+fn bind_dns_query_socket(server: SocketAddr) -> Result<UdpSocket> {
+    let domain = if server.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .context("create protected DNS socket")?;
+    socket
+        .set_nonblocking(true)
+        .context("set protected DNS socket nonblocking")?;
+    disable_windows_udp_connreset(&socket)?;
+    let local_only = server.ip().is_loopback()
+        || matches!(server.ip(), IpAddr::V6(v6) if v6.is_unicast_link_local());
+    #[cfg(windows)]
+    apply_windows_outbound_interface(&socket, server.is_ipv6(), false, local_only)?;
+    #[cfg(unix)]
+    {
+        protect_socket_fd(socket.as_raw_fd())?;
+        apply_unix_outbound_interface(&socket, local_only)?;
+    }
+    let bind_addr = if server.is_ipv6() {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    socket
+        .bind(&bind_addr.into())
+        .context("bind protected DNS socket")?;
+    UdpSocket::from_std(socket.into()).context("create tokio protected DNS socket")
 }
 
 pub async fn bind_udp(addr: SocketAddr) -> Result<UdpSocket> {
@@ -1032,17 +1347,17 @@ async fn bind_dual_stack_udp_inner(large_buffers: bool) -> Result<UdpSocket> {
     if large_buffers {
         configure_udp_socket_buffers(&socket);
     }
-    socket
-        .bind(&std::net::SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())
-        .context("bind dual-stack UDP socket")?;
     disable_windows_udp_connreset(&socket)?;
     #[cfg(windows)]
-    apply_windows_outbound_interface(&socket, true, true, false);
+    apply_windows_outbound_interface(&socket, true, true, false)?;
     #[cfg(unix)]
     {
         protect_socket_fd(socket.as_raw_fd())?;
-        apply_unix_outbound_interface(&socket, false);
+        apply_unix_outbound_interface(&socket, false)?;
     }
+    socket
+        .bind(&std::net::SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())
+        .context("bind dual-stack UDP socket")?;
     UdpSocket::from_std(socket.into()).context("create tokio dual-stack UDP socket")
 }
 
@@ -1132,20 +1447,31 @@ pub fn bind_tunnel_udp_std(addr: SocketAddr) -> Result<std::net::UdpSocket> {
 }
 
 fn bind_udp_std_inner(addr: SocketAddr, large_buffers: bool) -> Result<std::net::UdpSocket> {
-    let socket = std::net::UdpSocket::bind(addr)
-        .with_context(|| format!("bind protected UDP socket on {addr}"))?;
+    // Protect / interface-bind *before* bind: a bound-but-not-
+    // yet-protected socket briefly exists on the default route.
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .context("create protected UDP socket")?;
     if large_buffers {
-        configure_udp_socket_buffers(&socket2::SockRef::from(&socket));
+        configure_udp_socket_buffers(&socket);
     }
     disable_windows_udp_connreset(&socket)?;
     let is_loopback = addr.ip().is_loopback();
     #[cfg(windows)]
-    apply_windows_outbound_interface(&socket, addr.is_ipv6(), false, is_loopback);
+    apply_windows_outbound_interface(&socket, addr.is_ipv6(), false, is_loopback)?;
     #[cfg(unix)]
     {
         protect_socket_fd(socket.as_raw_fd())?;
-        apply_unix_outbound_interface(&socket, is_loopback);
+        apply_unix_outbound_interface(&socket, is_loopback)?;
     }
+    socket
+        .bind(&addr.into())
+        .with_context(|| format!("bind protected UDP socket on {addr}"))?;
+    let socket: std::net::UdpSocket = socket.into();
     socket
         .set_nonblocking(true)
         .context("set protected UDP socket nonblocking")?;
@@ -1153,20 +1479,38 @@ fn bind_udp_std_inner(addr: SocketAddr, large_buffers: bool) -> Result<std::net:
 }
 
 #[cfg(unix)]
-fn apply_unix_outbound_interface<S: AsFd>(socket: &S, is_loopback: bool) {
+fn apply_unix_outbound_interface<S: AsFd>(socket: &S, is_loopback: bool) -> Result<()> {
+    if is_loopback {
+        return Ok(());
+    }
+    let iface = OUTBOUND_INTERFACE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|item| item.name.clone());
+    let Some(name) = iface else {
+        return Ok(());
+    };
     #[cfg(target_os = "linux")]
-    if !is_loopback {
-        let iface = OUTBOUND_INTERFACE
-            .read()
-            .expect("outbound interface lock poisoned")
-            .as_ref()
-            .and_then(|item| item.name.clone());
-        if let Some(name) = iface {
-            let _ = socket2::SockRef::from(socket).bind_device(Some(name.as_bytes()));
-        }
+    {
+        // Fail loud: the operator configured this interface to
+        // keep traffic off the default route; silently using
+        // the default route on bind failure is exactly the
+        // leak the setting exists to prevent.
+        socket2::SockRef::from(socket)
+            .bind_device(Some(name.as_bytes()))
+            .with_context(|| {
+                format!("bind outbound socket to interface {name} failed; refusing default route")
+            })?;
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (socket, is_loopback);
+    {
+        let _ = socket;
+        bail!(
+            "outbound interface {name} is configured but interface binding is not supported on this platform; refusing default route"
+        )
+    }
 }
 
 #[cfg(windows)]
@@ -1175,17 +1519,18 @@ fn apply_windows_outbound_interface<S: std::os::windows::io::AsRawSocket>(
     ipv6: bool,
     dual_stack: bool,
     is_loopback: bool,
-) {
+) -> Result<()> {
     if is_loopback {
-        return;
+        return Ok(());
     }
     let iface = OUTBOUND_INTERFACE
         .read()
-        .expect("outbound interface lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clone();
     if let Some(iface) = iface {
-        windows_udp::bind_unicast_if(socket, &iface, ipv6, dual_stack);
+        windows_udp::bind_unicast_if(socket, &iface, ipv6, dual_stack)?;
     }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1255,8 +1600,13 @@ mod windows_udp {
         if ptr.is_null() {
             return String::new();
         }
+        // SAFETY: ptr comes from GetAdaptersAddresses, which
+        // NUL-terminates FriendlyName/Description inside the
+        // caller buffer. The scan is still bounded so a
+        // malformed list cannot walk unbounded memory.
+        const MAX_WIDE: usize = 4096;
         let mut len = 0usize;
-        while unsafe { *ptr.add(len) } != 0 {
+        while len < MAX_WIDE && unsafe { *ptr.add(len) } != 0 {
             len += 1;
         }
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
@@ -1294,7 +1644,11 @@ mod windows_udp {
 
     fn enumerate_physical_candidates() -> Vec<PhysicalCandidate> {
         let mut size: u32 = 32 * 1024;
-        let mut buf: Vec<u8> = vec![0u8; size as usize];
+        // u64 backing store: the adapter structs written into
+        // this buffer require pointer alignment a Vec<u8> does
+        // not guarantee.
+        let mut buf: Vec<u64> = vec![0u64; (size as usize).div_ceil(8)];
+        let mut succeeded = false;
         for _ in 0..3 {
             let rc = unsafe {
                 GetAdaptersAddresses(
@@ -1306,18 +1660,29 @@ mod windows_udp {
                 )
             };
             if rc == NO_ERROR {
+                succeeded = true;
                 break;
             }
             if rc == ERROR_BUFFER_OVERFLOW {
-                buf.resize(size as usize, 0);
+                buf.resize((size as usize).div_ceil(8), 0);
                 continue;
             }
+            return Vec::new();
+        }
+        if !succeeded {
+            // Still overflowing after retries: the buffer holds
+            // a truncated list; parsing it would walk off the
+            // end. Report no candidates instead.
+            tracing::warn!("GetAdaptersAddresses kept overflowing; no adapter candidates");
             return Vec::new();
         }
 
         let mut out = Vec::new();
         let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-        while !cur.is_null() {
+        // Bounded walks: a cyclic/corrupt OS list must not spin.
+        let mut adapter_budget = 4096usize;
+        while !cur.is_null() && adapter_budget > 0 {
+            adapter_budget -= 1;
             let adapter = unsafe { &*cur };
             cur = adapter.Next;
             if adapter.OperStatus != IfOperStatusUp {
@@ -1332,7 +1697,9 @@ mod windows_udp {
             let mut has_v4_gw = false;
             let mut has_v6_gw = false;
             let mut gw = adapter.FirstGatewayAddress;
-            while !gw.is_null() {
+            let mut gw_budget = 256usize;
+            while !gw.is_null() && gw_budget > 0 {
+                gw_budget -= 1;
                 let gw_ref = unsafe { &*gw };
                 if let Some(ip) = unsafe { sockaddr_to_ip(gw_ref.Address.lpSockaddr) } {
                     match ip {
@@ -1361,7 +1728,9 @@ mod windows_udp {
             }
             let mut dns_servers = Vec::new();
             let mut dns = adapter.FirstDnsServerAddress;
-            while !dns.is_null() {
+            let mut dns_budget = 256usize;
+            while !dns.is_null() && dns_budget > 0 {
+                dns_budget -= 1;
                 let dns_ref = unsafe { &*dns };
                 if let Some(ip) = unsafe { sockaddr_to_ip(dns_ref.Address.lpSockaddr) }
                     && is_usable_dns_ip(ip)
@@ -1390,7 +1759,7 @@ mod windows_udp {
     pub(super) fn detect_physical_dns_servers() -> Vec<SocketAddr> {
         let outbound = OUTBOUND_INTERFACE
             .read()
-            .expect("outbound interface lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         let mut candidates = enumerate_physical_candidates();
         candidates.sort_by_key(|c| {
@@ -1499,13 +1868,17 @@ mod windows_udp {
         iface: &OutboundInterface,
         ipv6: bool,
         dual_stack: bool,
-    ) {
+    ) -> Result<()> {
+        // Fail loud on any configured-interface failure: falling
+        // back to the default route is the leak the interface
+        // setting exists to prevent.
         let raw = socket.as_raw_socket() as usize;
-        if (!ipv6 || dual_stack)
-            && let Some(idx4) = iface.ipv4_index
-        {
+        if !ipv6 || dual_stack {
+            let Some(idx4) = iface.ipv4_index else {
+                bail!("outbound interface has no IPv4 index; refusing default route");
+            };
             let net_idx = idx4.to_be();
-            let _ = unsafe {
+            let rc = unsafe {
                 setsockopt(
                     raw,
                     IPPROTO_IP,
@@ -1514,9 +1887,17 @@ mod windows_udp {
                     4,
                 )
             };
+            ensure!(
+                rc == 0,
+                "bind outbound socket to IPv4 interface {idx4} failed: {}; refusing default route",
+                std::io::Error::last_os_error()
+            );
         }
-        if ipv6 && let Some(idx6) = iface.ipv6_index {
-            let _ = unsafe {
+        if ipv6 {
+            let Some(idx6) = iface.ipv6_index else {
+                bail!("outbound interface has no IPv6 index; refusing default route");
+            };
+            let rc = unsafe {
                 setsockopt(
                     raw,
                     IPPROTO_IPV6,
@@ -1525,7 +1906,13 @@ mod windows_udp {
                     4,
                 )
             };
+            ensure!(
+                rc == 0,
+                "bind outbound socket to IPv6 interface {idx6} failed: {}; refusing default route",
+                std::io::Error::last_os_error()
+            );
         }
+        Ok(())
     }
 
     pub(super) fn disable_connreset<S: AsRawSocket>(socket: &S) -> Result<()> {
@@ -1822,7 +2209,7 @@ mod tests {
         });
         let q_a = build_dns_query("example.com", 1, 0x1111).unwrap();
         let q_aaaa = build_dns_query("example.com", 28, 0x2222).unwrap();
-        let ips = query_dns_server(server_addr, "example.com", &q_a, 0x1111, &q_aaaa, 0x2222)
+        let (ips, _) = query_dns_server(server_addr, "example.com", &q_a, 0x1111, &q_aaaa, 0x2222)
             .await
             .unwrap()
             .expect("validated answer");
@@ -1834,13 +2221,81 @@ mod tests {
         let configured: Vec<SocketAddr> = (1..=5)
             .map(|i| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)), 53))
             .collect();
-        let selected = select_dns_servers(configured);
+        let selected = select_dns_servers(configured, false);
         assert_eq!(selected.len(), 3, "configured only, capped at three");
         assert!(selected.iter().all(|a| !FALLBACK_DNS_SERVERS.contains(a)));
-        // No configured resolvers: public fallback preserved.
+        // No configured resolvers: fail closed by default;
+        // public fallback only on explicit opt-in.
+        assert!(select_dns_servers(Vec::new(), false).is_empty());
         assert_eq!(
-            select_dns_servers(Vec::new()),
+            select_dns_servers(Vec::new(), true),
             FALLBACK_DNS_SERVERS.to_vec()
         );
+    }
+
+    #[test]
+    fn stub_and_local_resolvers_are_usable() {
+        // systemd-resolved stub, Docker embedded DNS, local
+        // AdGuard/Pi-hole / dnsmasq: the OS-configured resolver
+        // on stock Linux desktops and containers.
+        for ip in ["127.0.0.53", "127.0.0.54", "127.0.0.11", "127.0.0.1", "::1"] {
+            assert!(is_usable_dns_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "198.18.0.1",
+            "169.254.1.1",
+            "fe80::1",
+        ] {
+            assert!(!is_usable_dns_ip(ip.parse().unwrap()), "{ip}");
+        }
+        // Link-local needs a scope; with one it is usable.
+        let scopeless: SocketAddr = "[fe80::1]:53".parse().unwrap();
+        assert!(!is_usable_dns_addr(scopeless));
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            53,
+            0,
+            3,
+        ));
+        assert!(is_usable_dns_addr(scoped));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolv_nameserver_parsing_keeps_stub_and_scoped_link_local() {
+        assert_eq!(
+            parse_resolv_nameserver("127.0.0.53"),
+            Some("127.0.0.53:53".parse().unwrap())
+        );
+        assert_eq!(
+            parse_resolv_nameserver("fe80::1%3"),
+            Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                53,
+                0,
+                3
+            )))
+        );
+        // Scopeless link-local and fake-IP stay excluded.
+        assert_eq!(parse_resolv_nameserver("fe80::1"), None);
+        assert_eq!(parse_resolv_nameserver("198.18.0.1"), None);
+        assert_eq!(parse_resolv_nameserver("not-an-ip"), None);
+    }
+
+    #[test]
+    fn linux_default_route_picks_lowest_metric_non_tunnel() {
+        let table = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            tun0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\n\
+            wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\n\
+            eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n\
+            eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n";
+        assert_eq!(
+            parse_linux_default_route_interface(table).as_deref(),
+            Some("eth0")
+        );
+        assert_eq!(parse_linux_default_route_interface("Iface\n"), None);
     }
 }

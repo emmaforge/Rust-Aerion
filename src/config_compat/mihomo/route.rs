@@ -145,7 +145,12 @@ where
         let mut rules = Vec::new();
         for (child_index, child) in children.iter().enumerate() {
             let child_location = format!("{location} {kind}[{child_index}]");
-            rules.extend(parse_child(child, &child_location, action.clone())?);
+            let child_rules = parse_child(child, &child_location, action.clone())?;
+            ensure!(
+                child_rules.iter().all(|rule| rule.has_conditions()),
+                "{child_location} logical child has no match conditions; refusing to compile a catch-all rule"
+            );
+            rules.extend(child_rules);
         }
         return Ok(rules);
     }
@@ -155,8 +160,16 @@ where
         let child_location = format!("{location} {kind}[{child_index}]");
         let child_rules = parse_child(child, &child_location, action.clone())?;
         ensure!(
+            child_rules.iter().all(|rule| rule.has_conditions()),
+            "{child_location} logical child has no match conditions; refusing to compile a catch-all rule"
+        );
+        ensure!(
             !child_rules.is_empty(),
             "{child_location} expands to no route rules"
+        );
+        ensure!(
+            branches.len().saturating_mul(child_rules.len()) <= 10_000,
+            "{location} AND rule expands to more than 10000 route rules"
         );
         let mut next = Vec::new();
         for branch in &branches {
@@ -171,10 +184,14 @@ where
     Ok(branches)
 }
 
-pub(super) fn parse_mihomo_route_expr_with_action(
+/// audit33 M33-2-1: rule-provider lines charge judge
+/// work to one collection budget across the whole
+/// provider (logical children included), loud past it.
+pub(super) fn parse_mihomo_route_expr_with_action_budgeted(
     raw: &str,
     location: &str,
     action: RouteDecision,
+    budget: &mut RegexJudgeBudget,
 ) -> Result<Vec<RouteRule>> {
     let parts = split_mihomo_rule(raw);
     ensure!(
@@ -182,6 +199,14 @@ pub(super) fn parse_mihomo_route_expr_with_action(
         "{location} is empty"
     );
     let kind = parts[0].to_ascii_uppercase();
+    if kind == "DOMAIN-REGEX" {
+        return Ok(vec![parse_mihomo_domain_regex_rule_budgeted(
+            raw,
+            location,
+            Some(action),
+            Some(budget),
+        )?]);
+    }
     match kind.as_str() {
         "RULE-SET" => bail!("{location} nested RULE-SET requires rule-set expansion"),
         "OR" | "AND" | "NOT" => {
@@ -192,14 +217,15 @@ pub(super) fn parse_mihomo_route_expr_with_action(
                 location,
                 action,
                 |child, location, action| {
-                    parse_mihomo_route_expr_with_action(child, location, action)
+                    parse_mihomo_route_expr_with_action_budgeted(child, location, action, budget)
                 },
             )
         }
-        _ => Ok(vec![parse_mihomo_route_rule_parts(
+        _ => Ok(vec![parse_mihomo_route_rule_parts_budgeted(
             &parts,
             location,
             Some(action),
+            Some(budget),
         )?]),
     }
 }
@@ -208,6 +234,15 @@ pub(super) fn parse_mihomo_route_rule_parts(
     parts: &[&str],
     location: &str,
     action: Option<RouteDecision>,
+) -> Result<RouteRule> {
+    parse_mihomo_route_rule_parts_budgeted(parts, location, action, None)
+}
+
+pub(super) fn parse_mihomo_route_rule_parts_budgeted(
+    parts: &[&str],
+    location: &str,
+    action: Option<RouteDecision>,
+    budget: Option<&mut RegexJudgeBudget>,
 ) -> Result<RouteRule> {
     ensure!(
         !parts.is_empty() && !parts[0].is_empty(),
@@ -219,6 +254,12 @@ pub(super) fn parse_mihomo_route_rule_parts(
     } else {
         2
     };
+    // audit24 M1: MATCH/FINAL is only a top-level catch-all;
+    // as a logical child (inherited action) it widens silently.
+    ensure!(
+        action.is_none() || !matches!(kind.as_str(), "MATCH" | "FINAL"),
+        "{location} MATCH/FINAL child rule has no match conditions; refusing to compile a catch-all rule"
+    );
     let inherited_action = action.is_some();
     let action = match action {
         Some(action) => action,
@@ -251,18 +292,51 @@ pub(super) fn parse_mihomo_route_rule_parts(
             param.eq_ignore_ascii_case("no-resolve"),
             "{location} unsupported mihomo route parameter {param}"
         );
+        // RouteRule has no no-resolve flag: Aerion routing does
+        // not resolve domains for IP matching, so the parameter
+        // is already the behavior; say so instead of silently
+        // accepting it.
+        tracing::warn!(
+            location,
+            "mihomo no-resolve parameter accepted; Aerion routing never resolves domains for IP matching"
+        );
     }
     let mut rule = RouteRule::new(action);
+    // audit26 M3/L12 + audit27 M3: dead matcher loud;
+    // near-catch-all warn. Keyword "." is live (matches every
+    // dotted domain), so it warns instead of bailing; dead
+    // shapes (`*` in exact/suffix/keyword, internal `..`)
+    // bail via is_dead after construction below.
+    if matches!(kind.as_str(), "DOMAIN" | "DOMAIN-SUFFIX")
+        && parts[1].trim().trim_matches('.').is_empty()
+    {
+        bail!(
+            "{location} {kind} value {:?} is an empty placeholder",
+            parts[1]
+        );
+    }
+    // audit30 L30-2-2: no route-level catch-all warn here;
+    // keyword()/wildcard() construction already warns once.
     match kind.as_str() {
         "DOMAIN" => rule.domains.push(DomainMatcher::exact(parts[1])),
         "DOMAIN-SUFFIX" => rule.domains.push(DomainMatcher::suffix(parts[1])),
         "DOMAIN-KEYWORD" => rule.domains.push(DomainMatcher::keyword(parts[1])),
-        "DOMAIN-WILDCARD" => rule.domains.push(DomainMatcher::wildcard(parts[1])?),
-        "DOMAIN-REGEX" => rule.domains.push(DomainMatcher::regex(parts[1])?),
-        "GEOSITE" => rule.add_geosite_set(parts[1]),
+        "DOMAIN-WILDCARD" => rule
+            .domains
+            .push(DomainMatcher::wildcard_budgeted(parts[1], budget)?),
+        "DOMAIN-REGEX" => rule
+            .domains
+            .push(DomainMatcher::regex_budgeted(parts[1], budget)?),
+        "GEOSITE" => {
+            validate_geo_set_name(parts[1], location)?;
+            rule.add_geosite_set(parts[1])
+        }
         "IP-CIDR" | "IP-CIDR6" => rule.ip_cidrs.push(IpCidr::parse(parts[1])?),
         "GEOIP" if parts[1].eq_ignore_ascii_case("private") => rule.ip_is_private = true,
-        "GEOIP" => rule.add_geoip_set(parts[1]),
+        "GEOIP" => {
+            validate_geo_set_name(parts[1], location)?;
+            rule.add_geoip_set(parts[1])
+        }
         "DST-PORT" => rule.ports.push(PortRange::parse(parts[1])?),
         "NETWORK" => rule.networks.push(RouteNetwork::parse(parts[1])?),
         "MATCH" | "FINAL" => {}
@@ -273,6 +347,11 @@ pub(super) fn parse_mihomo_route_rule_parts(
         }
         other => bail!("{location} unsupported mihomo route rule type {other}"),
     }
+    ensure!(
+        rule.domains.iter().all(|matcher| !matcher.is_dead()),
+        "{location} {kind} value {:?} is a dead domain matcher",
+        parts[1]
+    );
     Ok(rule)
 }
 
@@ -315,6 +394,14 @@ pub(super) fn merge_mihomo_and_route_rule(
         target.ports.is_empty() || rule.ports.is_empty(),
         "{location} AND combines multiple port matchers"
     );
+    ensure!(
+        !target.ip_is_private || rule.ip_cidrs.is_empty() && rule.geoip_sets.is_empty(),
+        "{location} AND combines ip_is_private with IP matchers"
+    );
+    ensure!(
+        !rule.ip_is_private || target.ip_cidrs.is_empty() && target.geoip_sets.is_empty(),
+        "{location} AND combines ip_is_private with IP matchers"
+    );
     target.networks.extend(rule.networks);
     target.domains.extend(rule.domains);
     target.geosite_sets.extend(rule.geosite_sets);
@@ -325,8 +412,11 @@ pub(super) fn merge_mihomo_and_route_rule(
     Ok(())
 }
 
-pub(super) fn mihomo_rule_provider_domain(value: &str) -> Result<DomainMatcher> {
-    DomainMatcher::clash_wildcard(value)
+pub(super) fn mihomo_rule_provider_domain_budgeted(
+    value: &str,
+    budget: &mut RegexJudgeBudget,
+) -> Result<DomainMatcher> {
+    DomainMatcher::clash_wildcard_budgeted(value, Some(budget))
 }
 
 pub(super) fn clean_mihomo_rule_provider_lines(lines: &[String]) -> Vec<String> {
@@ -355,12 +445,28 @@ pub(super) fn collect_mihomo_route_asset_sets(
     (geoip, geosite)
 }
 
+/// Geo set names become file names under the assets dir; a
+/// name like `../../etc/passwd` must never traverse out of it.
+fn validate_geo_set_name(name: &str, location: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && !name.contains("..")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+        "{location} geo set name {name:?} is not a plain asset name"
+    );
+    Ok(())
+}
+
 pub fn load_mihomo_route_assets(table: &mut RouteTable, dir: &Path) -> Result<()> {
     let (geoip, geosite) = collect_mihomo_route_asset_sets(table);
     for name in geoip {
         if table.geoip_sets.contains_key(&name) {
             continue;
         }
+        validate_geo_set_name(&name, "mihomo route assets")?;
         let path = mihomo_route_asset_path(dir, &name, "geoip");
         table.load_geoip_set_file(&name, path)?;
     }
@@ -368,6 +474,7 @@ pub fn load_mihomo_route_assets(table: &mut RouteTable, dir: &Path) -> Result<()
         if table.geosite_sets.contains_key(&name) {
             continue;
         }
+        validate_geo_set_name(&name, "mihomo route assets")?;
         let path = mihomo_route_asset_path(dir, &name, "geosite");
         table.load_geosite_set_file(&name, path)?;
     }
@@ -378,14 +485,20 @@ pub(super) fn ensure_mihomo_route_assets(table: &RouteTable, dir: Option<&Path>)
     let (geoip, geosite) = collect_mihomo_route_asset_sets(table);
     for name in geoip {
         ensure!(
-            table.geoip_sets.contains_key(&name),
+            table
+                .geoip_sets
+                .get(&name)
+                .is_some_and(|set| !set.is_empty()),
             "mihomo route rule references geoip set {name}{}",
             mihomo_route_asset_hint(dir, &name, "geoip")
         );
     }
     for name in geosite {
         ensure!(
-            table.geosite_sets.contains_key(&name),
+            table
+                .geosite_sets
+                .get(&name)
+                .is_some_and(|set| set.iter().any(|m| !m.is_dead())),
             "mihomo route rule references geosite set {name}{}",
             mihomo_route_asset_hint(dir, &name, "geosite")
         );
@@ -418,4 +531,60 @@ pub(super) fn mihomo_route_asset_hint(dir: Option<&Path>, name: &str, kind: &str
         ),
         None => format!("; provide route {kind} data for {normalized} via route_table_with_assets"),
     }
+}
+
+/// DOMAIN-REGEX patterns may contain commas (e.g. `a{1,3}`),
+/// which the generic comma split would shred. Parse the raw
+/// rule from both ends instead: kind first, then optional
+/// trailing `no-resolve`, then the outbound (unless inherited),
+/// and everything left in the middle is the pattern.
+pub(super) fn parse_mihomo_domain_regex_rule(
+    raw: &str,
+    location: &str,
+    action: Option<RouteDecision>,
+) -> Result<RouteRule> {
+    parse_mihomo_domain_regex_rule_budgeted(raw, location, action, None)
+}
+
+pub(super) fn parse_mihomo_domain_regex_rule_budgeted(
+    raw: &str,
+    location: &str,
+    action: Option<RouteDecision>,
+    budget: Option<&mut RegexJudgeBudget>,
+) -> Result<RouteRule> {
+    let (_, rest) = raw
+        .split_once(',')
+        .with_context(|| format!("{location} DOMAIN-REGEX is missing pattern"))?;
+    let mut rest = rest.trim();
+    if let Some(stripped) = rest
+        .rsplit_once(',')
+        .filter(|(_, tail)| tail.trim().eq_ignore_ascii_case("no-resolve"))
+        .map(|(head, _)| head.trim())
+    {
+        tracing::warn!(
+            location,
+            "mihomo no-resolve parameter accepted; Aerion routing never resolves domains for IP matching"
+        );
+        rest = stripped;
+    }
+    let (pattern, action) = match action {
+        Some(action) => (rest, action),
+        None => {
+            let (pattern, outbound) = rest
+                .rsplit_once(',')
+                .with_context(|| format!("{location} DOMAIN-REGEX is missing outbound"))?;
+            (
+                pattern.trim(),
+                RouteDecision::from_outbound(outbound.trim())?,
+            )
+        }
+    };
+    ensure!(
+        !pattern.is_empty(),
+        "{location} DOMAIN-REGEX pattern is empty"
+    );
+    let mut rule = RouteRule::new(action);
+    rule.domains
+        .push(DomainMatcher::regex_budgeted(pattern, budget)?);
+    Ok(rule)
 }

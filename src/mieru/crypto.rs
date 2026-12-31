@@ -195,11 +195,11 @@ impl MieruCipher {
 
     fn random_nonce(&mut self) -> Result<[u8; NONCE_LEN]> {
         let mut nonce = random_nonce()?;
-        if let Some(pattern) = &self.nonce_pattern {
-            if self.implicit || !self.nonce_pattern_applied || pattern.apply_to_all_udp_packet {
-                apply_nonce_pattern(&mut nonce, pattern)?;
-                self.nonce_pattern_applied = true;
-            }
+        if let Some(pattern) = &self.nonce_pattern
+            && (self.implicit || !self.nonce_pattern_applied || pattern.apply_to_all_udp_packet)
+        {
+            apply_nonce_pattern(&mut nonce, pattern)?;
+            self.nonce_pattern_applied = true;
         }
         Ok(nonce)
     }
@@ -230,9 +230,7 @@ pub(super) fn mieru_keys_for_password(
 ) -> Result<[[u8; KEY_LEN]; 3]> {
     let epoch = mieru_key_epoch()?;
     let (salts, previous) = {
-        let mut cache = PBKDF2_CACHE
-            .lock()
-            .expect("Mieru PBKDF2 cache lock poisoned");
+        let mut cache = PBKDF2_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let cache = cache.get_or_insert_with(KeyCache::default);
         let previous = cache.entries.get(hashed_password).copied();
         if let Some(previous) = previous
@@ -252,7 +250,7 @@ pub(super) fn mieru_keys_for_password(
     let keys = derive_time_keys(hashed_password, epoch, salts, previous)?;
     PBKDF2_CACHE
         .lock()
-        .expect("Mieru PBKDF2 cache lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .unwrap()
         .insert(*hashed_password, TimeKeys { epoch, keys });
@@ -360,14 +358,17 @@ fn add_user_hint_to_nonce(username: &str, nonce: &mut [u8; NONCE_LEN]) {
 }
 
 pub(super) fn check_user_from_hint(username: &[u8], nonce: &[u8]) -> bool {
-    if username.is_empty() || nonce.len() < 20 {
+    // The sender writes the hint at nonce[20..24]; shorter inputs
+    // cannot carry one (comparing the last 4 bytes of a 20-23
+    // byte slice checked the wrong field).
+    if username.is_empty() || nonce.len() < NONCE_LEN {
         return false;
     }
     let mut hash = Sha256::new();
     hash.update(username);
     hash.update(&nonce[..16]);
     let digest = hash.finalize();
-    digest[..4].eq(&nonce[nonce.len() - 4..])
+    crate::protocol::constant_time_eq(&digest[..4], &nonce[20..24])
 }
 
 #[cfg(test)]

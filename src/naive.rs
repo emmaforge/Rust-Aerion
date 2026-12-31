@@ -3,9 +3,10 @@ use crate::protocol::{ProxyTarget, target_name};
 use crate::quic::{self, QuicCongestion};
 use crate::{socket_protect, socks, tls, uot};
 use anyhow::{Context, Result, bail, ensure};
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
@@ -40,17 +41,33 @@ const NAIVE_UOT_UPLINK_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// Destinations remembered for reply-source filtering in
 /// associate mode; oldest evicted first.
 const MAX_NAIVE_UOT_DESTINATIONS: usize = 256;
+/// Exact client spellings kept per canonical destination
+/// (audit33 L-1). Routing folds ASCII only, so spellings of
+/// one canonical name can hold different decisions; the reply
+/// check must see each contacted spelling, not just the
+/// canonical form. Bounded so a client spraying case/dot
+/// variants of one name cannot grow the table without limit:
+/// beyond the cap the oldest spelling is dropped (its replies
+/// then fail closed in the socket's canonical check).
+const MAX_NAIVE_UOT_SPELLINGS_PER_DESTINATION: usize = 8;
 /// After the client half-closes a UOT stream, replies are
 /// still drained for this long after the last one (bounded by
 /// the cap), instead of being discarded with the request EOF.
 const NAIVE_UOT_EOF_DRAIN_GRACE: Duration = Duration::from_secs(5);
+/// Bound on reading the UOT v2 request header after CONNECT:
+/// an authenticated client that stalls here must not pin the
+/// stream (h2 allows 1024 streams per connection) forever.
+const NAIVE_UOT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// A UOT request header is at most ~262 bytes; anything beyond
+/// this without completing is desync/abuse, not a slow client.
+const NAIVE_UOT_REQUEST_MAX_PENDING: usize = 4096;
 const NAIVE_UOT_EOF_DRAIN_CAP: Duration = Duration::from_secs(60);
 
 pub fn default_naive_quic_congestion_control() -> String {
     "bbr".to_string()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NaiveClientConfig {
     pub listen: SocketAddr,
     pub server_host: String,
@@ -64,14 +81,21 @@ pub struct NaiveClientConfig {
     pub disable_system_roots: bool,
     pub pinned_cert_sha256: Vec<String>,
     pub extra_headers: Vec<(String, String)>,
+    /// SOCKS UDP associate gate (mihomo `udp`); UDP-over-TCP
+    /// framing additionally requires `udp_over_tcp`.
+    pub udp: bool,
     pub udp_over_tcp: bool,
     pub quic: bool,
     pub quic_congestion_control: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NaiveServerConfig {
     pub listen: SocketAddr,
+    /// Standalone servers block private/reserved destinations
+    /// (SSRF guard) unless this is set. Ignored when an embedder
+    /// installs its own router on the core (NodeRS path).
+    pub allow_private_destinations: bool,
     pub username: String,
     pub password: String,
     pub users: Vec<String>,
@@ -85,9 +109,70 @@ pub struct NaiveServerConfig {
     pub quic_congestion_control: String,
 }
 
+impl std::fmt::Debug for NaiveClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NaiveClientConfig")
+            .field("listen", &self.listen)
+            .field("server_host", &self.server_host)
+            .field("server_port", &self.server_port)
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("sni", &self.sni)
+            .field("insecure", &self.insecure)
+            .field("extra_headers", &self.extra_headers.len())
+            .field("udp_over_tcp", &self.udp_over_tcp)
+            .field("quic", &self.quic)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for NaiveServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NaiveServerConfig")
+            .field("listen", &self.listen)
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("users", &self.users.len())
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("udp_over_tcp", &self.udp_over_tcp)
+            .field("tcp", &self.tcp)
+            .field("quic", &self.quic)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Precomputed Basic-auth index: maps the exact base64 token
+/// (padded and unpadded spellings) to its credential, so
+/// authentication is one hash lookup instead of a linear scan
+/// that re-encoded every credential per request and compared
+/// with early-exit string equality (position/timing leak and
+/// O(users) work per unauthenticated CONNECT).
+struct NaiveCredentialIndex {
+    by_token: HashMap<String, String>,
+}
+
+impl NaiveCredentialIndex {
+    fn new(credentials: Vec<String>) -> Self {
+        let mut by_token = HashMap::with_capacity(credentials.len() * 2);
+        for credential in credentials {
+            let token = base64_standard(credential.as_bytes());
+            by_token
+                .entry(token.trim_end_matches('=').to_string())
+                .or_insert_with(|| credential.clone());
+            by_token.entry(token).or_insert(credential);
+        }
+        Self { by_token }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_token.is_empty()
+    }
+}
+
 #[derive(Clone)]
 struct NaiveServerRuntime {
-    credentials: Arc<Vec<String>>,
+    credentials: Arc<NaiveCredentialIndex>,
     core: ProxyCore,
     tls_config: Arc<rustls::ServerConfig>,
     udp_over_tcp: bool,
@@ -105,6 +190,9 @@ struct NaiveWriteState {
     write_padding: usize,
 }
 
+// Variants hold live tunnel state; boxing the Http1 stream would
+// add an allocation + indirection on the hot read/write path.
+#[allow(clippy::large_enum_variant)]
 enum NaiveTunnel {
     Http1 {
         stream: tokio_rustls::client::TlsStream<TcpStream>,
@@ -146,16 +234,26 @@ pub async fn run_naive_client_listener_with_core(
     core: Option<ProxyCore>,
 ) -> Result<()> {
     tracing::info!("Naive client listening on socks5://{}", config.listen);
+    if let Ok(addr) = listener.local_addr() {
+        crate::listener::warn_if_non_loopback_client_listener("Naive", addr);
+    }
+    let admission = crate::listener::LocalClientAdmission::new();
     loop {
-        let (stream, peer) = listener
-            .accept()
+        // accept_tcp, not a bare accept: transient accept errors
+        // (aborted handshake, momentary FD exhaustion) retry with
+        // backoff instead of killing the client listener.
+        let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept Naive SOCKS client")?;
+        let Some(permit) = admission.try_admit() else {
+            continue;
+        };
         let config = config.clone();
         let core = core.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
+            let _permit = permit;
             if let Err(error) = handle_naive_socks_client(stream, config, core, peer).await {
-                tracing::warn!("Naive SOCKS client {peer} failed: {error:?}");
+                crate::gated_warn!("Naive SOCKS client {peer} failed: {error:?}");
             }
         });
     }
@@ -166,13 +264,23 @@ pub async fn run_naive_server(config: NaiveServerConfig) -> Result<()> {
     let core = ProxyCore::new(
         credentials
             .iter()
-            .map(|credential| CoreUser::password(credential, credential))
+            .map(|credential| {
+                CoreUser::password(crate::core::credential_user_id(credential), credential)
+            })
             .collect(),
     )?;
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     run_naive_server_with_core(config, core).await
 }
 
 pub async fn run_naive_server_with_core(config: NaiveServerConfig, core: ProxyCore) -> Result<()> {
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     ensure!(
         config.tcp || config.quic,
         "Naive server config disables both TCP and QUIC listeners"
@@ -204,10 +312,10 @@ pub async fn run_naive_server_with_core(config: NaiveServerConfig, core: ProxyCo
         };
         let runtime = runtime.clone();
         let acceptor = acceptor.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             let _admission = admission;
             if let Err(error) = handle_naive_server_tcp(stream, peer, acceptor, runtime).await {
-                tracing::warn!("Naive TCP client {peer} failed: {error:?}");
+                crate::gated_warn!("Naive TCP client {peer} failed: {error:?}");
             }
         });
     }
@@ -232,7 +340,7 @@ impl NaiveServerRuntime {
         )?);
         tls_config.alpn_protocols = vec![NAIVE_H2_ALPN.to_vec(), NAIVE_HTTP11_ALPN.to_vec()];
         Ok(Self {
-            credentials: Arc::new(credentials),
+            credentials: Arc::new(NaiveCredentialIndex::new(credentials)),
             core,
             tls_config: Arc::new(tls_config),
             udp_over_tcp: config.udp_over_tcp,
@@ -271,9 +379,23 @@ async fn handle_naive_http1_connection(
     .map_err(|_| anyhow::anyhow!("read Naive HTTP/1.1 CONNECT timed out"))??;
     let Some(credential) = naive_auth_credential(authorization.as_deref(), &runtime.credentials)
     else {
-        tls.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"naive\"\r\n\r\n")
-            .await
-            .context("write Naive HTTP/1.1 auth failure")?;
+        write_naive_h1_response(
+            &mut tls,
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"naive\"\r\n\r\n",
+        )
+        .await
+        .context("write Naive HTTP/1.1 auth failure")?;
+        return Ok(());
+    };
+    // One H1 connection carries one stream; count it against
+    // the global stream budget like every multiplexed entry.
+    let Some(_stream_permit) = crate::admission::try_acquire_stream() else {
+        write_naive_h1_response(
+            &mut tls,
+            b"HTTP/1.1 503 Service Unavailable\r\nProxy-Status: aerion; error=connection_refused\r\n\r\n",
+        )
+        .await
+        .context("write Naive HTTP/1.1 stream-budget refusal")?;
         return Ok(());
     };
     let session = Some(naive_core_session(&runtime, &credential, peer).await?);
@@ -289,10 +411,10 @@ async fn handle_naive_http1_connection(
         if !runtime.udp_over_tcp {
             let msg =
                 b"HTTP/1.1 403 Forbidden\r\nProxy-Status: aerion; error=connection_refused\r\n\r\n";
-            let _ = tls.write_all(msg).await;
+            let _ = write_naive_h1_response(&mut tls, msg).await;
             bail!("Naive HTTP/1.1 UDP-over-TCP is disabled by server config");
         }
-        tls.write_all(response.as_bytes())
+        write_naive_h1_response(&mut tls, response.as_bytes())
             .await
             .context("write Naive HTTP/1.1 UOT response")?;
         let cancellation = session.clone().unwrap_or_else(CoreSession::disabled);
@@ -316,15 +438,28 @@ async fn handle_naive_http1_connection(
             let reply = format!(
                 "HTTP/1.1 {http_code} {reason}\r\nProxy-Status: aerion; error={proxy_err}\r\n\r\n"
             );
-            let _ = tls.write_all(reply.as_bytes()).await;
+            let _ = write_naive_h1_response(&mut tls, reply.as_bytes()).await;
             return Err(error);
         }
     };
-    tls.write_all(response.as_bytes())
+    write_naive_h1_response(&mut tls, response.as_bytes())
         .await
         .context("write Naive HTTP/1.1 CONNECT response")?;
     tracing::debug!("Naive serving HTTP/1.1 {}", target_name(&target));
     relay_naive_http1_server_tcp(tls, pending, remote, session, padding_enabled).await
+}
+
+/// Response writes get the handshake timeout too: a client
+/// that stops reading must not pin the connection (and its
+/// admission permit) on a small write forever.
+async fn write_naive_h1_response(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    response: &[u8],
+) -> Result<()> {
+    tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, tls.write_all(response))
+        .await
+        .map_err(|_| anyhow::anyhow!("write Naive HTTP/1.1 response timed out"))?
+        .context("write Naive HTTP/1.1 response")
 }
 
 async fn handle_naive_h2_connection(
@@ -355,9 +490,28 @@ async fn handle_naive_h2_connection(
         tokio::select! {
             request = h2.accept() => {
                 let Some(request) = request else { break };
-                let (request, respond) = request.context("accept Naive HTTP/2 request")?;
+                // A connection-level error (GOAWAY/reset/io) ends
+                // accepting but must not abort in-flight streams
+                // outright; the drain below gives them a bounded
+                // grace to finish.
+                let (request, mut respond) = match request {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::debug!("Naive HTTP/2 accept ended: {error:?}");
+                        break;
+                    }
+                };
+                let Some(stream_permit) = crate::admission::try_acquire_stream() else {
+                    tracing::warn!(
+                        %peer,
+                        "global stream budget exhausted; refusing Naive HTTP/2 stream"
+                    );
+                    let _ = send_h2_status(&mut respond, 503, Some("connection_refused"));
+                    continue;
+                };
                 let runtime = runtime.clone();
                 tasks.spawn(async move {
+                    let _stream_permit = stream_permit;
                     if let Err(error) =
                         handle_naive_h2_request(request, respond, peer, runtime).await
                     {
@@ -376,7 +530,21 @@ async fn handle_naive_h2_connection(
             }
         }
     }
+    drain_naive_stream_tasks(&mut tasks).await;
     Ok(())
+}
+
+/// Bounded grace for in-flight stream tasks after the accept
+/// loop ends, instead of aborting them all by dropping the
+/// JoinSet.
+async fn drain_naive_stream_tasks(tasks: &mut JoinSet<()>) {
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_secs(10), drain)
+        .await
+        .is_err()
+    {
+        tasks.abort_all();
+    }
 }
 
 async fn handle_naive_h2_request(
@@ -446,15 +614,21 @@ async fn run_naive_h3_server(config: NaiveServerConfig, runtime: NaiveServerRunt
             continue;
         };
         let runtime = runtime.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             let _admission = admission;
-            match connecting.await {
-                Ok(connection) => {
+            // The QUIC handshake itself needs a deadline: a peer
+            // that never completes it otherwise pins this task
+            // and its admission permit until the idle timeout.
+            match tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, connecting).await {
+                Ok(Ok(connection)) => {
                     if let Err(error) = handle_naive_h3_connection(connection, runtime).await {
-                        tracing::warn!("Naive HTTP/3 connection failed: {error:?}");
+                        crate::gated_warn!("Naive HTTP/3 connection failed: {error:?}");
                     }
                 }
-                Err(error) => tracing::warn!("Naive HTTP/3 handshake failed: {error:?}"),
+                Ok(Err(error)) => {
+                    tracing::warn!("Naive HTTP/3 handshake failed: {error:?}")
+                }
+                Err(_) => tracing::warn!("Naive HTTP/3 handshake timed out"),
             }
         });
     }
@@ -473,10 +647,13 @@ async fn handle_naive_h3_connection(
     // crate::quic bounds accumulation before decode.
     let mut h3_builder = h3::server::builder();
     h3_builder.max_field_section_size(crate::quic::H3_HEADERS_BUDGET_BYTES as u64);
-    let mut h3 = h3_builder
-        .build(crate::quic::BudgetedH3Connection::new(connection))
-        .await
-        .context("initialize Naive HTTP/3 server")?;
+    let mut h3 = tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        h3_builder.build(crate::quic::BudgetedH3Connection::new(connection)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("initialize Naive HTTP/3 server timed out"))?
+    .context("initialize Naive HTTP/3 server")?;
     // Spawn per accepted stream *before* resolving its headers:
     // resolve_request waits for the peer to send them, so doing it
     // in the accept loop lets one header-withholding stream block
@@ -490,11 +667,27 @@ async fn handle_naive_h3_connection(
     loop {
         tokio::select! {
             accepted = h3.accept() => {
-                let Some(resolver) = accepted.context("accept Naive HTTP/3 request")? else {
-                    return Ok(());
+                // As on the H2 path: a connection error ends
+                // accepting, in-flight streams get a bounded
+                // drain instead of an abort-all.
+                let resolver = match accepted {
+                    Ok(Some(resolver)) => resolver,
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::debug!("Naive HTTP/3 accept ended: {error:?}");
+                        break;
+                    }
+                };
+                let Some(stream_permit) = crate::admission::try_acquire_stream() else {
+                    tracing::warn!(
+                        %peer,
+                        "global stream budget exhausted; dropping Naive HTTP/3 stream"
+                    );
+                    continue;
                 };
                 let runtime = runtime.clone();
                 tasks.spawn(async move {
+                    let _stream_permit = stream_permit;
                     let resolved = tokio::time::timeout(
                         crate::io_util::HANDSHAKE_TIMEOUT,
                         resolver.resolve_request(),
@@ -525,10 +718,12 @@ async fn handle_naive_h3_connection(
             }
             _ = tokio::time::sleep(Duration::from_secs(120)), if tasks.is_empty() => {
                 tracing::debug!("closing idle Naive HTTP/3 connection");
-                return Ok(());
+                break;
             }
         }
     }
+    drain_naive_stream_tasks(&mut tasks).await;
+    Ok(())
 }
 
 async fn handle_naive_h3_request<S>(
@@ -668,14 +863,28 @@ fn naive_request_target(method: &http::Method, uri: &http::Uri) -> Result<ProxyT
         .authority()
         .map(http::uri::Authority::as_str)
         .or_else(|| {
+            // Some clients put the authority in the path; only
+            // accept that shape when it really looks like an
+            // authority (no leading slash, no path segments),
+            // otherwise "/example.com:443" would be parsed as a
+            // domain literally named "/example.com".
             let path = uri.path();
-            (!path.is_empty()).then_some(path)
+            (!path.is_empty() && !path.starts_with('/') && !path.contains('/')).then_some(path)
         })
         .context("Naive CONNECT request has no authority")?;
     parse_authority(authority)
 }
 
 fn parse_authority(authority: &str) -> Result<ProxyTarget> {
+    ensure!(
+        !authority.is_empty()
+            && !authority.contains('@')
+            && !authority.contains('/')
+            && !authority
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control()),
+        "invalid Naive authority {authority:?}"
+    );
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, port) = rest
             .split_once("]:")
@@ -683,6 +892,7 @@ fn parse_authority(authority: &str) -> Result<ProxyTarget> {
         let port = port
             .parse::<u16>()
             .with_context(|| format!("invalid Naive authority port {authority}"))?;
+        ensure!(port != 0, "invalid Naive authority port {authority}");
         let ip = host
             .parse::<IpAddr>()
             .with_context(|| format!("invalid Naive IPv6 authority {authority}"))?;
@@ -694,6 +904,15 @@ fn parse_authority(authority: &str) -> Result<ProxyTarget> {
     let port = port
         .parse::<u16>()
         .with_context(|| format!("invalid Naive authority port {authority}"))?;
+    // The UDP-over-TCP magic authority is `sp.v2.udp-over-tcp.arpa:0`
+    // (and the legacy spelling): port 0 is its defined form, not
+    // a dial target. Every other authority needs a real port.
+    let is_uot_magic = host.eq_ignore_ascii_case(crate::uot::MAGIC_ADDRESS)
+        || host.eq_ignore_ascii_case(crate::uot::LEGACY_MAGIC_ADDRESS);
+    ensure!(
+        (port != 0 || is_uot_magic) && !host.is_empty(),
+        "invalid Naive authority {authority}"
+    );
     Ok(host
         .parse::<IpAddr>()
         .map(|ip| ProxyTarget::Ip(SocketAddr::new(ip, port)))
@@ -701,22 +920,59 @@ fn parse_authority(authority: &str) -> Result<ProxyTarget> {
 }
 
 fn naive_credentials(username: &str, password: &str, users: &[String]) -> Vec<String> {
-    std::iter::once(format!("{username}:{password}"))
+    // Username/password and users-list entries are taken
+    // verbatim: trimming silently changed passwords with
+    // leading/trailing spaces, which the client (sending the
+    // configured password as-is) could then never match.
+    // Whitespace-only username+password is "not configured",
+    // not a credential made of spaces.
+    // audit20 L07: same rule as the sing-box inbound face on
+    // every surface -- empty/whitespace username or a username
+    // containing ':' is not a credential (it could never match
+    // a Basic-auth user field unambiguously).
+    let primary = if username.trim().is_empty() || username.contains(':') {
+        if !password.trim().is_empty() || username.contains(':') {
+            static GATE: crate::admission::WarnGate = crate::admission::WarnGate::new();
+            if GATE.allow(std::time::Duration::from_secs(60)) {
+                tracing::warn!(
+                    "Naive username is empty/whitespace or contains ':'; ignoring that credential"
+                );
+            }
+        }
+        String::new()
+    } else {
+        format!("{username}:{password}")
+    };
+    std::iter::once(primary)
         .chain(users.iter().cloned())
-        .map(|credential| credential.trim().to_string())
-        .filter(|credential| !credential.is_empty() && credential != ":")
+        .filter(|credential| {
+            // Reject entries whose user and password are both
+            // blank (including " : "); a real username with a
+            // spaces-only password remains a valid credential.
+            credential
+                .split_once(':')
+                .map_or(!credential.trim().is_empty(), |(user, _password)| {
+                    !user.trim().is_empty()
+                })
+        })
         .collect()
 }
 
-fn naive_auth_credential(header: Option<&str>, credentials: &[String]) -> Option<String> {
+fn naive_auth_credential(
+    header: Option<&str>,
+    credentials: &NaiveCredentialIndex,
+) -> Option<String> {
     if credentials.is_empty() {
         return None;
     }
-    let header = header.map(str::trim)?;
-    credentials.iter().find_map(|credential| {
-        (header == format!("Basic {}", base64_standard(credential.as_bytes())))
-            .then(|| credential.clone())
-    })
+    // Scheme is case-insensitive per RFC 9110; the token may be
+    // sent with or without base64 padding (both spellings are
+    // in the index).
+    let (scheme, token) = header?.trim().split_once(|c: char| c.is_whitespace())?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    credentials.by_token.get(token.trim()).cloned()
 }
 
 async fn naive_core_session(
@@ -739,6 +995,52 @@ async fn record_naive_download(session: &Option<CoreSession>, bytes: usize) -> R
         session.record_download(bytes).await?;
     }
     Ok(())
+}
+
+/// Refunds the undelivered remainder if the counted write
+/// future is dropped (relay cancellation) before the caller can
+/// unrecord. Progress is shared with the counted sender so a
+/// partial delivery is not refunded twice.
+struct NaiveCountedGuard {
+    session: Option<CoreSession>,
+    bytes: usize,
+    upload: bool,
+    progress: Arc<AtomicUsize>,
+    armed: bool,
+}
+impl NaiveCountedGuard {
+    fn new(session: Option<CoreSession>, bytes: usize, upload: bool) -> Self {
+        Self {
+            session,
+            bytes,
+            upload,
+            progress: Arc::new(AtomicUsize::new(0)),
+            armed: true,
+        }
+    }
+    fn progress(&self) -> &AtomicUsize {
+        &self.progress
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for NaiveCountedGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(session) = &self.session
+        {
+            let delivered = self
+                .progress
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(self.bytes);
+            if self.upload {
+                session.unrecord_upload(self.bytes - delivered);
+            } else {
+                session.unrecord_download(self.bytes - delivered);
+            }
+        }
+    }
 }
 
 fn send_h2_status(
@@ -815,6 +1117,10 @@ async fn handle_naive_socks_client(
             relay_naive_tcp(local, tunnel, session).await
         }
         socks::SocksRequest::UdpAssociate => {
+            if !config.udp {
+                let _ = socks::write_reply(&mut local, socks::REPLY_COMMAND_NOT_SUPPORTED).await;
+                bail!("Naive UDP is disabled by client config");
+            }
             if !config.udp_over_tcp {
                 let _ = socks::write_reply(&mut local, socks::REPLY_COMMAND_NOT_SUPPORTED).await;
                 bail!("Naive UDP requires udp_over_tcp/uot to be enabled");
@@ -828,6 +1134,22 @@ async fn handle_naive_socks_client(
 }
 
 async fn open_naive_tunnel(
+    config: &NaiveClientConfig,
+    target: &ProxyTarget,
+) -> Result<NaiveTunnel> {
+    // Bounded end to end (DNS/TCP/TLS/CONNECT or QUIC/H3): a
+    // blackholed server must fail the SOCKS request instead of
+    // hanging it forever. Connections are still per-request
+    // (no pooling); that is a performance item, not safety.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        open_naive_tunnel_inner(config, target),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("open Naive tunnel timed out"))?
+}
+
+async fn open_naive_tunnel_inner(
     config: &NaiveClientConfig,
     target: &ProxyTarget,
 ) -> Result<NaiveTunnel> {
@@ -885,6 +1207,13 @@ async fn open_naive_http1_tunnel(
         request.push_str("\r\n");
     }
     for (key, value) in &config.extra_headers {
+        // Same validation as the H2/H3 builder path: raw
+        // concatenation without it allowed CRLF header injection
+        // from operator/panel-supplied extra headers.
+        http::HeaderName::from_bytes(key.as_bytes())
+            .with_context(|| format!("invalid Naive extra header name: {key}"))?;
+        http::HeaderValue::from_str(value)
+            .with_context(|| format!("invalid Naive extra header value for {key}"))?;
         request.push_str(key);
         request.push_str(": ");
         request.push_str(value);
@@ -1080,9 +1409,10 @@ fn naive_request_builder(
 }
 
 async fn resolve_host_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    tokio::net::lookup_host((host, port))
+    crate::io_util::lookup_host_timeout(host, port)
         .await
         .with_context(|| format!("resolve Naive QUIC peer {host}:{port}"))?
+        .into_iter()
         .next()
         .with_context(|| format!("Naive QUIC peer resolved to no addresses: {host}:{port}"))
 }
@@ -1185,6 +1515,48 @@ fn naive_quic_transport_config(congestion_control: &str) -> Result<quinn::Transp
     Ok(transport)
 }
 
+/// Drive a Naive TCP relay's two directions with half-close
+/// draining (M8): one direction EOFing shuts down its writer and
+/// arms the drain-idle bound in the sibling (via the DrainGate
+/// pair each direction holds), instead of truncating whatever
+/// the sibling still had in flight. First error tears down.
+/// `AERION_RELAY_HALF_CLOSE=0` restores first-finisher.
+async fn drive_naive_relay<U, D>(upload: U, download: D, cancellation: &CoreSession) -> Result<()>
+where
+    U: std::future::Future<Output = Result<()>>,
+    D: std::future::Future<Output = Result<()>>,
+{
+    if !crate::relay::half_close_enabled() {
+        return tokio::select! {
+            _ = cancellation.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
+            result = upload => result,
+            result = download => result,
+        };
+    }
+    tokio::pin!(upload);
+    tokio::pin!(download);
+    let mut upload_done = false;
+    let mut download_done = false;
+    loop {
+        tokio::select! {
+            _ = cancellation.cancelled() => {
+                return Err(anyhow::anyhow!("core session cancelled"));
+            }
+            result = &mut upload, if !upload_done => {
+                result?;
+                upload_done = true;
+            }
+            result = &mut download, if !download_done => {
+                result?;
+                download_done = true;
+            }
+        }
+        if upload_done && download_done {
+            return Ok(());
+        }
+    }
+}
+
 async fn relay_naive_http1_server_tcp(
     stream: tokio_rustls::server::TlsStream<TcpStream>,
     mut pending: Vec<u8>,
@@ -1195,15 +1567,21 @@ async fn relay_naive_http1_server_tcp(
     let (mut inbound_reader, mut inbound_writer) = tokio::io::split(stream);
     let (mut remote_reader, mut remote_writer) = tokio::io::split(remote);
     let cancellation = session.clone().unwrap_or_else(CoreSession::disabled);
+    let (upload_gate, download_gate) = crate::relay::DrainGate::pair();
     let upload = async {
         let (mut state, _) = naive_states(padding_enabled);
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
-            let read =
-                read_naive_h1_data(&mut inbound_reader, &mut pending, &mut state, &mut buffer)
-                    .await?;
+            let read = upload_gate
+                .gated(read_naive_h1_data(
+                    &mut inbound_reader,
+                    &mut pending,
+                    &mut state,
+                    &mut buffer,
+                ))
+                .await?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
             record_naive_upload(&session, read).await?;
             match &session {
@@ -1220,39 +1598,48 @@ async fn relay_naive_http1_server_tcp(
                 }
             }
         }
+        // Client half-close: FIN to the target, download drains.
+        let _ = tokio::time::timeout(Duration::from_secs(5), remote_writer.shutdown()).await;
+        download_gate.mark_done();
+        Ok::<(), anyhow::Error>(())
     };
     let download = async {
         let (_, mut state) = naive_states(padding_enabled);
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
-            let read = remote_reader
-                .read(&mut buffer)
-                .await
-                .context("read Naive HTTP/1.1 upstream response")?;
+            let read = download_gate
+                .gated(async {
+                    remote_reader
+                        .read(&mut buffer)
+                        .await
+                        .context("read Naive HTTP/1.1 upstream response")
+                })
+                .await?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
             record_naive_download(&session, read).await?;
-            let written =
-                write_naive_h1_data(&mut inbound_writer, &mut state, &buffer[..read]).await;
+            let mut guard = NaiveCountedGuard::new(session.clone(), read, false);
+            let (delivered, written) = write_naive_h1_data_counted(
+                &mut inbound_writer,
+                &mut state,
+                &buffer[..read],
+                guard.progress(),
+            )
+            .await;
             if written.is_err()
                 && let Some(session) = &session
             {
-                session.unrecord_download(read);
+                session.unrecord_download(read - delivered.min(read));
             }
+            guard.disarm();
             written?;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(5), inbound_writer.shutdown()).await;
+        upload_gate.mark_done();
+        Ok::<(), anyhow::Error>(())
     };
-    let result = tokio::select! {
-        _ = cancellation.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
-        result = upload => result,
-        result = download => result,
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        let _ = tokio::join!(remote_writer.shutdown(), inbound_writer.shutdown());
-    })
-    .await;
-    result
+    drive_naive_relay(upload, download, &cancellation).await
 }
 
 async fn relay_naive_http2_server_tcp(
@@ -1263,17 +1650,24 @@ async fn relay_naive_http2_server_tcp(
 ) -> Result<()> {
     let (mut remote_reader, mut remote_writer) = tokio::io::split(remote);
     let cancellation = session.clone().unwrap_or_else(CoreSession::disabled);
+    let (upload_gate, download_gate) = crate::relay::DrainGate::pair();
     let upload = async {
         let mut state = NaiveReadState::default();
         let mut pending = Vec::new();
         let mut flow = recv.flow_control().clone();
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
-            let read =
-                read_naive_h2_data(&mut recv, &mut flow, &mut pending, &mut state, &mut buffer)
-                    .await?;
+            let read = upload_gate
+                .gated(read_naive_h2_data(
+                    &mut recv,
+                    &mut flow,
+                    &mut pending,
+                    &mut state,
+                    &mut buffer,
+                ))
+                .await?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
             record_naive_upload(&session, read).await?;
             match &session {
@@ -1290,36 +1684,52 @@ async fn relay_naive_http2_server_tcp(
                 }
             }
         }
+        let _ = tokio::time::timeout(Duration::from_secs(5), remote_writer.shutdown()).await;
+        download_gate.mark_done();
+        Ok::<(), anyhow::Error>(())
     };
     let download = async {
         let mut state = NaiveWriteState::default();
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
-        loop {
-            let read = remote_reader
-                .read(&mut buffer)
-                .await
-                .context("read Naive HTTP/2 upstream response")?;
-            if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+        let result = async {
+            loop {
+                let read = download_gate
+                    .gated(async {
+                        remote_reader
+                            .read(&mut buffer)
+                            .await
+                            .context("read Naive HTTP/2 upstream response")
+                    })
+                    .await?;
+                if read == 0 {
+                    break;
+                }
+                record_naive_download(&session, read).await?;
+                let mut guard = NaiveCountedGuard::new(session.clone(), read, false);
+                let (delivered, written) = send_naive_h2_data_counted(
+                    &mut send,
+                    &mut state,
+                    &buffer[..read],
+                    guard.progress(),
+                )
+                .await;
+                if written.is_err()
+                    && let Some(session) = &session
+                {
+                    session.unrecord_download(read - delivered.min(read));
+                }
+                guard.disarm();
+                written?;
             }
-            record_naive_download(&session, read).await?;
-            let written = send_naive_h2_data(&mut send, &mut state, &buffer[..read]).await;
-            if written.is_err()
-                && let Some(session) = &session
-            {
-                session.unrecord_download(read);
-            }
-            written?;
+            Ok::<(), anyhow::Error>(())
         }
+        .await;
+        // END_STREAM on download EOF (or error teardown).
+        let _ = send.send_data(Bytes::new(), true);
+        upload_gate.mark_done();
+        result
     };
-    let result = tokio::select! {
-        _ = cancellation.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
-        result = upload => result,
-        result = download => result,
-    };
-    let _ = send.send_data(Bytes::new(), true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), remote_writer.shutdown()).await;
-    result
+    drive_naive_relay(upload, download, &cancellation).await
 }
 
 async fn relay_naive_http3_server_tcp<S1, S2>(
@@ -1334,15 +1744,22 @@ where
 {
     let (mut remote_reader, mut remote_writer) = tokio::io::split(remote);
     let cancellation = session.clone().unwrap_or_else(CoreSession::disabled);
+    let (upload_gate, download_gate) = crate::relay::DrainGate::pair();
     let upload = async {
         let mut state = NaiveReadState::default();
         let mut pending = Vec::new();
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
-            let read =
-                read_naive_h3_server_data(&mut recv, &mut pending, &mut state, &mut buffer).await?;
+            let read = upload_gate
+                .gated(read_naive_h3_server_data(
+                    &mut recv,
+                    &mut pending,
+                    &mut state,
+                    &mut buffer,
+                ))
+                .await?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
             record_naive_upload(&session, read).await?;
             match &session {
@@ -1359,38 +1776,51 @@ where
                 }
             }
         }
+        let _ = tokio::time::timeout(Duration::from_secs(5), remote_writer.shutdown()).await;
+        download_gate.mark_done();
+        Ok::<(), anyhow::Error>(())
     };
     let download = async {
         let mut state = NaiveWriteState::default();
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
-        loop {
-            let read = remote_reader
-                .read(&mut buffer)
-                .await
-                .context("read Naive HTTP/3 upstream response")?;
-            if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+        let result = async {
+            loop {
+                let read = download_gate
+                    .gated(async {
+                        remote_reader
+                            .read(&mut buffer)
+                            .await
+                            .context("read Naive HTTP/3 upstream response")
+                    })
+                    .await?;
+                if read == 0 {
+                    break;
+                }
+                record_naive_download(&session, read).await?;
+                let mut guard = NaiveCountedGuard::new(session.clone(), read, false);
+                let (delivered, written) = send_naive_h3_server_data_counted(
+                    &mut send,
+                    &mut state,
+                    &buffer[..read],
+                    guard.progress(),
+                )
+                .await;
+                if written.is_err()
+                    && let Some(session) = &session
+                {
+                    session.unrecord_download(read - delivered.min(read));
+                }
+                guard.disarm();
+                written?;
             }
-            record_naive_download(&session, read).await?;
-            let written = send_naive_h3_server_data(&mut send, &mut state, &buffer[..read]).await;
-            if written.is_err()
-                && let Some(session) = &session
-            {
-                session.unrecord_download(read);
-            }
-            written?;
+            Ok::<(), anyhow::Error>(())
         }
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), send.finish()).await;
+        upload_gate.mark_done();
+        result
     };
-    let result = tokio::select! {
-        _ = cancellation.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
-        result = upload => result,
-        result = download => result,
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        let _ = tokio::join!(send.finish(), remote_writer.shutdown());
-    })
-    .await;
-    result
+    drive_naive_relay(upload, download, &cancellation).await
 }
 
 async fn relay_naive_http1_uot(
@@ -1403,8 +1833,12 @@ async fn relay_naive_http1_uot(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (mut read_state, _) = naive_states(padding_enabled);
     let mut naive_pending = pending;
-    let (request, mut raw_pending) =
-        read_uot_request_h1(&mut reader, &mut naive_pending, &mut read_state, &target).await?;
+    let (request, mut raw_pending) = tokio::time::timeout(
+        NAIVE_UOT_REQUEST_TIMEOUT,
+        read_uot_request_h1(&mut reader, &mut naive_pending, &mut read_state, &target),
+    )
+    .await
+    .context("Naive UOT request timed out")??;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
     let mut writer_tasks = JoinSet::new();
     writer_tasks.spawn(async move {
@@ -1445,11 +1879,20 @@ async fn relay_naive_http1_uot(
         if read == 0 {
             association.finish().await;
             drop(tx);
-            writer_tasks
-                .join_next()
-                .await
-                .context("Naive UOT writer task disappeared")?
-                .context("join Naive HTTP/1.1 UOT writer")??;
+            // Bounded: a writer blocked behind a client that
+            // stopped reading (H1 write, H2 flow-control wait,
+            // H3 send) must not pin the stream past the drain.
+            match tokio::time::timeout(Duration::from_secs(10), writer_tasks.join_next()).await {
+                Ok(joined) => {
+                    joined
+                        .context("Naive UOT writer task disappeared")?
+                        .context("join Naive HTTP/1.1 UOT writer")??;
+                }
+                Err(_) => {
+                    tracing::debug!("Naive HTTP/1.1 UOT writer drain timed out; aborting");
+                    writer_tasks.abort_all();
+                }
+            }
             return Ok(());
         }
         raw_pending.extend_from_slice(&buffer[..read]);
@@ -1465,14 +1908,18 @@ async fn relay_naive_http2_uot(
     let mut read_state = NaiveReadState::default();
     let mut naive_pending = Vec::new();
     let mut flow = recv.flow_control().clone();
-    let (request, mut raw_pending) = read_uot_request_h2(
-        &mut recv,
-        &mut flow,
-        &mut naive_pending,
-        &mut read_state,
-        &target,
+    let (request, mut raw_pending) = tokio::time::timeout(
+        NAIVE_UOT_REQUEST_TIMEOUT,
+        read_uot_request_h2(
+            &mut recv,
+            &mut flow,
+            &mut naive_pending,
+            &mut read_state,
+            &target,
+        ),
     )
-    .await?;
+    .await
+    .context("Naive UOT request timed out")??;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
     let mut writer_tasks = JoinSet::new();
     writer_tasks.spawn(async move {
@@ -1512,11 +1959,20 @@ async fn relay_naive_http2_uot(
         if read == 0 {
             association.finish().await;
             drop(tx);
-            writer_tasks
-                .join_next()
-                .await
-                .context("Naive UOT writer task disappeared")?
-                .context("join Naive HTTP/2 UOT writer")??;
+            // Bounded: a writer blocked behind a client that
+            // stopped reading (H1 write, H2 flow-control wait,
+            // H3 send) must not pin the stream past the drain.
+            match tokio::time::timeout(Duration::from_secs(10), writer_tasks.join_next()).await {
+                Ok(joined) => {
+                    joined
+                        .context("Naive UOT writer task disappeared")?
+                        .context("join Naive HTTP/2 UOT writer")??;
+                }
+                Err(_) => {
+                    tracing::debug!("Naive HTTP/2 UOT writer drain timed out; aborting");
+                    writer_tasks.abort_all();
+                }
+            }
             return Ok(());
         }
         raw_pending.extend_from_slice(&buffer[..read]);
@@ -1535,8 +1991,12 @@ where
 {
     let mut read_state = NaiveReadState::default();
     let mut naive_pending = Vec::new();
-    let (request, mut raw_pending) =
-        read_uot_request_h3(&mut recv, &mut naive_pending, &mut read_state, &target).await?;
+    let (request, mut raw_pending) = tokio::time::timeout(
+        NAIVE_UOT_REQUEST_TIMEOUT,
+        read_uot_request_h3(&mut recv, &mut naive_pending, &mut read_state, &target),
+    )
+    .await
+    .context("Naive UOT request timed out")??;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
     let mut writer_tasks = JoinSet::new();
     writer_tasks.spawn(async move {
@@ -1571,11 +2031,20 @@ where
         if read == 0 {
             association.finish().await;
             drop(tx);
-            writer_tasks
-                .join_next()
-                .await
-                .context("Naive UOT writer task disappeared")?
-                .context("join Naive HTTP/3 UOT writer")??;
+            // Bounded: a writer blocked behind a client that
+            // stopped reading (H1 write, H2 flow-control wait,
+            // H3 send) must not pin the stream past the drain.
+            match tokio::time::timeout(Duration::from_secs(10), writer_tasks.join_next()).await {
+                Ok(joined) => {
+                    joined
+                        .context("Naive UOT writer task disappeared")?
+                        .context("join Naive HTTP/3 UOT writer")??;
+                }
+                Err(_) => {
+                    tracing::debug!("Naive HTTP/3 UOT writer drain timed out; aborting");
+                    writer_tasks.abort_all();
+                }
+            }
             return Ok(());
         }
         raw_pending.extend_from_slice(&buffer[..read]);
@@ -1587,14 +2056,14 @@ async fn read_uot_request_h1<R>(
     naive_pending: &mut Vec<u8>,
     read_state: &mut NaiveReadState,
     target: &ProxyTarget,
-) -> Result<(uot::UotRequest, Vec<u8>)>
+) -> Result<(uot::UotRequest, BytesMut)>
 where
     R: AsyncRead + Unpin,
 {
     if uot::is_legacy_magic_target(target) {
-        return Ok((legacy_uot_request(), Vec::new()));
+        return Ok((legacy_uot_request(), BytesMut::new()));
     }
-    let mut raw_pending = Vec::new();
+    let mut raw_pending = BytesMut::new();
     let mut buffer = vec![0u8; 1024];
     loop {
         if let Some(request) = take_uot_request(&mut raw_pending)? {
@@ -1603,6 +2072,10 @@ where
         let read = read_naive_h1_data(reader, naive_pending, read_state, &mut buffer).await?;
         ensure!(read > 0, "Naive HTTP/1.1 UOT stream closed before request");
         raw_pending.extend_from_slice(&buffer[..read]);
+        ensure!(
+            raw_pending.len() <= NAIVE_UOT_REQUEST_MAX_PENDING,
+            "Naive UOT request exceeds pending limit"
+        );
     }
 }
 
@@ -1612,11 +2085,11 @@ async fn read_uot_request_h2(
     naive_pending: &mut Vec<u8>,
     read_state: &mut NaiveReadState,
     target: &ProxyTarget,
-) -> Result<(uot::UotRequest, Vec<u8>)> {
+) -> Result<(uot::UotRequest, BytesMut)> {
     if uot::is_legacy_magic_target(target) {
-        return Ok((legacy_uot_request(), Vec::new()));
+        return Ok((legacy_uot_request(), BytesMut::new()));
     }
-    let mut raw_pending = Vec::new();
+    let mut raw_pending = BytesMut::new();
     let mut buffer = vec![0u8; 1024];
     loop {
         if let Some(request) = take_uot_request(&mut raw_pending)? {
@@ -1625,6 +2098,10 @@ async fn read_uot_request_h2(
         let read = read_naive_h2_data(recv, flow, naive_pending, read_state, &mut buffer).await?;
         ensure!(read > 0, "Naive HTTP/2 UOT stream closed before request");
         raw_pending.extend_from_slice(&buffer[..read]);
+        ensure!(
+            raw_pending.len() <= NAIVE_UOT_REQUEST_MAX_PENDING,
+            "Naive UOT request exceeds pending limit"
+        );
     }
 }
 
@@ -1633,14 +2110,14 @@ async fn read_uot_request_h3<S>(
     naive_pending: &mut Vec<u8>,
     read_state: &mut NaiveReadState,
     target: &ProxyTarget,
-) -> Result<(uot::UotRequest, Vec<u8>)>
+) -> Result<(uot::UotRequest, BytesMut)>
 where
     S: h3::quic::RecvStream,
 {
     if uot::is_legacy_magic_target(target) {
-        return Ok((legacy_uot_request(), Vec::new()));
+        return Ok((legacy_uot_request(), BytesMut::new()));
     }
-    let mut raw_pending = Vec::new();
+    let mut raw_pending = BytesMut::new();
     let mut buffer = vec![0u8; 1024];
     loop {
         if let Some(request) = take_uot_request(&mut raw_pending)? {
@@ -1649,10 +2126,14 @@ where
         let read = read_naive_h3_server_data(recv, naive_pending, read_state, &mut buffer).await?;
         ensure!(read > 0, "Naive HTTP/3 UOT stream closed before request");
         raw_pending.extend_from_slice(&buffer[..read]);
+        ensure!(
+            raw_pending.len() <= NAIVE_UOT_REQUEST_MAX_PENDING,
+            "Naive UOT request exceeds pending limit"
+        );
     }
 }
 
-fn take_uot_request(pending: &mut Vec<u8>) -> Result<Option<uot::UotRequest>> {
+fn take_uot_request(pending: &mut BytesMut) -> Result<Option<uot::UotRequest>> {
     let Some(length) = uot_request_len(pending)? else {
         return Ok(None);
     };
@@ -1660,7 +2141,8 @@ fn take_uot_request(pending: &mut Vec<u8>) -> Result<Option<uot::UotRequest>> {
         return Ok(None);
     }
     let request = uot::decode_v2_request(&pending[..length])?;
-    pending.drain(..length);
+    let _ = pending.split_to(length);
+    uot::reclaim_pending_capacity(pending);
     Ok(Some(request))
 }
 
@@ -1686,32 +2168,11 @@ fn uot_request_len(packet: &[u8]) -> Result<Option<usize>> {
 
 fn take_uot_stream_packet(
     request: &uot::UotRequest,
-    pending: &mut Vec<u8>,
+    pending: &mut BytesMut,
 ) -> Result<Option<(ProxyTarget, Vec<u8>, bool)>> {
-    if request.is_connect {
-        let Some(length) = uot_connect_packet_len(pending)? else {
-            return Ok(None);
-        };
-        if pending.len() < length {
-            return Ok(None);
-        }
-        let payload = uot::decode_connect_packet(&pending[..length])?.to_vec();
-        pending.drain(..length);
-        return Ok(Some((request.destination.clone(), payload, true)));
-    }
-    let Some(packet) = take_next_uot_packet(pending)? else {
-        return Ok(None);
-    };
-    let (destination, payload) = uot::decode_associate_packet(&packet)?;
-    Ok(Some((destination, payload.to_vec(), false)))
-}
-
-fn uot_connect_packet_len(packet: &[u8]) -> Result<Option<usize>> {
-    if packet.len() < 2 {
-        return Ok(None);
-    }
-    let payload_len = u16::from_be_bytes([packet[0], packet[1]]) as usize;
-    Ok(Some(2 + payload_len))
+    // audit27: one implementation (cap + capacity reclaim
+    // included) instead of a Naive-local copy.
+    uot::take_stream_packet(request, pending)
 }
 
 fn legacy_uot_request() -> uot::UotRequest {
@@ -1776,8 +2237,8 @@ impl NaiveUotAssociation {
                 .await
                 .context("bind Naive UOT UDP socket")?,
         );
-        let destinations: Arc<StdMutex<VecDeque<ProxyTarget>>> =
-            Arc::new(StdMutex::new(VecDeque::new()));
+        let destinations: Arc<StdMutex<UotDestinations>> =
+            Arc::new(StdMutex::new(UotDestinations::default()));
         let (uplink, mut uplink_rx) =
             mpsc::channel::<(ProxyTarget, Vec<u8>)>(NAIVE_UOT_UPLINK_QUEUE);
         let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -1789,7 +2250,7 @@ impl NaiveUotAssociation {
             let queued_bytes = queued_bytes.clone();
             let session = session.clone();
             let associate = !request.is_connect;
-            tokio::spawn(async move {
+            crate::client_tasks::spawn_client_task(async move {
                 let disabled = CoreSession::disabled();
                 let effective = session.as_ref().unwrap_or(&disabled);
                 while let Some((destination, payload)) = uplink_rx.recv().await {
@@ -1797,18 +2258,32 @@ impl NaiveUotAssociation {
                     if effective.is_cancelled() {
                         bail!("core session cancelled");
                     }
-                    if associate {
-                        // Record before sending so a fast reply
-                        // is not filtered out; the destination
-                        // was client-requested either way, and a
-                        // routing-blocked packet never reveals
-                        // our ephemeral port to it.
-                        remember_uot_destination(&destinations, destination.clone());
-                    }
+                    // audit31 L-5: record the destination via
+                    // the contact hook, which fires after the
+                    // routing/billing gates pass and immediately
+                    // before the send. Recording here, before
+                    // the routing decision, authorized reply
+                    // sources for destinations that turned out
+                    // to be blocked (never contacted, ephemeral
+                    // port never revealed); recording after the
+                    // send returned would race a fast reply.
+                    // Connect mode filters against the fixed
+                    // destination and keeps no table.
+                    let contact_destinations = associate.then(|| destinations.clone());
+                    let contact_destination = destination.clone();
                     // One destination's resolve/send failure must
                     // not kill the association for the rest.
                     if let Err(error) = socket
-                        .send_routed_counted(effective, &destination, &payload)
+                        .send_routed_counted_with_contact_hook(
+                            effective,
+                            &destination,
+                            &payload,
+                            move || {
+                                if let Some(destinations) = &contact_destinations {
+                                    remember_uot_destination(destinations, contact_destination);
+                                }
+                            },
+                        )
                         .await
                     {
                         tracing::debug!(
@@ -1824,7 +2299,7 @@ impl NaiveUotAssociation {
 
         let downlink_handle = {
             let connect_destination = request.is_connect.then(|| request.destination.clone());
-            tokio::spawn(run_naive_uot_downlink(
+            crate::client_tasks::spawn_client_task(run_naive_uot_downlink(
                 socket,
                 connect_destination,
                 destinations,
@@ -1950,26 +2425,157 @@ impl Drop for NaiveUotAssociation {
 /// Remember a contacted destination for reply filtering,
 /// refreshing its recency and evicting the oldest beyond the
 /// cap.
-fn remember_uot_destination(
-    destinations: &StdMutex<VecDeque<ProxyTarget>>,
-    destination: ProxyTarget,
-) {
-    let mut destinations = destinations
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(position) = destinations.iter().position(|known| *known == destination) {
-        destinations.remove(position);
-    }
-    destinations.push_back(destination);
-    while destinations.len() > MAX_NAIVE_UOT_DESTINATIONS {
-        destinations.pop_front();
+/// audit27: O(1) LRU for contacted destinations. The old
+/// VecDeque position+remove was a linear scan (with domain
+/// compares) on every uplink packet.
+#[derive(Default)]
+struct UotDestinations {
+    /// Canonical destination -> entry. The key canonicalizes
+    /// spelling variants into one entry (exact reply check);
+    /// the entry keeps the exact client spellings contacted
+    /// under that key (audit33 L-1) for the snapshot handed
+    /// to the socket's per-spelling decision check.
+    map: HashMap<ProxyTarget, UotDestinationEntry>,
+    order: VecDeque<(ProxyTarget, u64)>,
+    seq: u64,
+}
+
+struct UotDestinationEntry {
+    seq: u64,
+    /// Exact destinations as contacted, oldest first, deduped,
+    /// capped at `MAX_NAIVE_UOT_SPELLINGS_PER_DESTINATION`.
+    /// IP destinations store their canonical form (spelling
+    /// carries no routing distinction there).
+    spellings: Vec<ProxyTarget>,
+}
+
+impl UotDestinations {
+    fn remember(&mut self, destination: ProxyTarget) {
+        // audit31 M-3: key by the canonical form. A destination
+        // spelled as mapped IPv6 (`::ffff:8.8.8.8:53`) must hit
+        // the same entry as the IPv4 reply source the socket
+        // reports, or the exact check below drops the reply.
+        // audit32 L-1: domains canonicalize the same way
+        // (trailing dot stripped, Unicode case folded), so
+        // `example.com.:53` / `Ä…:53` share the entry the
+        // proxy exit's `example.com:53` / `ä…:53` domain-form
+        // reply source looks up.
+        // audit33 L-1: sharing the entry must not erase the
+        // exact spelling. `Ä…` and `ä…` can hold different
+        // routing decisions (routing folds ASCII only), and a
+        // snapshot carrying only the canonical form made the
+        // socket's exact-decision-alone rule unreachable: the
+        // canonical lookup merged both spellings' decisions.
+        // Keep every contacted spelling (bounded) so the
+        // snapshot checks each one exactly.
+        let canonical = uot::canonical_target(&destination);
+        let spelling = if matches!(&destination, ProxyTarget::Domain(..)) {
+            destination
+        } else {
+            canonical.clone()
+        };
+        self.seq += 1;
+        let seq = self.seq;
+        let entry = self
+            .map
+            .entry(canonical.clone())
+            .or_insert_with(|| UotDestinationEntry {
+                seq,
+                spellings: Vec::new(),
+            });
+        entry.seq = seq;
+        if !entry.spellings.contains(&spelling) {
+            entry.spellings.push(spelling);
+            if entry.spellings.len() > MAX_NAIVE_UOT_SPELLINGS_PER_DESTINATION {
+                entry.spellings.remove(0);
+            }
+        }
+        let destination = canonical;
+        self.order.push_back((destination, seq));
+        while self.map.len() > MAX_NAIVE_UOT_DESTINATIONS {
+            let Some((old, old_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&old).is_some_and(|entry| entry.seq == old_seq) {
+                self.map.remove(&old);
+            }
+        }
+        if self.order.len() > MAX_NAIVE_UOT_DESTINATIONS * 16 {
+            let map = &self.map;
+            self.order
+                .retain(|(target, seq)| map.get(target).is_some_and(|entry| entry.seq == *seq));
+        }
     }
 }
 
+fn remember_uot_destination(destinations: &StdMutex<UotDestinations>, destination: ProxyTarget) {
+    destinations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remember(destination);
+}
+
+/// Whether an associate-mode reply source is one the client
+/// contacted. Exact IP/domain hits accept outright; otherwise
+/// only same-port domain destinations can match a non-exact IP
+/// source (the exit or the resolver picked the address), so
+/// only those are handed to `domain_matches` — the socket's
+/// `source_matches_expected` in production.
+///
+/// audit28 + audit29 L18: the exact hit (the common case)
+/// needs no snapshot at all (was: up to 256 destination clones
+/// per packet). audit30 M30-6-3: an exact hit must accept
+/// even when a same-port domain destination also exists; the
+/// snapshot optimisation short-circuited exact replies into
+/// the domain check and dropped them. audit31 M-3: both sides
+/// are canonicalized — `remember` keys the canonical form and
+/// the source is canonicalized here — so a mapped-IPv6
+/// destination and its IPv4 reply source (or the reverse,
+/// from a proxy exit) meet in the exact check. audit32 L-1:
+/// the same holds for domain spellings (trailing dot, ASCII
+/// and non-ASCII case) in the exact check. audit33 L-1: the
+/// snapshot handed to `domain_matches` carries the exact
+/// client spellings contacted under each canonical key, not
+/// the canonical form — each spelling's own decision then
+/// decides alone in the socket, instead of a canonical
+/// lookup merging spellings that routing treats differently.
+fn uot_reply_accepted<F>(
+    destinations: &StdMutex<UotDestinations>,
+    source: &ProxyTarget,
+    domain_matches: F,
+) -> bool
+where
+    F: Fn(&ProxyTarget) -> bool,
+{
+    let canonical_source = uot::canonical_target(source);
+    let (exact, snapshot): (bool, Vec<ProxyTarget>) = {
+        let destinations = destinations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let exact = destinations.map.contains_key(&canonical_source);
+        let snapshot = if exact {
+            Vec::new()
+        } else {
+            destinations
+                .map
+                .iter()
+                .filter(|(destination, _)| {
+                    destination.port() == source.port()
+                        && matches!(destination, ProxyTarget::Domain(..))
+                })
+                .flat_map(|(_, entry)| entry.spellings.iter().cloned())
+                .collect()
+        };
+        (exact, snapshot)
+    };
+    exact || snapshot.iter().any(domain_matches)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_naive_uot_downlink(
     socket: Arc<crate::server_routing::RoutedUdpSocket>,
     connect_destination: Option<ProxyTarget>,
-    destinations: Arc<StdMutex<VecDeque<ProxyTarget>>>,
+    destinations: Arc<StdMutex<UotDestinations>>,
     tx: mpsc::Sender<Vec<u8>>,
     session: Option<CoreSession>,
     mut eof: watch::Receiver<bool>,
@@ -2001,16 +2607,19 @@ async fn run_naive_uot_downlink(
             received = socket.recv() => received.context("receive Naive UOT response")?,
         };
         let (source, payload) = received;
+        // audit33 L-1: the reply check validates cached
+        // decisions/resolutions against the router incarnation
+        // current at reply time, so a hot swap (in particular
+        // private-block turning on) cannot be served the
+        // previous router's allowed set.
+        let router = effective.server_router();
         let accepted = match &connect_destination {
-            Some(destination) => socket.source_matches_expected(destination, &source),
-            None => {
-                let destinations = destinations
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                destinations
-                    .iter()
-                    .any(|destination| socket.source_matches_expected(destination, &source))
+            Some(destination) => {
+                socket.source_matches_expected(destination, &source, router.as_ref())
             }
+            None => uot_reply_accepted(&destinations, &source, |destination| {
+                socket.source_matches_expected(destination, &source, router.as_ref())
+            }),
         };
         if !accepted {
             tracing::debug!(
@@ -2021,10 +2630,17 @@ async fn run_naive_uot_downlink(
         }
         // Encode before charging; refund if the writer queue is
         // gone and the packet is never delivered.
-        let packet = if connect_destination.is_some() {
-            uot::encode_connect_packet(&payload)?
+        // audit28: one unencodable reply drops, not the association.
+        let packet = match if connect_destination.is_some() {
+            uot::encode_connect_packet(&payload)
         } else {
-            uot::encode_associate_packet(&source, &payload)?
+            uot::encode_associate_packet(&source, &payload)
+        } {
+            Ok(packet) => packet,
+            Err(error) => {
+                tracing::debug!(%error, "dropping unencodable Naive UOT reply");
+                continue;
+            }
         };
         record_naive_download(&session, payload.len()).await?;
         // The writer queue wait must still observe cancellation
@@ -2105,49 +2721,68 @@ async fn relay_naive_http1_tcp(
 ) -> Result<()> {
     let (mut local_reader, mut local_writer) = local.into_split();
     let (mut remote_reader, mut remote_writer) = tokio::io::split(stream);
+    let (upload_gate, download_gate) = crate::relay::DrainGate::pair();
     let upload = async {
         let (_, mut state) = naive_states(padding_enabled);
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
-            let read = local_reader
-                .read(&mut buffer)
-                .await
-                .context("read local Naive TCP payload")?;
+            let read = upload_gate
+                .gated(async {
+                    local_reader
+                        .read(&mut buffer)
+                        .await
+                        .context("read local Naive TCP payload")
+                })
+                .await?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
             session.record_upload(read).await?;
-            write_naive_h1_data(&mut remote_writer, &mut state, &buffer[..read]).await?;
+            let mut guard = NaiveCountedGuard::new(Some(session.clone()), read, true);
+            let (delivered, written) = write_naive_h1_data_counted(
+                &mut remote_writer,
+                &mut state,
+                &buffer[..read],
+                guard.progress(),
+            )
+            .await;
+            guard.disarm();
+            if let Err(error) = written {
+                session.unrecord_upload(read - delivered.min(read));
+                return Err(error);
+            }
         }
+        // Local half-close: signal EOF upstream, keep draining.
+        let _ = tokio::time::timeout(Duration::from_secs(5), remote_writer.shutdown()).await;
+        download_gate.mark_done();
+        Ok::<(), anyhow::Error>(())
     };
     let download = async {
         let (mut state, _) = naive_states(padding_enabled);
         let mut pending = pending;
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
-            let read =
-                read_naive_h1_data(&mut remote_reader, &mut pending, &mut state, &mut buffer)
-                    .await?;
+            let read = download_gate
+                .gated(read_naive_h1_data(
+                    &mut remote_reader,
+                    &mut pending,
+                    &mut state,
+                    &mut buffer,
+                ))
+                .await?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
             session.record_download(read).await?;
-            local_writer
-                .write_all(&buffer[..read])
+            crate::relay::write_counted(&mut local_writer, &buffer[..read], &session, false)
                 .await
                 .context("write local Naive TCP payload")?;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(5), local_writer.shutdown()).await;
+        upload_gate.mark_done();
+        Ok::<(), anyhow::Error>(())
     };
-    let result = tokio::select! {
-        _ = session.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
-        result = upload => result,
-        result = download => result,
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        let _ = tokio::join!(remote_writer.shutdown(), local_writer.shutdown());
-    })
-    .await;
-    result
+    drive_naive_relay(upload, download, &session).await
 }
 
 async fn relay_naive_http2_tcp(
@@ -2157,20 +2792,45 @@ async fn relay_naive_http2_tcp(
     session: CoreSession,
 ) -> Result<()> {
     let (mut local_reader, mut local_writer) = local.into_split();
+    let (upload_gate, download_gate) = crate::relay::DrainGate::pair();
     let upload = async {
         let mut state = NaiveWriteState::default();
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
-        loop {
-            let read = local_reader
-                .read(&mut buffer)
-                .await
-                .context("read local Naive HTTP/2 payload")?;
-            if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+        let result = async {
+            loop {
+                let read = upload_gate
+                    .gated(async {
+                        local_reader
+                            .read(&mut buffer)
+                            .await
+                            .context("read local Naive HTTP/2 payload")
+                    })
+                    .await?;
+                if read == 0 {
+                    break;
+                }
+                session.record_upload(read).await?;
+                let mut guard = NaiveCountedGuard::new(Some(session.clone()), read, true);
+                let (delivered, written) = send_naive_h2_data_counted(
+                    &mut send,
+                    &mut state,
+                    &buffer[..read],
+                    guard.progress(),
+                )
+                .await;
+                guard.disarm();
+                if let Err(error) = written {
+                    session.unrecord_upload(read - delivered.min(read));
+                    return Err(error);
+                }
             }
-            session.record_upload(read).await?;
-            send_naive_h2_data(&mut send, &mut state, &buffer[..read]).await?;
+            Ok::<(), anyhow::Error>(())
         }
+        .await;
+        // END_STREAM half-closes the request; response drains.
+        let _ = send.send_data(Bytes::new(), true);
+        download_gate.mark_done();
+        result
     };
     let download = async {
         let mut state = NaiveReadState::default();
@@ -2178,27 +2838,28 @@ async fn relay_naive_http2_tcp(
         let mut flow = recv.flow_control().clone();
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
-            let read =
-                read_naive_h2_data(&mut recv, &mut flow, &mut pending, &mut state, &mut buffer)
-                    .await?;
+            let read = download_gate
+                .gated(read_naive_h2_data(
+                    &mut recv,
+                    &mut flow,
+                    &mut pending,
+                    &mut state,
+                    &mut buffer,
+                ))
+                .await?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
             session.record_download(read).await?;
-            local_writer
-                .write_all(&buffer[..read])
+            crate::relay::write_counted(&mut local_writer, &buffer[..read], &session, false)
                 .await
                 .context("write local Naive HTTP/2 payload")?;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(5), local_writer.shutdown()).await;
+        upload_gate.mark_done();
+        Ok::<(), anyhow::Error>(())
     };
-    let result = tokio::select! {
-        _ = session.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
-        result = upload => result,
-        result = download => result,
-    };
-    let _ = send.send_data(Bytes::new(), true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), local_writer.shutdown()).await;
-    result
+    drive_naive_relay(upload, download, &session).await
 }
 
 async fn relay_naive_http3_tcp(
@@ -2208,47 +2869,71 @@ async fn relay_naive_http3_tcp(
     session: CoreSession,
 ) -> Result<()> {
     let (mut local_reader, mut local_writer) = local.into_split();
+    let (upload_gate, download_gate) = crate::relay::DrainGate::pair();
     let upload = async {
         let mut state = NaiveWriteState::default();
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
-        loop {
-            let read = local_reader
-                .read(&mut buffer)
-                .await
-                .context("read local Naive HTTP/3 payload")?;
-            if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+        let result = async {
+            loop {
+                let read = upload_gate
+                    .gated(async {
+                        local_reader
+                            .read(&mut buffer)
+                            .await
+                            .context("read local Naive HTTP/3 payload")
+                    })
+                    .await?;
+                if read == 0 {
+                    break;
+                }
+                session.record_upload(read).await?;
+                let mut guard = NaiveCountedGuard::new(Some(session.clone()), read, true);
+                let (delivered, written) = send_naive_h3_data_counted(
+                    &mut send,
+                    &mut state,
+                    &buffer[..read],
+                    guard.progress(),
+                )
+                .await;
+                guard.disarm();
+                if let Err(error) = written {
+                    session.unrecord_upload(read - delivered.min(read));
+                    return Err(error);
+                }
             }
-            session.record_upload(read).await?;
-            send_naive_h3_data(&mut send, &mut state, &buffer[..read]).await?;
+            Ok::<(), anyhow::Error>(())
         }
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), send.finish()).await;
+        download_gate.mark_done();
+        result
     };
     let download = async {
         let mut state = NaiveReadState::default();
         let mut pending = Vec::new();
         let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
         loop {
-            let read = read_naive_h3_data(&mut recv, &mut pending, &mut state, &mut buffer).await?;
+            let read = download_gate
+                .gated(read_naive_h3_data(
+                    &mut recv,
+                    &mut pending,
+                    &mut state,
+                    &mut buffer,
+                ))
+                .await?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
             session.record_download(read).await?;
-            local_writer
-                .write_all(&buffer[..read])
+            crate::relay::write_counted(&mut local_writer, &buffer[..read], &session, false)
                 .await
                 .context("write local Naive HTTP/3 payload")?;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(5), local_writer.shutdown()).await;
+        upload_gate.mark_done();
+        Ok::<(), anyhow::Error>(())
     };
-    let result = tokio::select! {
-        _ = session.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
-        result = upload => result,
-        result = download => result,
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        let _ = tokio::join!(send.finish(), local_writer.shutdown());
-    })
-    .await;
-    result
+    drive_naive_relay(upload, download, &session).await
 }
 
 async fn handle_naive_udp_associate(
@@ -2256,25 +2941,44 @@ async fn handle_naive_udp_associate(
     config: NaiveClientConfig,
     session: CoreSession,
 ) -> Result<()> {
-    let bind_ip = match control.local_addr()?.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        ip => ip,
-    };
+    let bind_ip = crate::protocol::associate_bind_ip(control.local_addr()?.ip());
     let udp = Arc::new(
         UdpSocket::bind(SocketAddr::new(bind_ip, 0))
             .await
             .with_context(|| format!("bind Naive SOCKS UDP associate socket on {bind_ip}:0"))?,
     );
+    // Open the tunnel before reporting success: previously the
+    // SOCKS client was told the association was ready even when
+    // the tunnel then failed to open, and its packets vanished.
+    let expected_ip = control.peer_addr().map(|peer| peer.ip()).ok();
+    let tunnel = match open_naive_tunnel(&config, &uot::magic_target()).await {
+        Ok(tunnel) => tunnel,
+        Err(error) => {
+            let _ =
+                socks::write_reply(&mut control, socks::reply_code_for_proxy_error(&error)).await;
+            return Err(error);
+        }
+    };
     socks::write_reply_with_bind(&mut control, 0x00, udp.local_addr()?).await?;
-    let tunnel = open_naive_tunnel(&config, &uot::magic_target()).await?;
     match tunnel {
         NaiveTunnel::Http1 {
             stream,
             pending,
             padding_enabled,
-        } => handle_naive_udp_h1(control, udp, stream, pending, padding_enabled, session).await,
+        } => {
+            handle_naive_udp_h1(
+                control,
+                udp,
+                stream,
+                pending,
+                padding_enabled,
+                session,
+                expected_ip,
+            )
+            .await
+        }
         NaiveTunnel::Http2 { send, recv, driver } => {
-            let result = handle_naive_udp_h2(control, udp, send, recv, session).await;
+            let result = handle_naive_udp_h2(control, udp, send, recv, session, expected_ip).await;
             drop(driver);
             result
         }
@@ -2287,7 +2991,7 @@ async fn handle_naive_udp_associate(
             sender: _sender,
         } => {
             let _endpoint = endpoint;
-            let result = handle_naive_udp_h3(control, udp, send, recv, session).await;
+            let result = handle_naive_udp_h3(control, udp, send, recv, session, expected_ip).await;
             connection.close(quinn::VarInt::from_u32(0), b"client closed");
             drop(driver);
             result
@@ -2302,6 +3006,7 @@ async fn handle_naive_udp_h1(
     pending: Vec<u8>,
     padding_enabled: bool,
     session: CoreSession,
+    expected_ip: Option<IpAddr>,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (_, mut write_state) = naive_states(padding_enabled);
@@ -2323,11 +3028,37 @@ async fn handle_naive_udp_h1(
                     .recv_from(&mut buffer)
                     .await
                     .context("receive Naive SOCKS UDP packet")?;
+                // Only the control connection's IP may use the
+                // association, and a malformed packet is dropped
+                // rather than killing it (or hijacking the reply
+                // peer) — same rules as TUIC/Hy2.
+                if !crate::protocol::udp_peer_allowed(expected_ip, next_peer.ip()) {
+                    continue;
+                }
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&buffer[..read]) else {
+                    continue;
+                };
                 *peer.lock().await = Some(next_peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                let Ok(packet) = uot::encode_associate_packet(&target, payload) else {
+                    continue;
+                };
                 session.record_upload(payload.len()).await?;
-                let packet = uot::encode_associate_packet(&target, payload)?;
-                write_naive_h1_data(&mut writer, &mut write_state, &packet).await?;
+                let mut guard = NaiveCountedGuard::new(Some(session.clone()), payload.len(), true);
+                let (delivered, written) = write_naive_h1_data_counted(
+                    &mut writer,
+                    &mut write_state,
+                    &packet,
+                    guard.progress(),
+                )
+                .await;
+                guard.disarm();
+                if let Err(error) = written {
+                    let delivered_payload = delivered
+                        .saturating_sub(packet.len() - payload.len())
+                        .min(payload.len());
+                    session.unrecord_upload(payload.len() - delivered_payload);
+                    return Err(error);
+                }
             }
         }
     };
@@ -2336,7 +3067,7 @@ async fn handle_naive_udp_h1(
         let peer = peer.clone();
         async move {
             let mut naive_pending = pending;
-            let mut raw_pending = Vec::new();
+            let mut raw_pending = BytesMut::new();
             let (mut read_state, _) = naive_states(padding_enabled);
             loop {
                 let packet = read_next_uot_packet_h1(
@@ -2349,13 +3080,19 @@ async fn handle_naive_udp_h1(
                 let Some(packet) = packet? else {
                     return Ok::<(), anyhow::Error>(());
                 };
-                let (source, payload) = uot::decode_associate_packet(&packet)?;
+                let Ok((source, payload)) = uot::decode_associate_packet(&packet) else {
+                    continue;
+                };
+                let Ok(response) = uot::encode_socks_udp_packet(&source, payload) else {
+                    continue;
+                };
+                let Some(peer) = *peer.lock().await else {
+                    continue;
+                };
                 session.record_download(payload.len()).await?;
-                let response = uot::encode_socks_udp_packet(&source, payload)?;
-                let peer = (*peer.lock().await).context("Naive SOCKS UDP peer is not known yet")?;
-                udp.send_to(&response, peer)
-                    .await
-                    .with_context(|| format!("send Naive SOCKS UDP response to {peer}"))?;
+                if udp.send_to(&response, peer).await.is_err() {
+                    session.unrecord_download(payload.len());
+                }
             }
         }
     };
@@ -2373,6 +3110,7 @@ async fn handle_naive_udp_h2(
     mut send: h2::SendStream<Bytes>,
     mut recv: h2::RecvStream,
     session: CoreSession,
+    expected_ip: Option<IpAddr>,
 ) -> Result<()> {
     let mut write_state = NaiveWriteState::default();
     send_naive_h2_data(
@@ -2393,11 +3131,37 @@ async fn handle_naive_udp_h2(
                     .recv_from(&mut buffer)
                     .await
                     .context("receive Naive HTTP/2 SOCKS UDP packet")?;
+                // Only the control connection's IP may use the
+                // association, and a malformed packet is dropped
+                // rather than killing it (or hijacking the reply
+                // peer) — same rules as TUIC/Hy2.
+                if !crate::protocol::udp_peer_allowed(expected_ip, next_peer.ip()) {
+                    continue;
+                }
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&buffer[..read]) else {
+                    continue;
+                };
                 *peer.lock().await = Some(next_peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                let Ok(packet) = uot::encode_associate_packet(&target, payload) else {
+                    continue;
+                };
                 session.record_upload(payload.len()).await?;
-                let packet = uot::encode_associate_packet(&target, payload)?;
-                send_naive_h2_data(&mut send, &mut write_state, &packet).await?;
+                let mut guard = NaiveCountedGuard::new(Some(session.clone()), payload.len(), true);
+                let (delivered, written) = send_naive_h2_data_counted(
+                    &mut send,
+                    &mut write_state,
+                    &packet,
+                    guard.progress(),
+                )
+                .await;
+                guard.disarm();
+                if let Err(error) = written {
+                    let delivered_payload = delivered
+                        .saturating_sub(packet.len() - payload.len())
+                        .min(payload.len());
+                    session.unrecord_upload(payload.len() - delivered_payload);
+                    return Err(error);
+                }
             }
         }
     };
@@ -2406,7 +3170,7 @@ async fn handle_naive_udp_h2(
         let peer = peer.clone();
         async move {
             let mut naive_pending = Vec::new();
-            let mut raw_pending = Vec::new();
+            let mut raw_pending = BytesMut::new();
             let mut read_state = NaiveReadState::default();
             let mut flow = recv.flow_control().clone();
             loop {
@@ -2421,14 +3185,19 @@ async fn handle_naive_udp_h2(
                 let Some(packet) = packet? else {
                     return Ok::<(), anyhow::Error>(());
                 };
-                let (source, payload) = uot::decode_associate_packet(&packet)?;
+                let Ok((source, payload)) = uot::decode_associate_packet(&packet) else {
+                    continue;
+                };
+                let Ok(response) = uot::encode_socks_udp_packet(&source, payload) else {
+                    continue;
+                };
+                let Some(peer) = *peer.lock().await else {
+                    continue;
+                };
                 session.record_download(payload.len()).await?;
-                let response = uot::encode_socks_udp_packet(&source, payload)?;
-                let peer =
-                    (*peer.lock().await).context("Naive HTTP/2 SOCKS UDP peer is not known yet")?;
-                udp.send_to(&response, peer)
-                    .await
-                    .with_context(|| format!("send Naive HTTP/2 SOCKS UDP response to {peer}"))?;
+                if udp.send_to(&response, peer).await.is_err() {
+                    session.unrecord_download(payload.len());
+                }
             }
         }
     };
@@ -2446,6 +3215,7 @@ async fn handle_naive_udp_h3(
     mut send: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     mut recv: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     session: CoreSession,
+    expected_ip: Option<IpAddr>,
 ) -> Result<()> {
     let mut write_state = NaiveWriteState::default();
     send_naive_h3_data(
@@ -2466,11 +3236,37 @@ async fn handle_naive_udp_h3(
                     .recv_from(&mut buffer)
                     .await
                     .context("receive Naive HTTP/3 SOCKS UDP packet")?;
+                // Only the control connection's IP may use the
+                // association, and a malformed packet is dropped
+                // rather than killing it (or hijacking the reply
+                // peer) — same rules as TUIC/Hy2.
+                if !crate::protocol::udp_peer_allowed(expected_ip, next_peer.ip()) {
+                    continue;
+                }
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&buffer[..read]) else {
+                    continue;
+                };
                 *peer.lock().await = Some(next_peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                let Ok(packet) = uot::encode_associate_packet(&target, payload) else {
+                    continue;
+                };
                 session.record_upload(payload.len()).await?;
-                let packet = uot::encode_associate_packet(&target, payload)?;
-                send_naive_h3_data(&mut send, &mut write_state, &packet).await?;
+                let mut guard = NaiveCountedGuard::new(Some(session.clone()), payload.len(), true);
+                let (delivered, written) = send_naive_h3_data_counted(
+                    &mut send,
+                    &mut write_state,
+                    &packet,
+                    guard.progress(),
+                )
+                .await;
+                guard.disarm();
+                if let Err(error) = written {
+                    let delivered_payload = delivered
+                        .saturating_sub(packet.len() - payload.len())
+                        .min(payload.len());
+                    session.unrecord_upload(payload.len() - delivered_payload);
+                    return Err(error);
+                }
             }
         }
     };
@@ -2479,7 +3275,7 @@ async fn handle_naive_udp_h3(
         let peer = peer.clone();
         async move {
             let mut naive_pending = Vec::new();
-            let mut raw_pending = Vec::new();
+            let mut raw_pending = BytesMut::new();
             let mut read_state = NaiveReadState::default();
             loop {
                 let packet = read_next_uot_packet_h3(
@@ -2492,14 +3288,19 @@ async fn handle_naive_udp_h3(
                 let Some(packet) = packet? else {
                     return Ok::<(), anyhow::Error>(());
                 };
-                let (source, payload) = uot::decode_associate_packet(&packet)?;
+                let Ok((source, payload)) = uot::decode_associate_packet(&packet) else {
+                    continue;
+                };
+                let Ok(response) = uot::encode_socks_udp_packet(&source, payload) else {
+                    continue;
+                };
+                let Some(peer) = *peer.lock().await else {
+                    continue;
+                };
                 session.record_download(payload.len()).await?;
-                let response = uot::encode_socks_udp_packet(&source, payload)?;
-                let peer =
-                    (*peer.lock().await).context("Naive HTTP/3 SOCKS UDP peer is not known yet")?;
-                udp.send_to(&response, peer)
-                    .await
-                    .with_context(|| format!("send Naive HTTP/3 SOCKS UDP response to {peer}"))?;
+                if udp.send_to(&response, peer).await.is_err() {
+                    session.unrecord_download(payload.len());
+                }
             }
         }
     };
@@ -2533,13 +3334,59 @@ async fn write_naive_h1_data<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    for chunk in encode_naive_chunks(state, data)? {
-        writer
-            .write_all(&chunk)
-            .await
-            .context("write Naive padded data")?;
+    write_naive_h1_data_counted(writer, state, data, &AtomicUsize::new(0))
+        .await
+        .1
+}
+
+/// Counted variants report how many bytes of `data` reached the
+/// writer before any failure, so billing refunds exactly the
+/// undelivered remainder instead of the whole chunk (a partial
+/// write previously refunded payload already delivered). For
+/// padded chunks only the payload span counts; the 3-byte
+/// header and trailing padding are not data. A flush failure
+/// after every chunk was written reports full delivery (relay
+/// flush semantics: that split is unmeasurable).
+async fn write_naive_h1_data_counted<W>(
+    writer: &mut W,
+    state: &mut NaiveWriteState,
+    data: &[u8],
+    progress: &AtomicUsize,
+) -> (usize, Result<()>)
+where
+    W: AsyncWrite + Unpin,
+{
+    let chunks = match encode_naive_chunks_meta(state, data) {
+        Ok(chunks) => chunks,
+        Err(error) => return (0, Err(error)),
+    };
+    let mut delivered = 0usize;
+    for (chunk, header, payload_len) in chunks {
+        let mut written = 0usize;
+        while written < chunk.len() {
+            match writer.write(&chunk[written..]).await {
+                Ok(0) => {
+                    return (
+                        delivered,
+                        Err(anyhow::anyhow!("write Naive padded data returned zero")),
+                    );
+                }
+                Ok(n) => {
+                    written += n.min(chunk.len() - written);
+                }
+                Err(error) => {
+                    delivered += written.saturating_sub(header).min(payload_len);
+                    return (delivered, Err(error).context("write Naive padded data"));
+                }
+            }
+        }
+        delivered += payload_len;
+        progress.store(delivered, std::sync::atomic::Ordering::Relaxed);
     }
-    writer.flush().await.context("flush Naive padded data")
+    match writer.flush().await {
+        Ok(()) => (delivered, Ok(())),
+        Err(error) => (delivered, Err(error).context("flush Naive padded data")),
+    }
 }
 
 async fn send_naive_h2_data(
@@ -2547,11 +3394,69 @@ async fn send_naive_h2_data(
     state: &mut NaiveWriteState,
     data: &[u8],
 ) -> Result<()> {
-    for chunk in encode_naive_chunks(state, data)? {
-        send.send_data(Bytes::from(chunk), false)
-            .context("send Naive HTTP/2 padded data")?;
+    send_naive_h2_data_counted(send, state, data, &AtomicUsize::new(0))
+        .await
+        .1
+}
+
+async fn send_naive_h2_data_counted(
+    send: &mut h2::SendStream<Bytes>,
+    state: &mut NaiveWriteState,
+    data: &[u8],
+    progress: &AtomicUsize,
+) -> (usize, Result<()>) {
+    // Reserve capacity and wait for the peer's flow-control
+    // window before queueing each piece: send_data alone queues
+    // unboundedly inside h2, so a peer that never grants window
+    // (or never reads) turned the relay into an unbounded
+    // buffer. Chunking to granted capacity is invisible on the
+    // wire (DATA frame boundaries carry no Naive semantics).
+    let chunks = match encode_naive_chunks_meta(state, data) {
+        Ok(chunks) => chunks,
+        Err(error) => return (0, Err(error)),
+    };
+    let mut delivered = 0usize;
+    for (chunk, header, payload_len) in chunks {
+        let mut offset = 0usize;
+        while offset < chunk.len() {
+            send.reserve_capacity(chunk.len() - offset);
+            let capacity = match poll_fn(|cx| send.poll_capacity(cx)).await {
+                Some(Ok(capacity)) => capacity,
+                Some(Err(error)) => {
+                    delivered += offset.saturating_sub(header).min(payload_len);
+                    return (
+                        delivered,
+                        Err(error).context("reserve Naive HTTP/2 send capacity"),
+                    );
+                }
+                None => {
+                    delivered += offset.saturating_sub(header).min(payload_len);
+                    return (
+                        delivered,
+                        Err(anyhow::anyhow!("Naive HTTP/2 stream closed while sending")),
+                    );
+                }
+            };
+            if capacity == 0 {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let take = capacity.min(chunk.len() - offset);
+            if let Err(error) =
+                send.send_data(Bytes::copy_from_slice(&chunk[offset..offset + take]), false)
+            {
+                delivered += offset.saturating_sub(header).min(payload_len);
+                return (
+                    delivered,
+                    Err(error).context("send Naive HTTP/2 padded data"),
+                );
+            }
+            offset += take;
+        }
+        delivered += payload_len;
+        progress.store(delivered, std::sync::atomic::Ordering::Relaxed);
     }
-    Ok(())
+    (delivered, Ok(()))
 }
 
 async fn send_naive_h3_data(
@@ -2559,12 +3464,33 @@ async fn send_naive_h3_data(
     state: &mut NaiveWriteState,
     data: &[u8],
 ) -> Result<()> {
-    for chunk in encode_naive_chunks(state, data)? {
-        send.send_data(Bytes::from(chunk))
-            .await
-            .context("send Naive HTTP/3 padded data")?;
+    send_naive_h3_data_counted(send, state, data, &AtomicUsize::new(0))
+        .await
+        .1
+}
+
+async fn send_naive_h3_data_counted(
+    send: &mut h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    state: &mut NaiveWriteState,
+    data: &[u8],
+    progress: &AtomicUsize,
+) -> (usize, Result<()>) {
+    let chunks = match encode_naive_chunks_meta(state, data) {
+        Ok(chunks) => chunks,
+        Err(error) => return (0, Err(error)),
+    };
+    let mut delivered = 0usize;
+    for (chunk, _header, payload_len) in chunks {
+        if let Err(error) = send.send_data(Bytes::from(chunk)).await {
+            return (
+                delivered,
+                Err(error).context("send Naive HTTP/3 padded data"),
+            );
+        }
+        delivered += payload_len;
+        progress.store(delivered, std::sync::atomic::Ordering::Relaxed);
     }
-    Ok(())
+    (delivered, Ok(()))
 }
 
 async fn send_naive_h3_server_data<S>(
@@ -2575,15 +3501,44 @@ async fn send_naive_h3_server_data<S>(
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    for chunk in encode_naive_chunks(state, data)? {
-        send.send_data(Bytes::from(chunk))
-            .await
-            .context("send Naive HTTP/3 server padded data")?;
-    }
-    Ok(())
+    send_naive_h3_server_data_counted(send, state, data, &AtomicUsize::new(0))
+        .await
+        .1
 }
 
-fn encode_naive_chunks(state: &mut NaiveWriteState, data: &[u8]) -> Result<Vec<Vec<u8>>> {
+async fn send_naive_h3_server_data_counted<S>(
+    send: &mut h3::server::RequestStream<S, Bytes>,
+    state: &mut NaiveWriteState,
+    data: &[u8],
+    progress: &AtomicUsize,
+) -> (usize, Result<()>)
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    let chunks = match encode_naive_chunks_meta(state, data) {
+        Ok(chunks) => chunks,
+        Err(error) => return (0, Err(error)),
+    };
+    let mut delivered = 0usize;
+    for (chunk, _header, payload_len) in chunks {
+        if let Err(error) = send.send_data(Bytes::from(chunk)).await {
+            return (
+                delivered,
+                Err(error).context("send Naive HTTP/3 server padded data"),
+            );
+        }
+        delivered += payload_len;
+        progress.store(delivered, std::sync::atomic::Ordering::Relaxed);
+    }
+    (delivered, Ok(()))
+}
+
+/// Encoded chunks with (header_len, payload_len) so counted
+/// senders can map wire bytes back to delivered data bytes.
+fn encode_naive_chunks_meta(
+    state: &mut NaiveWriteState,
+    data: &[u8],
+) -> Result<Vec<(Vec<u8>, usize, usize)>> {
     let mut chunks = Vec::new();
     for chunk in data.chunks(NAIVE_MAX_CHUNK) {
         if state.write_padding < NAIVE_PADDING_COUNT {
@@ -2594,9 +3549,9 @@ fn encode_naive_chunks(state: &mut NaiveWriteState, data: &[u8]) -> Result<Vec<V
             encoded.extend_from_slice(chunk);
             encoded.resize(encoded.len() + padding_size, 0);
             state.write_padding += 1;
-            chunks.push(encoded);
+            chunks.push((encoded, 3, chunk.len()));
         } else {
-            chunks.push(chunk.to_vec());
+            chunks.push((chunk.to_vec(), 0, chunk.len()));
         }
     }
     Ok(chunks)
@@ -2611,28 +3566,44 @@ async fn read_naive_h1_data<R>(
 where
     R: AsyncRead + Unpin,
 {
-    if state.read_remaining > 0 {
-        let take = state.read_remaining.min(buffer.len());
-        let read = read_raw_h1_some(reader, pending, &mut buffer[..take]).await?;
-        state.read_remaining -= read;
-        return Ok(read);
+    // A zero-length padded chunk is legal padding, not EOF:
+    // skip it (and its padding) and read the next chunk
+    // instead of reporting end-of-stream.
+    loop {
+        if state.read_remaining > 0 {
+            let take = state.read_remaining.min(buffer.len());
+            let read = read_raw_h1_some(reader, pending, &mut buffer[..take]).await?;
+            ensure!(
+                read > 0,
+                "Naive stream closed mid-chunk (truncated padded data)"
+            );
+            state.read_remaining -= read;
+            return Ok(read);
+        }
+        if state.padding_remaining > 0 {
+            read_raw_h1_exact(reader, pending, state.padding_remaining).await?;
+            state.padding_remaining = 0;
+        }
+        if state.read_padding < NAIVE_PADDING_COUNT {
+            let header = read_raw_h1_exact(reader, pending, 3).await?;
+            let data_size = u16::from_be_bytes([header[0], header[1]]) as usize;
+            let padding_size = header[2] as usize;
+            state.read_padding += 1;
+            state.padding_remaining = padding_size;
+            if data_size == 0 {
+                continue;
+            }
+            let take = data_size.min(buffer.len());
+            let read = read_raw_h1_some(reader, pending, &mut buffer[..take]).await?;
+            ensure!(
+                read > 0,
+                "Naive stream closed mid-chunk (truncated padded data)"
+            );
+            state.read_remaining = data_size - read;
+            return Ok(read);
+        }
+        return read_raw_h1_some(reader, pending, buffer).await;
     }
-    if state.padding_remaining > 0 {
-        read_raw_h1_exact(reader, pending, state.padding_remaining).await?;
-        state.padding_remaining = 0;
-    }
-    if state.read_padding < NAIVE_PADDING_COUNT {
-        let header = read_raw_h1_exact(reader, pending, 3).await?;
-        let data_size = u16::from_be_bytes([header[0], header[1]]) as usize;
-        let padding_size = header[2] as usize;
-        let take = data_size.min(buffer.len());
-        let read = read_raw_h1_some(reader, pending, &mut buffer[..take]).await?;
-        state.read_padding += 1;
-        state.read_remaining = data_size - read;
-        state.padding_remaining = padding_size;
-        return Ok(read);
-    }
-    read_raw_h1_some(reader, pending, buffer).await
 }
 
 async fn read_raw_h1_some<R>(
@@ -2683,28 +3654,44 @@ async fn read_naive_h2_data(
     state: &mut NaiveReadState,
     buffer: &mut [u8],
 ) -> Result<usize> {
-    if state.read_remaining > 0 {
-        let take = state.read_remaining.min(buffer.len());
-        let read = read_raw_h2_some(recv, flow, pending, &mut buffer[..take]).await?;
-        state.read_remaining -= read;
-        return Ok(read);
+    // A zero-length padded chunk is legal padding, not EOF:
+    // skip it (and its padding) and read the next chunk
+    // instead of reporting end-of-stream.
+    loop {
+        if state.read_remaining > 0 {
+            let take = state.read_remaining.min(buffer.len());
+            let read = read_raw_h2_some(recv, flow, pending, &mut buffer[..take]).await?;
+            ensure!(
+                read > 0,
+                "Naive stream closed mid-chunk (truncated padded data)"
+            );
+            state.read_remaining -= read;
+            return Ok(read);
+        }
+        if state.padding_remaining > 0 {
+            read_raw_h2_exact(recv, flow, pending, state.padding_remaining).await?;
+            state.padding_remaining = 0;
+        }
+        if state.read_padding < NAIVE_PADDING_COUNT {
+            let header = read_raw_h2_exact(recv, flow, pending, 3).await?;
+            let data_size = u16::from_be_bytes([header[0], header[1]]) as usize;
+            let padding_size = header[2] as usize;
+            state.read_padding += 1;
+            state.padding_remaining = padding_size;
+            if data_size == 0 {
+                continue;
+            }
+            let take = data_size.min(buffer.len());
+            let read = read_raw_h2_some(recv, flow, pending, &mut buffer[..take]).await?;
+            ensure!(
+                read > 0,
+                "Naive stream closed mid-chunk (truncated padded data)"
+            );
+            state.read_remaining = data_size - read;
+            return Ok(read);
+        }
+        return read_raw_h2_some(recv, flow, pending, buffer).await;
     }
-    if state.padding_remaining > 0 {
-        read_raw_h2_exact(recv, flow, pending, state.padding_remaining).await?;
-        state.padding_remaining = 0;
-    }
-    if state.read_padding < NAIVE_PADDING_COUNT {
-        let header = read_raw_h2_exact(recv, flow, pending, 3).await?;
-        let data_size = u16::from_be_bytes([header[0], header[1]]) as usize;
-        let padding_size = header[2] as usize;
-        let take = data_size.min(buffer.len());
-        let read = read_raw_h2_some(recv, flow, pending, &mut buffer[..take]).await?;
-        state.read_padding += 1;
-        state.read_remaining = data_size - read;
-        state.padding_remaining = padding_size;
-        return Ok(read);
-    }
-    read_raw_h2_some(recv, flow, pending, buffer).await
 }
 
 async fn read_raw_h2_some(
@@ -2760,28 +3747,44 @@ async fn read_naive_h3_data(
     state: &mut NaiveReadState,
     buffer: &mut [u8],
 ) -> Result<usize> {
-    if state.read_remaining > 0 {
-        let take = state.read_remaining.min(buffer.len());
-        let read = read_raw_h3_some(recv, pending, &mut buffer[..take]).await?;
-        state.read_remaining -= read;
-        return Ok(read);
+    // A zero-length padded chunk is legal padding, not EOF:
+    // skip it (and its padding) and read the next chunk
+    // instead of reporting end-of-stream.
+    loop {
+        if state.read_remaining > 0 {
+            let take = state.read_remaining.min(buffer.len());
+            let read = read_raw_h3_some(recv, pending, &mut buffer[..take]).await?;
+            ensure!(
+                read > 0,
+                "Naive stream closed mid-chunk (truncated padded data)"
+            );
+            state.read_remaining -= read;
+            return Ok(read);
+        }
+        if state.padding_remaining > 0 {
+            read_raw_h3_exact(recv, pending, state.padding_remaining).await?;
+            state.padding_remaining = 0;
+        }
+        if state.read_padding < NAIVE_PADDING_COUNT {
+            let header = read_raw_h3_exact(recv, pending, 3).await?;
+            let data_size = u16::from_be_bytes([header[0], header[1]]) as usize;
+            let padding_size = header[2] as usize;
+            state.read_padding += 1;
+            state.padding_remaining = padding_size;
+            if data_size == 0 {
+                continue;
+            }
+            let take = data_size.min(buffer.len());
+            let read = read_raw_h3_some(recv, pending, &mut buffer[..take]).await?;
+            ensure!(
+                read > 0,
+                "Naive stream closed mid-chunk (truncated padded data)"
+            );
+            state.read_remaining = data_size - read;
+            return Ok(read);
+        }
+        return read_raw_h3_some(recv, pending, buffer).await;
     }
-    if state.padding_remaining > 0 {
-        read_raw_h3_exact(recv, pending, state.padding_remaining).await?;
-        state.padding_remaining = 0;
-    }
-    if state.read_padding < NAIVE_PADDING_COUNT {
-        let header = read_raw_h3_exact(recv, pending, 3).await?;
-        let data_size = u16::from_be_bytes([header[0], header[1]]) as usize;
-        let padding_size = header[2] as usize;
-        let take = data_size.min(buffer.len());
-        let read = read_raw_h3_some(recv, pending, &mut buffer[..take]).await?;
-        state.read_padding += 1;
-        state.read_remaining = data_size - read;
-        state.padding_remaining = padding_size;
-        return Ok(read);
-    }
-    read_raw_h3_some(recv, pending, buffer).await
 }
 
 async fn read_raw_h3_some(
@@ -2835,28 +3838,44 @@ async fn read_naive_h3_server_data<S>(
 where
     S: h3::quic::RecvStream,
 {
-    if state.read_remaining > 0 {
-        let take = state.read_remaining.min(buffer.len());
-        let read = read_raw_h3_server_some(recv, pending, &mut buffer[..take]).await?;
-        state.read_remaining -= read;
-        return Ok(read);
+    // A zero-length padded chunk is legal padding, not EOF:
+    // skip it (and its padding) and read the next chunk
+    // instead of reporting end-of-stream.
+    loop {
+        if state.read_remaining > 0 {
+            let take = state.read_remaining.min(buffer.len());
+            let read = read_raw_h3_server_some(recv, pending, &mut buffer[..take]).await?;
+            ensure!(
+                read > 0,
+                "Naive stream closed mid-chunk (truncated padded data)"
+            );
+            state.read_remaining -= read;
+            return Ok(read);
+        }
+        if state.padding_remaining > 0 {
+            read_raw_h3_server_exact(recv, pending, state.padding_remaining).await?;
+            state.padding_remaining = 0;
+        }
+        if state.read_padding < NAIVE_PADDING_COUNT {
+            let header = read_raw_h3_server_exact(recv, pending, 3).await?;
+            let data_size = u16::from_be_bytes([header[0], header[1]]) as usize;
+            let padding_size = header[2] as usize;
+            state.read_padding += 1;
+            state.padding_remaining = padding_size;
+            if data_size == 0 {
+                continue;
+            }
+            let take = data_size.min(buffer.len());
+            let read = read_raw_h3_server_some(recv, pending, &mut buffer[..take]).await?;
+            ensure!(
+                read > 0,
+                "Naive stream closed mid-chunk (truncated padded data)"
+            );
+            state.read_remaining = data_size - read;
+            return Ok(read);
+        }
+        return read_raw_h3_server_some(recv, pending, buffer).await;
     }
-    if state.padding_remaining > 0 {
-        read_raw_h3_server_exact(recv, pending, state.padding_remaining).await?;
-        state.padding_remaining = 0;
-    }
-    if state.read_padding < NAIVE_PADDING_COUNT {
-        let header = read_raw_h3_server_exact(recv, pending, 3).await?;
-        let data_size = u16::from_be_bytes([header[0], header[1]]) as usize;
-        let padding_size = header[2] as usize;
-        let take = data_size.min(buffer.len());
-        let read = read_raw_h3_server_some(recv, pending, &mut buffer[..take]).await?;
-        state.read_padding += 1;
-        state.read_remaining = data_size - read;
-        state.padding_remaining = padding_size;
-        return Ok(read);
-    }
-    read_raw_h3_server_some(recv, pending, buffer).await
 }
 
 async fn read_raw_h3_server_some<S>(
@@ -2918,7 +3937,7 @@ async fn read_next_uot_packet_h1<R>(
     reader: &mut R,
     naive_pending: &mut Vec<u8>,
     read_state: &mut NaiveReadState,
-    raw_pending: &mut Vec<u8>,
+    raw_pending: &mut BytesMut,
 ) -> Result<Option<Vec<u8>>>
 where
     R: AsyncRead + Unpin,
@@ -2945,7 +3964,7 @@ async fn read_next_uot_packet_h2(
     flow: &mut h2::FlowControl,
     naive_pending: &mut Vec<u8>,
     read_state: &mut NaiveReadState,
-    raw_pending: &mut Vec<u8>,
+    raw_pending: &mut BytesMut,
 ) -> Result<Option<Vec<u8>>> {
     let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
@@ -2968,7 +3987,7 @@ async fn read_next_uot_packet_h3(
     recv: &mut h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     naive_pending: &mut Vec<u8>,
     read_state: &mut NaiveReadState,
-    raw_pending: &mut Vec<u8>,
+    raw_pending: &mut BytesMut,
 ) -> Result<Option<Vec<u8>>> {
     let mut buffer = crate::relay::RelayBuffer::acquire_sized(16 * 1024);
     loop {
@@ -2987,15 +4006,24 @@ async fn read_next_uot_packet_h3(
     }
 }
 
-fn take_next_uot_packet(pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+fn take_next_uot_packet(pending: &mut BytesMut) -> Result<Option<Vec<u8>>> {
     let Some(length) = uot_packet_len(pending)? else {
+        ensure!(
+            pending.len() <= uot::MAX_STREAM_PENDING,
+            "Naive UOT pending buffer exceeds limit"
+        );
         return Ok(None);
     };
     if pending.len() < length {
+        ensure!(
+            pending.len() <= uot::MAX_STREAM_PENDING,
+            "Naive UOT pending buffer exceeds limit"
+        );
         return Ok(None);
     }
     let packet = pending[..length].to_vec();
-    pending.drain(..length);
+    let _ = pending.split_to(length);
+    uot::reclaim_pending_capacity(pending);
     Ok(Some(packet))
 }
 
@@ -3091,15 +4119,14 @@ fn random_byte() -> Result<u8> {
 fn base64_standard(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, rest) = input.as_chunks::<3>();
+    for chunk in chunks {
         let value = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | chunk[2] as u32;
         output.push(TABLE[((value >> 18) & 0x3f) as usize] as char);
         output.push(TABLE[((value >> 12) & 0x3f) as usize] as char);
         output.push(TABLE[((value >> 6) & 0x3f) as usize] as char);
         output.push(TABLE[(value & 0x3f) as usize] as char);
     }
-    let rest = chunks.remainder();
     if rest.len() == 1 {
         let value = (rest[0] as u32) << 16;
         output.push(TABLE[((value >> 18) & 0x3f) as usize] as char);

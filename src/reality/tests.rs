@@ -217,11 +217,12 @@ fn build_test_client_hello(
     body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
     body.extend_from_slice(&extensions);
 
-    let mut handshake = Vec::new();
-    handshake.push(TLS_HANDSHAKE_TYPE_CLIENT_HELLO);
-    handshake.push(((body.len() >> 16) & 0xff) as u8);
-    handshake.push(((body.len() >> 8) & 0xff) as u8);
-    handshake.push((body.len() & 0xff) as u8);
+    let mut handshake = vec![
+        TLS_HANDSHAKE_TYPE_CLIENT_HELLO,
+        ((body.len() >> 16) & 0xff) as u8,
+        ((body.len() >> 8) & 0xff) as u8,
+        (body.len() & 0xff) as u8,
+    ];
     handshake.extend_from_slice(&body);
 
     let server_public = PublicKey::from(&StaticSecret::from(config.private_key));
@@ -388,5 +389,84 @@ fn default_client_hello_presents_version_1_8_0() -> Result<()> {
         build_reality_client_hello(&client, "reality.example.com", UtlsFingerprint::Chrome)?;
     let authenticated = authenticate_client_hello(&hello.raw, &server)?;
     assert_eq!(authenticated.client_version, [1, 8, 0, 0]);
+    Ok(())
+}
+
+#[test]
+fn low_order_peer_public_key_is_rejected() {
+    // All-zero X25519 public key forces an all-zero shared
+    // secret; authentication must fail (and fall back) instead
+    // of deriving a publicly known auth key.
+    assert!(derive_shared_key([7u8; 32], &[0u8; 32]).is_err());
+    let peer = PublicKey::from(&StaticSecret::from([9u8; 32]));
+    assert!(derive_shared_key([7u8; 32], peer.as_bytes()).is_ok());
+}
+
+#[test]
+fn client_hello_prefix_rejects_oversized_declared_length() {
+    // Handshake header declaring ~1 MiB: rejected from the
+    // header alone, without buffering the whole hello.
+    let record = [22u8, 3, 1, 0, 8, 1, 0x10, 0x00, 0x01, 0, 0, 0, 0];
+    assert!(parse_client_hello_prefix(&record).is_err());
+}
+
+#[test]
+fn duplicate_extension_and_key_share_group_are_rejected() -> Result<()> {
+    fn ext(kind: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = kind.to_be_bytes().to_vec();
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+    let sni_data = {
+        let name = b"example.com";
+        let mut data = ((name.len() + 3) as u16).to_be_bytes().to_vec();
+        data.push(0);
+        data.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        data.extend_from_slice(name);
+        data
+    };
+    let key_share_data = {
+        let mut entry = 0x001du16.to_be_bytes().to_vec();
+        entry.extend_from_slice(&32u16.to_be_bytes());
+        entry.extend_from_slice(&[3u8; 32]);
+        let mut data = (entry.len() as u16).to_be_bytes().to_vec();
+        data.extend_from_slice(&entry);
+        data
+    };
+    let build = |extensions: Vec<u8>| -> Vec<u8> {
+        let mut body = vec![3u8, 3];
+        body.extend_from_slice(&[1u8; 32]);
+        body.push(32);
+        body.extend_from_slice(&[2u8; 32]);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+        let mut raw = vec![1u8];
+        let len = body.len();
+        raw.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        raw.extend_from_slice(&body);
+        raw
+    };
+    let mut extensions = ext(0, &sni_data);
+    extensions.extend(ext(43, &[2, 3, 4]));
+    extensions.extend(ext(51, &key_share_data));
+    assert!(parse_client_hello(&build(extensions.clone())).is_ok());
+    // Second SNI extension: auth and rustls could disagree.
+    let mut duplicated = extensions;
+    duplicated.extend(ext(0, &sni_data));
+    assert!(parse_client_hello(&build(duplicated)).is_err());
+    // Duplicate X25519 group inside one key_share.
+    let mut entry = 0x001du16.to_be_bytes().to_vec();
+    entry.extend_from_slice(&32u16.to_be_bytes());
+    entry.extend_from_slice(&[3u8; 32]);
+    let mut list = entry.clone();
+    list.extend_from_slice(&entry);
+    let mut share = (list.len() as u16).to_be_bytes().to_vec();
+    share.extend_from_slice(&list);
+    assert!(parse_peer_public_key(&share).is_err());
     Ok(())
 }

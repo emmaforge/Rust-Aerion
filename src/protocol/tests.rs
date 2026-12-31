@@ -200,3 +200,41 @@ fn domain_target_validation_policy() {
     let name = target_name(&ProxyTarget::Domain("a.com\r\nfake log".into(), 443));
     assert!(!name.contains('\r') && !name.contains('\n'), "{name}");
 }
+
+#[test]
+fn udp_peer_allowed_fail_closed_and_canonical() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+    // Unknown control IP: nobody may use the association.
+    assert!(!udp_peer_allowed(None, v4));
+    assert!(udp_peer_allowed(Some(v4), v4));
+    assert!(!udp_peer_allowed(
+        Some(v4),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8))
+    ));
+    // v4-mapped and Shadowrocket ::ffff:0:a.b.c.d forms match.
+    let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 7).to_ipv6_mapped());
+    assert!(udp_peer_allowed(Some(v4), mapped));
+    assert!(udp_peer_allowed(Some(mapped), v4));
+    let shadowrocket = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0xc000, 0x0207));
+    assert!(udp_peer_allowed(Some(v4), shadowrocket));
+    // A real v6 peer only matches itself.
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    assert!(udp_peer_allowed(Some(v6), v6));
+    assert!(!udp_peer_allowed(Some(v6), v4));
+}
+
+#[test]
+fn associate_bind_ip_never_binds_all_interfaces() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    assert_eq!(
+        associate_bind_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
+    assert_eq!(
+        associate_bind_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    );
+    let concrete = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    assert_eq!(associate_bind_ip(concrete), concrete);
+}

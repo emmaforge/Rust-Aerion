@@ -46,3 +46,23 @@ fn parses_mihomo_and_utls_names() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn rejects_arbitrary_prefix_lookalikes() {
+    for name in ["chromeXYZ", "firefox-foo", "safarix", "edge-foo", "iosx"] {
+        assert!(name.parse::<UtlsFingerprint>().is_err(), "{name}");
+    }
+    // Versioned / variant forms still parse.
+    assert_eq!(
+        "chrome106".parse::<UtlsFingerprint>().unwrap(),
+        UtlsFingerprint::Chrome
+    );
+    assert_eq!(
+        "HelloSafari_26_3".parse::<UtlsFingerprint>().unwrap(),
+        UtlsFingerprint::Safari
+    );
+    assert_eq!(
+        "HelloIOS_14".parse::<UtlsFingerprint>().unwrap(),
+        UtlsFingerprint::Ios
+    );
+}

@@ -316,3 +316,16 @@ async fn counted_write_reports_completed_frames_only() -> Result<()> {
     assert_eq!(delivered, MAX_CHUNK_PLAIN_LEN);
     Ok(())
 }
+
+#[tokio::test]
+async fn aead_counter_refuses_to_wrap() -> Result<()> {
+    // Chunk 65537 would reuse nonce 0 under the same body key;
+    // the writer must refuse instead of wrapping the u16 counter.
+    let options = RequestOptions::new(REQUEST_OPTION_CHUNK_STREAM);
+    let config = BodyConfig::new_request(SecurityType::Aes128Gcm, options, [0x11; 16], [0x22; 16])?;
+    let (client, _server) = duplex(4096);
+    let mut writer = BodyWriter::new(client, config);
+    writer.state.payload_chunks = 65_536;
+    assert!(writer.write_all_plain(b"overflow").await.is_err());
+    Ok(())
+}

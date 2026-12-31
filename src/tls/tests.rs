@@ -305,3 +305,92 @@ fn load_certs_and_key_reject_oversize_and_non_regular_files() -> Result<()> {
     load_key(&key_path)?;
     Ok(())
 }
+
+#[test]
+fn insecure_combined_with_pin_or_ca_is_rejected() {
+    let pin = vec!["aa".repeat(32)];
+    assert!(client_config_with_custom_root_material_options(true, &[], &[], false, &pin).is_err());
+    assert!(
+        client_config_with_custom_root_material_options(
+            true,
+            &[PathBuf::from("ca.pem")],
+            &[],
+            false,
+            &[]
+        )
+        .is_err()
+    );
+    // Pin + CA applies both checks and builds with real CA
+    // material (a missing CA file still errors on load).
+    assert!(
+        client_config_with_custom_root_material_options(
+            false,
+            &[PathBuf::from("ca.pem")],
+            &[],
+            false,
+            &pin
+        )
+        .is_err()
+    );
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    assert!(
+        client_config_with_custom_root_material_options(
+            false,
+            &[],
+            &[certified.cert.pem()],
+            false,
+            &pin
+        )
+        .is_ok()
+    );
+    // Each option alone still builds.
+    assert!(client_config_with_custom_root_material_options(true, &[], &[], false, &[]).is_ok());
+    assert!(client_config_with_custom_root_material_options(false, &[], &[], false, &pin).is_ok());
+}
+
+#[test]
+fn empty_pin_list_is_rejected() {
+    assert!(parse_certificate_sha256_pins(&["".to_string()]).is_err());
+    assert!(parse_certificate_sha256_pins(&[",".to_string()]).is_err());
+    assert!(parse_certificate_sha256_pins(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn server_identity_rejects_path_and_inline_together() {
+    let certs = vec!["-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----".to_string()];
+    assert!(
+        server_identity(
+            Some(Path::new("cert.pem")),
+            Some(Path::new("key.pem")),
+            &certs,
+            None,
+            "test",
+        )
+        .is_err()
+    );
+    assert!(
+        server_identity(
+            None,
+            Some(Path::new("key.pem")),
+            &certs,
+            Some("inline-key"),
+            "test",
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn server_tls_material_debug_redacts_key() {
+    let material = ServerTlsMaterial {
+        cert_path: None,
+        key_path: None,
+        certificates: Vec::new(),
+        key: Some("super-secret-private-key".to_string()),
+        label: "test".to_string(),
+        alpn_protocols: Vec::new(),
+        early_data: false,
+        ech: None,
+    };
+    assert!(!format!("{material:?}").contains("super-secret-private-key"));
+}

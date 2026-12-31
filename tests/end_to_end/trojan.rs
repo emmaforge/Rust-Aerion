@@ -27,6 +27,7 @@ async fn socks_client_reaches_tcp_target_through_trojan_server() -> Result<()> {
 
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_trojan_server(TrojanServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         password: "unused-password".to_string(),
         users: vec!["test-password".to_string()],
@@ -108,6 +109,7 @@ async fn socks_client_reaches_tcp_target_through_trojan_websocket_server() -> Re
 
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_trojan_server(TrojanServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         password: "unused-password".to_string(),
         users: vec!["test-password".to_string()],
@@ -204,6 +206,7 @@ async fn socks_client_reaches_tcp_target_through_trojan_reality() -> Result<()> 
 
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_trojan_server(TrojanServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         password: "test-password".to_string(),
         users: Vec::new(),
@@ -336,6 +339,7 @@ async fn socks_client_reaches_tcp_target_through_trojan_http_header() -> Result<
 
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_trojan_server(TrojanServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         password: "test-password".to_string(),
         users: Vec::new(),

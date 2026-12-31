@@ -570,6 +570,7 @@ async fn xray_client_interop() {
             _ => serde_json::json!({"network": "tcp", "security": "none"}),
         };
         let config = crate::vless::VlessServerConfig {
+            allow_private_destinations: true,
             listen: format!("127.0.0.1:{server_port}").parse().unwrap(),
             user_id: "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string(),
             users: Vec::new(),
@@ -868,6 +869,7 @@ async fn xray_client_interop_vision_direct_inner_tls() {
         let public = X25519PublicKey::from(&secret).to_bytes();
         let short_id = [0xabu8; 8];
         let config = crate::vless::VlessServerConfig {
+            allow_private_destinations: true,
             listen: format!("127.0.0.1:{server_port}").parse().unwrap(),
             user_id: "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string(),
             users: Vec::new(),
@@ -1011,4 +1013,74 @@ fn full_ticket_table_does_not_evict_existing_tickets() -> Result<()> {
     assert!(sessions.contains_key(&ticket(0)), "oldest ticket evicted");
     assert!(!sessions.contains_key(&ticket(MAX_SESSIONS)));
     Ok(())
+}
+
+#[test]
+fn handshake_timeout_covers_padding_gaps() {
+    // Gaps: 10000 + 5000 max = 15s total, over the 15s server
+    // base once both sides' padding is counted.
+    let config = PaddingConfig::parse("100-35-100.100-0-10000.100-0-100.100-0-5000").unwrap();
+    assert_eq!(config.total_max_gap_ms, 15_000);
+    assert_eq!(
+        config.handshake_timeout(SERVER_HANDSHAKE_TIMEOUT),
+        Duration::from_secs(45)
+    );
+    let plain = PaddingConfig::parse("").unwrap();
+    assert_eq!(
+        plain.handshake_timeout(SERVER_HANDSHAKE_TIMEOUT),
+        SERVER_HANDSHAKE_TIMEOUT
+    );
+}
+
+#[tokio::test]
+async fn audit31_oversized_client_pfs_sealed_length_rejected() {
+    // audit31 M31-X1 root fix: the sealed client PFS segment
+    // is exactly CLIENT_PFS_LEN + AEAD tag (1216 + 16 = 1232).
+    // The old lower-bound check let a peer seal an over-long
+    // PFS plaintext (up to the u16 length cap) and pad the
+    // handshake out past pre-auth accounting thresholds.
+    assert_eq!(CLIENT_PFS_LEN, 1216);
+    assert_eq!(CLIENT_PFS_SEALED_LEN, 1232);
+
+    // X25519-auth native server, so the test can craft a
+    // valid NFS hello (IV + ephemeral relay + sealed length)
+    // by hand and vary only the sealed PFS length. The
+    // segment body is never sent: rejection must happen on
+    // the length alone, before the server reads it.
+    let server_secret = X25519Secret::from(random_bytes::<32>().unwrap());
+    let server_public = X25519PublicKey::from(&server_secret).to_bytes();
+    let decryption = format!(
+        "mlkem768x25519plus.native.600s.{}",
+        b64(&server_secret.to_bytes())
+    );
+    let server = VlessEncryptionServer::parse(&decryption).unwrap().unwrap();
+
+    for length in [CLIENT_PFS_SEALED_LEN + 1, 65535, CLIENT_PFS_SEALED_LEN - 1] {
+        let iv = random_bytes::<IV_LEN>().unwrap();
+        let ephemeral = X25519Secret::from(random_bytes::<32>().unwrap());
+        let relay = X25519PublicKey::from(&ephemeral).to_bytes();
+        let nfs_key = x25519_agree(&ephemeral, &server_public).unwrap();
+        let mut nfs_aead = AeadState::new(&iv, &nfs_key, AeadKind::Aes256Gcm);
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&iv);
+        hello.extend_from_slice(&relay);
+        hello.extend_from_slice(&seal_length(&mut nfs_aead, length));
+
+        let (mut raw_client, raw_server) = tokio::io::duplex(64 * 1024);
+        let server_clone = server.clone();
+        let server_task = tokio::spawn(async move { server_clone.accept(raw_server, None).await });
+        raw_client.write_all(&hello).await.unwrap();
+        raw_client.flush().await.unwrap();
+        let error = server_task
+            .await
+            .unwrap()
+            .expect_err("non-1232 sealed PFS length must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid VLESS encryption client PFS material length"),
+            "length {length}: unexpected error {error:#}"
+        );
+        drop(raw_client);
+    }
 }

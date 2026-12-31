@@ -77,8 +77,9 @@ impl UtlsFingerprint {
     pub fn rustls_alpn_protocols(self) -> Vec<Vec<u8>> {
         match self {
             Self::RandomizedNoAlpn => Vec::new(),
-            Self::Safari | Self::Ios => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            Self::Chrome
+            Self::Safari
+            | Self::Ios
+            | Self::Chrome
             | Self::Firefox
             | Self::Android
             | Self::Edge
@@ -107,33 +108,42 @@ impl FromStr for UtlsFingerprint {
 
     fn from_str(value: &str) -> Result<Self> {
         let normalized = value.trim().to_ascii_lowercase().replace(['-', '_'], "");
+        // A known family name may carry a version / variant
+        // suffix (`chrome106`, `HelloChrome_106_Shuffle`,
+        // `chrome_psk_shuffle`, `safari26_3`), but an arbitrary
+        // prefix match (`chromeXYZ`, `firefox-foo`) is a typo
+        // and must error instead of silently picking a profile.
+        fn family<'a>(value: &'a str, names: &[&str]) -> Option<&'a str> {
+            names.iter().find_map(|name| value.strip_prefix(name))
+        }
+        fn valid_suffix(suffix: &str) -> bool {
+            let digits = suffix
+                .strip_suffix("pskshuffle")
+                .or_else(|| suffix.strip_suffix("shuffle"))
+                .or_else(|| suffix.strip_suffix("psk"))
+                .unwrap_or(suffix);
+            suffix.is_empty()
+                || suffix == "auto"
+                || suffix == "shuffle"
+                || suffix == "psk"
+                || suffix == "pskshuffle"
+                || suffix == "okhttp"
+                || (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+                || (digits.strip_suffix("okhttp").is_some_and(|head| {
+                    !head.is_empty() && head.bytes().all(|byte| byte.is_ascii_digit())
+                }))
+        }
+        let matched = |names: &[&str]| family(&normalized, names).is_some_and(valid_suffix);
         match normalized.as_str() {
-            "chrome" | "hellochrome" | "hellochromeauto" => Ok(Self::Chrome),
-            other if other.starts_with("hellochrome") || other.starts_with("chrome") => {
-                Ok(Self::Chrome)
-            }
-            "firefox" | "hellofirefox" | "hellofirefoxauto" => Ok(Self::Firefox),
-            other if other.starts_with("hellofirefox") || other.starts_with("firefox") => {
-                Ok(Self::Firefox)
-            }
-            "safari" | "hellosafari" | "hellosafariauto" => Ok(Self::Safari),
-            other if other.starts_with("hellosafari") || other.starts_with("safari") => {
-                Ok(Self::Safari)
-            }
-            "ios" | "helloios" | "helloiosauto" => Ok(Self::Ios),
-            other if other.starts_with("helloios") => Ok(Self::Ios),
-            "android" | "okhttp" | "android11okhttp" | "helloandroid11okhttp" => Ok(Self::Android),
-            other if other.starts_with("helloandroid") || other.starts_with("android") => {
-                Ok(Self::Android)
-            }
-            "edge" | "helloedge" | "helloedgeauto" => Ok(Self::Edge),
-            other if other.starts_with("helloedge") || other.starts_with("edge") => Ok(Self::Edge),
-            "360" | "qihoo360" | "hello360" | "hello360auto" => Ok(Self::Qihoo360),
-            other if other.starts_with("hello360") || other.starts_with("qihoo360") => {
-                Ok(Self::Qihoo360)
-            }
-            "qq" | "helloqq" | "helloqqauto" => Ok(Self::Qq),
-            other if other.starts_with("helloqq") => Ok(Self::Qq),
+            _ if matched(&["hellochrome", "chrome"]) => Ok(Self::Chrome),
+            _ if matched(&["hellofirefox", "firefox"]) => Ok(Self::Firefox),
+            _ if matched(&["hellosafari", "safari"]) => Ok(Self::Safari),
+            _ if matched(&["helloios", "ios"]) => Ok(Self::Ios),
+            "okhttp" => Ok(Self::Android),
+            _ if matched(&["helloandroid", "android"]) => Ok(Self::Android),
+            _ if matched(&["helloedge", "edge"]) => Ok(Self::Edge),
+            _ if matched(&["hello360", "qihoo360", "360"]) => Ok(Self::Qihoo360),
+            _ if matched(&["helloqq", "qq"]) => Ok(Self::Qq),
             "random" => Ok(Self::Random),
             "randomized" | "hellorandomized" => Ok(Self::Randomized),
             "randomizedalpn" | "hellorandomizedalpn" => Ok(Self::RandomizedAlpn),

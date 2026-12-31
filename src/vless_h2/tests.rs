@@ -41,7 +41,9 @@ async fn serves_reused_and_concurrent_h2_streams() -> Result<()> {
                         build_client_request("POST", "example.com", &transport, grpc)?,
                         false,
                     )?;
-                    let mut stream = stream_from_client_parts(response, body, grpc);
+                    let dummy = tokio::spawn(std::future::pending::<()>());
+                    let mut stream =
+                        stream_from_client_parts(response, body, grpc, dummy.abort_handle());
                     tasks.spawn(async move {
                         stream.write_all(b"hello").await?;
                         let mut payload = [0; 5];
@@ -102,13 +104,12 @@ async fn oversized_header_list_is_rejected_before_handler() -> Result<()> {
     // (or resets the stream); it must never reach the handler
     // as a normal 200 tunnel.
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), response).await?;
-    match outcome {
-        Ok(response) => assert_ne!(
+    if let Ok(response) = outcome {
+        assert_ne!(
             response.status(),
             http::StatusCode::OK,
             "oversized header list must not be accepted"
-        ),
-        Err(_) => {}
+        )
     }
     assert!(
         !handler_called.load(std::sync::atomic::Ordering::Relaxed),

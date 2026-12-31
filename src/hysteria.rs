@@ -18,6 +18,8 @@
 //! [`ProxyCore`] / [`crate::server_routing`] like every other
 //! protocol server here.
 
+use std::net::Ipv4Addr;
+
 use crate::core::{CoreSession, CoreUserLimits, ProxyCore, relay_split_counted};
 use crate::protocol::{ProxyTarget, target_name};
 use crate::quic::{self, QuicCongestion};
@@ -55,9 +57,13 @@ const UDP_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HysteriaServerConfig {
     pub listen: SocketAddr,
+    /// Standalone servers block private/reserved destinations
+    /// (SSRF guard) unless this is set. Ignored when an embedder
+    /// installs its own router on the core (NodeRS path).
+    pub allow_private_destinations: bool,
     pub password: String,
     pub users: Vec<String>,
     pub cert_path: PathBuf,
@@ -82,6 +88,24 @@ pub struct HysteriaServerConfig {
 /// create tasks (and queued payloads) without limit behind one
 /// slow target. Queue-full drops are never billed.
 const UDP_OUTBOUND_QUEUE: usize = 128;
+/// Explicit per-connection UDP session cap (was only implied by
+/// the bidi-stream limit).
+const MAX_UDP_SESSIONS: usize = 1024;
+
+impl std::fmt::Debug for HysteriaServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HysteriaServerConfig")
+            .field("listen", &self.listen)
+            .field("password", &"<redacted>")
+            .field("users", &self.users.len())
+            .field(
+                "obfs_password",
+                &self.obfs_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("udp", &self.udp)
+            .finish_non_exhaustive()
+    }
+}
 
 struct UdpSession {
     last_seen: Arc<StdMutex<Instant>>,
@@ -95,6 +119,12 @@ struct UdpSession {
     /// every heal must not turn each datagram into a socket
     /// bind + task pair.
     healed_at: Option<Instant>,
+    /// True while the REQUEST_UDP control stream that created
+    /// this session is open. Idle cleanup must not reap such a
+    /// session: the client has no way to learn it died and its
+    /// datagrams would blackhole until it reopens the session.
+    /// Stream close removes the session explicitly.
+    control_open: std::sync::atomic::AtomicBool,
 }
 
 /// Minimum interval between self-heals of one UDP session id.
@@ -161,7 +191,7 @@ async fn create_udp_session(
         let connection = connection.clone();
         let session = session.clone();
         let last_seen = last_seen.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             if let Err(error) =
                 relay_udp_responses(session_id, socket, connection, session, last_seen).await
             {
@@ -174,7 +204,7 @@ async fn create_udp_session(
         let socket = socket.clone();
         let session = session.clone();
         let last_seen = last_seen.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             while let Some((target, payload)) = outbound_rx.recv().await {
                 if let Err(error) = socket
                     .send_routed_counted(&session, &target, &payload)
@@ -187,9 +217,7 @@ async fn create_udp_session(
                         "send Hysteria UDP payload failed"
                     );
                 }
-                *last_seen
-                    .lock()
-                    .expect("Hysteria UDP session time poisoned") = Instant::now();
+                *last_seen.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             }
         })
     };
@@ -200,6 +228,7 @@ async fn create_udp_session(
         response_handle: StdMutex::new(response_handle),
         send_handle: StdMutex::new(send_handle),
         healed_at,
+        control_open: std::sync::atomic::AtomicBool::new(true),
     }))
 }
 
@@ -303,14 +332,20 @@ pub async fn run_hysteria_server(config: HysteriaServerConfig) -> Result<()> {
         credentials
             .iter()
             .map(|credential| {
-                let mut user =
-                    crate::core::CoreUser::password(credential.clone(), credential.clone());
+                let mut user = crate::core::CoreUser::password(
+                    crate::core::credential_user_id(credential),
+                    credential.clone(),
+                );
                 user.upload_limit_bps = limits.upload_limit_bps;
                 user.download_limit_bps = limits.download_limit_bps;
                 user
             })
             .collect(),
     )?;
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     run_hysteria_server_with_core(config, core).await
 }
 
@@ -331,6 +366,10 @@ pub async fn run_hysteria_server_socket_with_core(
     config: HysteriaServerConfig,
     core: ProxyCore,
 ) -> Result<()> {
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     let endpoint = build_server_endpoint(socket, &config)?;
     tracing::info!("Hysteria server listening on {}", endpoint.local_addr()?);
     let config = Arc::new(config);
@@ -341,18 +380,22 @@ pub async fn run_hysteria_server_socket_with_core(
         };
         let config = config.clone();
         let core = core.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             let _admission = admission;
             let peer = incoming.remote_address();
             let started = std::time::Instant::now();
-            match incoming.await {
-                Ok(connection) => {
+            match tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, incoming).await {
+                Ok(Ok(connection)) => {
                     if let Err(error) = handle_connection(connection, config, core).await {
-                        tracing::warn!("Hysteria connection failed: {error:?}");
+                        crate::gated_warn!("Hysteria connection failed: {error:?}");
                     }
                 }
-                Err(error) => tracing::warn!(
+                Ok(Err(error)) => tracing::warn!(
                     "Hysteria QUIC handshake failed from {peer} after {:?}: {error:?}",
+                    started.elapsed()
+                ),
+                Err(_) => tracing::warn!(
+                    "Hysteria QUIC handshake timed out from {peer} after {:?}",
                     started.elapsed()
                 ),
             }
@@ -443,13 +486,19 @@ async fn handle_connection(
         // pin tasks): first byte within the preface bound, then
         // discard until close.
         let connection = connection.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             loop {
                 let mut recv = match connection.accept_uni().await {
                     Ok(recv) => recv,
                     Err(_) => return,
                 };
-                tokio::spawn(async move {
+                let Some(stream_permit) = crate::admission::try_acquire_stream() else {
+                    tracing::warn!("global stream budget exhausted; dropping Hysteria uni stream");
+                    let _ = recv.stop(quinn::VarInt::from_u32(0));
+                    continue;
+                };
+                crate::client_tasks::spawn_client_task(async move {
+                    let _stream_permit = stream_permit;
                     let mut buf = [0u8; 4096];
                     match tokio::time::timeout(
                         crate::io_util::HANDSHAKE_TIMEOUT,
@@ -470,7 +519,7 @@ async fn handle_connection(
     }
     let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
     if config.udp {
-        tokio::spawn(handle_datagrams(
+        crate::client_tasks::spawn_client_task(handle_datagrams(
             connection.clone(),
             udp_sessions.clone(),
             Arc::new(Mutex::new(HashMap::new())),
@@ -493,12 +542,17 @@ async fn handle_connection(
             | Err(quinn::ConnectionError::ConnectionClosed(_)) => return Ok(()),
             Err(error) => return Err(error).context("accept Hysteria data stream"),
         };
+        let Some(stream_permit) = crate::admission::try_acquire_stream() else {
+            tracing::warn!("global stream budget exhausted; dropping Hysteria stream");
+            continue;
+        };
         let config = config.clone();
         let session = session.clone();
         let udp_sessions = udp_sessions.clone();
         let connection = connection.clone();
         let next_session_id = next_session_id.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
+            let _stream_permit = stream_permit;
             if let Err(error) = handle_data_stream(
                 send,
                 recv,
@@ -523,11 +577,14 @@ async fn authenticate(
     config: &HysteriaServerConfig,
     core: &ProxyCore,
 ) -> Result<CoreSession> {
-    let (mut send, mut recv) = tokio::time::timeout(config.auth_timeout, connection.accept_bi())
+    // One deadline for accept + hello: per-stage timeouts let
+    // a slow-drip peer hold pre-auth state for 2x auth_timeout.
+    let deadline = tokio::time::Instant::now() + config.auth_timeout;
+    let (mut send, mut recv) = tokio::time::timeout_at(deadline, connection.accept_bi())
         .await
         .context("Hysteria control stream timed out")?
         .context("accept Hysteria control stream")?;
-    let hello = tokio::time::timeout(config.auth_timeout, read_client_hello(&mut recv))
+    let hello = tokio::time::timeout_at(deadline, read_client_hello(&mut recv))
         .await
         .context("Hysteria client hello timed out")??;
     let server_send_bps = negotiate_bps(config.download_bandwidth, hello.recv_bps);
@@ -654,8 +711,9 @@ async fn write_server_hello(
     hello.extend_from_slice(&recv_bps.to_be_bytes());
     hello.extend_from_slice(&(message.len() as u16).to_be_bytes());
     hello.extend_from_slice(message.as_bytes());
-    send.write_all(&hello)
+    tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, send.write_all(&hello))
         .await
+        .context("write Hysteria server hello timed out")?
         .context("write Hysteria server hello")
 }
 
@@ -723,7 +781,17 @@ async fn handle_data_stream(
             // session relays to whatever each datagram names.
             let session_id = allocate_session_id(&udp_sessions, &next_session_id).await;
             let udp_session = create_udp_session(session_id, &connection, &session, None).await?;
-            udp_sessions.lock().await.insert(session_id, udp_session);
+            {
+                let mut sessions = udp_sessions.lock().await;
+                if sessions.len() >= MAX_UDP_SESSIONS {
+                    drop(sessions);
+                    drop(udp_session);
+                    write_response(&mut send, false, 0, "UDP session limit reached").await?;
+                    let _ = send.finish();
+                    bail!("Hysteria UDP session limit reached");
+                }
+                sessions.insert(session_id, udp_session);
+            }
             write_response(&mut send, true, session_id, "").await?;
             // The client holds this stream open for the session's
             // lifetime; closing it terminates the session.
@@ -739,7 +807,11 @@ async fn handle_data_stream(
                     }
                 }
             }
-            udp_sessions.lock().await.remove(&session_id);
+            if let Some(removed) = udp_sessions.lock().await.remove(&session_id) {
+                removed
+                    .control_open
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             let _ = send.finish();
             Ok(())
         }
@@ -767,7 +839,7 @@ async fn read_request(recv: &mut quinn::RecvStream) -> Result<(u8, ProxyTarget)>
         .context("read Hysteria request")?;
     let host_len = usize::from(u16::from_be_bytes([head[1], head[2]]));
     ensure!(
-        host_len > 0 && host_len <= MAX_HOST_LEN,
+        host_len <= MAX_HOST_LEN,
         "Hysteria request host length invalid"
     );
     let mut host = vec![0u8; host_len];
@@ -780,12 +852,28 @@ async fn read_request(recv: &mut quinn::RecvStream) -> Result<(u8, ProxyTarget)>
         .context("read Hysteria request port")?;
     let host = String::from_utf8(host).context("decode Hysteria request host")?;
     let port = u16::from_be_bytes(port);
+    // UDP request target is advisory; standard clients send a
+    // placeholder (empty / 0.0.0.0:0 / [::]:0). TCP targets
+    // must be real and validated.
+    let placeholder =
+        host.is_empty() || (port == 0 && matches!(host.as_str(), "0.0.0.0" | "::" | "[::]"));
+    if placeholder {
+        ensure!(
+            head[0] == REQUEST_UDP,
+            "Hysteria TCP request target must not be a placeholder"
+        );
+        return Ok((
+            head[0],
+            ProxyTarget::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+        ));
+    }
     ensure!(port != 0, "Hysteria request port must not be 0");
     let target = match host.parse::<IpAddr>() {
         Ok(ip) => ProxyTarget::Ip(SocketAddr::new(ip, port)),
         Err(_) => ProxyTarget::Domain(host, port),
     };
-    Ok((head[0], target))
+    target.validate()?;
+    Ok((head[0], target.canonicalized()))
 }
 
 async fn write_response(
@@ -808,8 +896,9 @@ async fn write_response(
     response.extend_from_slice(&session_id.to_be_bytes());
     response.extend_from_slice(&(message.len() as u16).to_be_bytes());
     response.extend_from_slice(message.as_bytes());
-    send.write_all(&response)
+    tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, send.write_all(&response))
         .await
+        .context("write Hysteria response timed out")?
         .context("write Hysteria response")
 }
 
@@ -820,6 +909,7 @@ async fn handle_datagrams(
     session: CoreSession,
 ) {
     let mut cleanup = tokio::time::interval(UDP_FRAGMENT_TIMEOUT);
+    cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let datagram = tokio::select! {
             _ = session.cancelled() => return,
@@ -866,6 +956,10 @@ async fn handle_datagrams(
             Ok(ip) => ProxyTarget::Ip(SocketAddr::new(ip, message.port)),
             Err(_) => ProxyTarget::Domain(message.host, message.port),
         };
+        if target.validate().is_err() {
+            continue;
+        }
+        let target = target.canonicalized();
         if udp_session
             .outbound
             .try_send((target, message.payload))
@@ -881,7 +975,7 @@ async fn handle_datagrams(
         *udp_session
             .last_seen
             .lock()
-            .expect("Hysteria UDP session time poisoned") = Instant::now();
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 }
 
@@ -904,10 +998,7 @@ async fn relay_udp_responses(
             }
         };
         let read = payload.len();
-        *last_seen
-            .lock()
-            .expect("Hysteria UDP session time poisoned") = Instant::now();
-        session.record_download(read).await?;
+        *last_seen.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         let (source_host, source_port) = match &source {
             ProxyTarget::Ip(addr) => {
                 let addr = crate::protocol::canonicalize_socket_addr(*addr);
@@ -923,11 +1014,12 @@ async fn relay_udp_responses(
             &payload,
             connection.max_datagram_size(),
         )?;
+        // Charge only after encoding succeeds (mirrors Hy2).
+        session.record_download(read).await?;
         let mut unsent = read;
         for message in &messages {
             match encode_udp_message(message)
                 .map(Bytes::from)
-                .map_err(anyhow::Error::from)
                 .and_then(|bytes| {
                     connection
                         .send_datagram(bytes)
@@ -961,8 +1053,11 @@ async fn cleanup_udp_state(sessions: &UdpSessions, fragments: &UdpFragments) {
         let ids: Vec<u32> = guard
             .iter()
             .filter_map(|(id, session)| {
-                let last_seen = *session.last_seen.lock().expect("session time poisoned");
-                (now.saturating_duration_since(last_seen) >= UDP_SESSION_IDLE_TIMEOUT)
+                let last_seen = *session.last_seen.lock().unwrap_or_else(|e| e.into_inner());
+                (!session
+                    .control_open
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    && now.saturating_duration_since(last_seen) >= UDP_SESSION_IDLE_TIMEOUT)
                     .then_some(*id)
             })
             .collect();
@@ -1000,9 +1095,10 @@ fn decode_udp_message(bytes: &[u8]) -> Result<UdpMessage> {
     offset += 2;
     let data_len = usize::from(u16::from_be_bytes([bytes[offset], bytes[offset + 1]]));
     offset += 2;
+    ensure!(port != 0, "Hysteria UDP target port is zero");
     ensure!(
-        bytes.len() >= offset + data_len,
-        "Hysteria UDP data truncated"
+        bytes.len() == offset + data_len,
+        "Hysteria UDP datagram has trailing bytes"
     );
     Ok(UdpMessage {
         session_id,
@@ -1063,6 +1159,17 @@ fn encode_udp_messages(
         "Hysteria UDP header exceeds peer datagram limit"
     );
     let chunk_len = max_datagram_size - header_len;
+    if payload.is_empty() {
+        return Ok(vec![UdpMessage {
+            session_id,
+            host,
+            port,
+            msg_id,
+            frag_id: 0,
+            frag_count: 1,
+            payload: Vec::new(),
+        }]);
+    }
     let frag_count = payload.len().div_ceil(chunk_len);
     ensure!(
         frag_count <= u8::MAX as usize,
@@ -1125,6 +1232,10 @@ async fn reassemble(message: UdpMessage, fragments: &UdpFragments) -> Result<Opt
         entry.host == message.host && entry.port == message.port,
         "Hysteria UDP fragment target changed for packet"
     );
+    // Fragment expiry runs from the first fragment: refreshing
+    // created_at per fragment let a trickle pin the buffer
+    // (and one of MAX_PENDING_PACKETS slots) indefinitely.
+    let _ = now;
     let Some(payload) = entry.fragments.insert(message.frag_id, message.payload)? else {
         return Ok(None);
     };
@@ -1142,12 +1253,17 @@ async fn reassemble(message: UdpMessage, fragments: &UdpFragments) -> Result<Opt
 
 // ------------------------------------------------------------- xplus obfs
 
-#[derive(Debug)]
 struct XplusUdpSocket {
     io: UdpSocket,
     may_fragment: bool,
     key: Vec<u8>,
     recv_buffer: StdMutex<Vec<u8>>,
+}
+impl std::fmt::Debug for XplusUdpSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("XplusUdpSocket").finish_non_exhaustive()
+    }
 }
 
 impl XplusUdpSocket {
@@ -1173,19 +1289,12 @@ fn xplus_xor(key: &[u8], salt: &[u8; XPLUS_SALT_LEN], input: &[u8], output: &mut
     }
 }
 
-impl AsyncUdpSocket for XplusUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(XplusUdpPoller {
-            socket: self,
-            future: None,
-        })
-    }
-
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+impl XplusUdpSocket {
+    fn send_one(&self, contents: &[u8], destination: SocketAddr) -> io::Result<()> {
         let mut salt = [0u8; XPLUS_SALT_LEN];
         getrandom::fill(&mut salt)
             .map_err(|error| io::Error::other(format!("generate Hysteria xplus salt: {error}")))?;
-        let total = XPLUS_SALT_LEN + transmit.contents.len();
+        let total = XPLUS_SALT_LEN + contents.len();
         let mut stack = [0u8; 2048];
         let mut heap;
         let packet: &mut [u8] = if total <= stack.len() {
@@ -1195,16 +1304,11 @@ impl AsyncUdpSocket for XplusUdpSocket {
             &mut heap
         };
         packet[..XPLUS_SALT_LEN].copy_from_slice(&salt);
-        xplus_xor(
-            &self.key,
-            &salt,
-            transmit.contents,
-            &mut packet[XPLUS_SALT_LEN..],
-        );
+        xplus_xor(&self.key, &salt, contents, &mut packet[XPLUS_SALT_LEN..]);
         // EMSGSIZE is expected for MTU probes over the DF socket:
         // swallow it like quinn-udp does, or it kills the
         // connection instead of merely failing the probe.
-        let written = match self.io.try_send_to(packet, transmit.destination) {
+        let written = match self.io.try_send_to(packet, destination) {
             Ok(written) => written,
             Err(error) if crate::socket_protect::is_message_too_large(&error) => return Ok(()),
             Err(error) => return Err(error),
@@ -1218,6 +1322,28 @@ impl AsyncUdpSocket for XplusUdpSocket {
             ))
         }
     }
+}
+
+impl AsyncUdpSocket for XplusUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(XplusUdpPoller {
+            socket: self,
+            future: None,
+        })
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        if let Some(segment_size) = transmit.segment_size
+            && segment_size > 0
+            && segment_size < transmit.contents.len()
+        {
+            for segment in transmit.contents.chunks(segment_size) {
+                self.send_one(segment, transmit.destination)?;
+            }
+            return Ok(());
+        }
+        self.send_one(transmit.contents, transmit.destination)
+    }
 
     fn poll_recv(
         &self,
@@ -1227,12 +1353,15 @@ impl AsyncUdpSocket for XplusUdpSocket {
     ) -> Poll<io::Result<usize>> {
         loop {
             ready!(self.io.poll_recv_ready(cx))?;
-            let mut buffer = self.recv_buffer.lock().expect("xplus recv buffer poisoned");
-            buffer.resize(bufs[0].len() + XPLUS_SALT_LEN, 0);
+            let mut buffer = self.recv_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            buffer.resize(bufs[0].len().max(2048) + XPLUS_SALT_LEN, 0);
             match self.io.try_recv_from(&mut buffer) {
                 Ok((read, addr)) => {
                     if read <= XPLUS_SALT_LEN {
                         continue;
+                    }
+                    if read - XPLUS_SALT_LEN > bufs[0].len() {
+                        continue; // oversized: drop, never truncate
                     }
                     let mut salt = [0u8; XPLUS_SALT_LEN];
                     salt.copy_from_slice(&buffer[..XPLUS_SALT_LEN]);

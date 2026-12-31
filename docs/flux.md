@@ -4,7 +4,7 @@ Flux aggregates TCP, QUIC and HTTP transport channels into one authenticated log
 
 ## Client compatibility
 
-`type: flux` is an Aerion extension using a YAML envelope compatible with the existing proxy and routing configuration. Stock Mihomo and Clash do not implement this protocol. Panels use a separate Aerion subscription adapter: Xboard selects it with `flag=aerion` / `flag=xbclient`, and PxBoard with `format=aerion` / `format=xbclient` or the matching flag. Without an explicit adapter selection, an Aerion/the upstream client identity selects the Aerion adapter. Explicit Mihomo/Clash selection always excludes Flux, even when `types=flux` or a Flux capability header is present. Filtering happens before proxy entries and group membership are produced.
+`type: flux` is an Aerion extension using a YAML envelope compatible with the existing proxy and routing configuration. Stock Mihomo and Clash do not implement this protocol. Panels use a separate Aerion subscription adapter: Xboard selects it with `flag=aerion` / `flag=xbclient`, and PxBoard with `format=aerion` / `format=xbclient` or the matching flag. Without an explicit adapter selection, an Aerion/XBClient identity selects the Aerion adapter. Explicit Mihomo/Clash selection always excludes Flux, even when `types=flux` or a Flux capability header is present. Filtering happens before proxy entries and group membership are produced.
 
 Within the Aerion adapter, an explicit supported-protocol list that excludes Flux takes precedence over the capability header and user agent. `types=all` uses the selected adapter's supported protocols; it never changes adapters. Standard protocol field serializers and YAML templates can be shared without sharing custom protocol admission or Mihomo version requirements.
 
@@ -12,11 +12,11 @@ Public subscriptions contain only dialing parameters. Listener addresses, local 
 
 ## Authentication
 
-Wire version 2 is required; version 1 is rejected. Deploy the matching Aerion dependency on RsNode and the upstream client together.
+Wire version 2 is required; version 1 is rejected. Deploy the matching Aerion dependency on RsNode and XBClient together.
 
 On `obfs` channels, each side uses an X25519 keypair (`private_key` on server, `public_key` in client configuration):
 - Stream transports (`tcp` / `http`) perform an ephemeral X25519 forward-secret handshake followed by two-stage ChaCha20-Poly1305 AEAD framing with implicit sequence nonces, random early-frame padding and a 65,536-entry replay cache, exporting a 32-byte channel binding.
-- QUIC (`udp`) wraps outer UDP datagrams with XChaCha20-Poly1305 (24-byte random nonce and 16-byte tag, dropping unauthenticated packets before QUIC) and keeps QUIC max UDP payload within 1440 bytes.
+- QUIC (`udp`) wraps outer UDP datagrams with XChaCha20-Poly1305 (24-byte random nonce and 16-byte tag, dropping packets that fail the tag check before QUIC). Note: this outer layer is obfuscation, not authentication or confidentiality — its key derives from the channel public key, so anyone holding `public_key` can strip it for traffic analysis; real authentication/confidentiality comes from the inner QUIC/TLS session and the SessionHello proof binding and keeps QUIC max UDP payload within 1440 bytes.
 
 Inside `SessionHello`, `obfs` channels also perform a fresh X25519 exchange (`client_ephemeral_pub` against the server's `private_key`) combined with the channel binding (`EXPORTER-Flux-v2` on QUIC/TLS or `obfs` handshake binding on stream `obfs`) so holding `public_key` alone does not allow cross-subscriber MITM or unmasking `cred_hash`. Direct `tls` channels extract `EXPORTER-Flux-v2` by default; `tls_binding: false` is reserved for CDN origin-plain HTTP channels (`cert_mode: origin_plain`).
 

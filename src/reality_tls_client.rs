@@ -2,7 +2,7 @@ use crate::reality::{RealityClientConfig, build_reality_client_hello_with_alpn};
 use crate::utls::UtlsFingerprint;
 use crate::vless_vision::VisionControl;
 use anyhow::{Context, Result, bail, ensure};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use hmac::{Hmac, Mac};
 use ring::aead::{
     AES_128_GCM, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
@@ -18,16 +18,21 @@ use std::sync::{
 struct WriteProgress {
     pending: AtomicUsize,
     closed: AtomicBool,
-    waker: Mutex<Option<std::task::Waker>>,
+    // Every flush/shutdown waiter registers; a single slot let
+    // concurrent waiters overwrite each other's waker and hang
+    // (audit9 auditor6 low).
+    wakers: Mutex<Vec<std::task::Waker>>,
 }
 impl WriteProgress {
+    fn register(&self, waker: &std::task::Waker) {
+        let mut wakers = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        if !wakers.iter().any(|w| w.will_wake(waker)) {
+            wakers.push(waker.clone());
+        }
+    }
     fn wake(&self) {
-        if let Some(waker) = self
-            .waker
-            .lock()
-            .expect("REALITY flush waker poisoned")
-            .take()
-        {
+        let wakers = std::mem::take(&mut *self.wakers.lock().unwrap_or_else(|e| e.into_inner()));
+        for waker in wakers {
             waker.wake();
         }
     }
@@ -37,9 +42,8 @@ use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
 };
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{
-    Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
-};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -62,11 +66,6 @@ const TLS_SIGNATURE_SCHEME_ED25519: u16 = 0x0807;
 const TLS13_LABEL_PREFIX: &[u8] = b"tls13 ";
 const TLS13_SERVER_CERT_VERIFY_CONTEXT: &[u8] = b"TLS 1.3, server CertificateVerify";
 const REALITY_PIPE_CAPACITY: usize = 256 * 1024;
-/// Bounded inbound->outbound control queue. It was unbounded:
-/// a peer flooding KeyUpdate(request_update=1) records behind
-/// a stalled outbound pump queued one command per record
-/// without limit. KeyUpdate commands coalesce (see
-/// `try_send_control`), so 8 is generous headroom.
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -76,7 +75,7 @@ pub struct RealityTlsClientStream {
     read_task: JoinHandle<Result<()>>,
     write_task: JoinHandle<Result<()>>,
     progress: Arc<WriteProgress>,
-    read_permit: Option<UnboundedSender<()>>,
+    read_permit: Option<Sender<()>>,
     permit_needed: bool,
 }
 
@@ -100,7 +99,10 @@ impl AsyncRead for RealityTlsClientStream {
         }
         if result.is_pending() && self.permit_needed {
             if let Some(permit) = &self.read_permit {
-                let _ = permit.send(());
+                // Bounded(1) + try_send: permits only mean "the
+                // consumer read", one outstanding is enough and
+                // an unbounded queue could pile up (audit9 low).
+                let _ = permit.try_send(());
             }
             self.permit_needed = false;
         }
@@ -127,11 +129,7 @@ impl AsyncWrite for RealityTlsClientStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        *self
-            .progress
-            .waker
-            .lock()
-            .expect("REALITY flush waker poisoned") = Some(cx.waker().clone());
+        self.progress.register(cx.waker());
         if self.progress.pending.load(Ordering::Acquire) == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -148,11 +146,63 @@ impl AsyncWrite for RealityTlsClientStream {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.writer).poll_shutdown(cx)
+        // Shutdown must drain (audit9 M-05): plaintext already
+        // accepted into the pipe has to reach the wire, and the
+        // close_notify/FIN the outbound pump sends on pipe EOF
+        // must complete, before Ready. Otherwise the usual
+        // write -> shutdown().await -> drop sequence aborts the
+        // pump and truncates the tail.
+        self.progress.register(cx.waker());
+        if self.progress.pending.load(Ordering::Acquire) > 0 {
+            if self.progress.closed.load(Ordering::Acquire) {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "REALITY writer stopped with data undelivered",
+                )));
+            }
+            return Poll::Pending;
+        }
+        match Pin::new(&mut self.writer).poll_shutdown(cx) {
+            Poll::Ready(Ok(())) => {}
+            other => return other,
+        }
+        if self.progress.closed.load(Ordering::Acquire) {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
     }
 }
 
 pub(crate) async fn connect(
+    stream: TcpStream,
+    config: &RealityClientConfig,
+    server_name: &str,
+    fingerprint: UtlsFingerprint,
+    alpn_protocols: Option<Vec<Vec<u8>>>,
+    vision: Option<Arc<VisionControl>>,
+) -> Result<RealityTlsClientStream> {
+    // Internal total deadline for the whole handshake
+    // (ClientHello write, ServerHello, encrypted handshake,
+    // Finished write). Callers wrapped this inconsistently
+    // (Trojan 15s, VLESS 30s, direct callers unbounded), and a
+    // blackhole peer otherwise pinned the dial task forever.
+    tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        connect_inner(
+            stream,
+            config,
+            server_name,
+            fingerprint,
+            alpn_protocols,
+            vision,
+        ),
+    )
+    .await
+    .context("REALITY handshake timed out")?
+}
+
+async fn connect_inner(
     mut stream: TcpStream,
     config: &RealityClientConfig,
     server_name: &str,
@@ -163,6 +213,12 @@ pub(crate) async fn connect(
     let built =
         build_reality_client_hello_with_alpn(config, server_name, fingerprint, alpn_protocols)
             .context("build REALITY ClientHello")?;
+    // What we offered, parsed back from the exact ClientHello
+    // bytes, so ServerHello/EncryptedExtensions selections can
+    // be validated against the offer (session-id echo, cipher,
+    // key_share group, ALPN, extension set).
+    let offer = parse_client_hello_offer(&built.client_hello.handshake)
+        .context("parse REALITY ClientHello offer")?;
     stream
         .write_all(&built.client_hello.record)
         .await
@@ -172,12 +228,16 @@ pub(crate) async fn connect(
     let server_hello = read_server_hello(&mut stream)
         .await
         .context("read REALITY ServerHello")?;
-    let parsed_server = parse_server_hello(&server_hello)?;
+    let parsed_server = parse_server_hello(&server_hello, &offer)?;
     let suite = CipherSuite::from_id(parsed_server.cipher_suite)?;
 
     let shared_secret = StaticSecret::from(built.client_hello.private_key)
-        .diffie_hellman(&PublicKey::from(parsed_server.x25519_public_key))
-        .to_bytes();
+        .diffie_hellman(&PublicKey::from(parsed_server.x25519_public_key));
+    ensure!(
+        shared_secret.was_contributory(),
+        "REALITY server X25519 key_share is a low-order point"
+    );
+    let shared_secret = shared_secret.to_bytes();
     let mut transcript = TranscriptHash::new(suite.hash_kind());
     transcript.update(&built.client_hello.handshake);
     transcript.update(&server_hello);
@@ -201,6 +261,7 @@ pub(crate) async fn connect(
         &mut handshake_reader,
         suite,
         &built.auth_key,
+        &offer,
         &mut transcript,
         &server_handshake_secret,
     )
@@ -253,15 +314,16 @@ fn spawn_reality_stream(
     let (inbound_sink, reader) = duplex(REALITY_PIPE_CAPACITY);
     let (writer, outbound_source) = duplex(REALITY_PIPE_CAPACITY);
     let (stream_reader, stream_writer) = stream.into_split();
-    let (control_tx, control_rx) = channel(CONTROL_QUEUE);
-    let (permit_tx, permit_rx) = unbounded_channel();
+    let control = Arc::new(ControlQueue::default());
+    let (permit_tx, permit_rx) = channel(1);
     let read_vision = vision.clone();
+    let read_control = control.clone();
     let read_task = tokio::spawn(async move {
         pump_inbound(
             stream_reader,
             inbound_sink,
             reader_cipher,
-            control_tx,
+            read_control,
             read_vision,
             permit_rx,
         )
@@ -275,7 +337,7 @@ fn spawn_reality_stream(
             stream_writer,
             outbound_source,
             writer_cipher,
-            control_rx,
+            control,
             vision,
             &write_progress,
         )
@@ -299,11 +361,19 @@ async fn pump_inbound(
     mut stream: tokio::net::tcp::OwnedReadHalf,
     mut sink: DuplexStream,
     mut cipher: RecordCipher,
-    control: Sender<OutboundControl>,
+    control: Arc<ControlQueue>,
     vision: Option<Arc<VisionControl>>,
-    mut permit: UnboundedReceiver<()>,
+    mut permit: Receiver<()>,
 ) -> Result<()> {
     let mut record_payload = Vec::with_capacity(TLS_MAX_PLAINTEXT_LEN + 256);
+    let mut post_handshake_ccs = 0usize;
+    let mut key_update_requested = false;
+    // Post-handshake handshake messages may span records
+    // (audit9 L-R2); reassemble instead of requiring one
+    // record per message.
+    let mut handshake_buf: Vec<u8> = Vec::new();
+    let mut empty_records = 0usize;
+    let mut session_tickets = 0usize;
     loop {
         if vision.as_ref().is_some_and(|v| v.read_direct()) {
             tokio::io::copy(&mut stream, &mut sink).await?;
@@ -319,25 +389,57 @@ async fn pump_inbound(
         };
         match record_content_type {
             TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC => {
+                // Same cap as the handshake phases: a post-
+                // handshake CCS flood otherwise loops forever
+                // consuming records without bound.
+                post_handshake_ccs += 1;
+                ensure!(
+                    post_handshake_ccs <= 4,
+                    "too many REALITY ChangeCipherSpec records"
+                );
                 ensure!(
                     record_payload == [1],
                     "invalid REALITY ChangeCipherSpec payload"
                 );
             }
             TLS_CONTENT_TYPE_ALERT => {
-                if record_payload.len() == 2 && record_payload[1] == TLS_ALERT_CLOSE_NOTIFY {
-                    try_send_control(&control, OutboundControl::CloseNotify);
-                    sink.shutdown().await.ok();
-                    return Ok(());
-                }
-                bail!("REALITY peer sent alert {:?}", record_payload);
+                // Post-handshake alerts are encrypted in TLS 1.3.
+                // A plaintext alert here is unauthenticated: a
+                // path attacker could inject close_notify and
+                // truncate the stream into a clean EOF (audit9
+                // auditor4 M3). Never treat it as graceful.
+                bail!(
+                    "REALITY peer sent plaintext alert after handshake {:?}",
+                    record_payload
+                );
             }
             TLS_CONTENT_TYPE_APPLICATION_DATA => {
+                // Inbound AEAD record limit: ask the peer to
+                // rekey at 3/4 of the limit; if it keeps
+                // sending past the limit without a KeyUpdate,
+                // close instead of exceeding the bound.
+                ensure!(
+                    cipher.sequence < cipher.suite.record_limit(),
+                    "REALITY peer exceeded the AEAD record limit without KeyUpdate"
+                );
                 let content_type = cipher
                     .decrypt_record_in_place(record_content_type, &mut record_payload)
                     .context("decrypt REALITY application record")?;
+                if cipher.sequence >= cipher.suite.record_limit() * 3 / 4 && !key_update_requested {
+                    key_update_requested = true;
+                    try_send_control(&control, OutboundControl::KeyUpdateRequest);
+                }
                 match content_type {
                     TLS_CONTENT_TYPE_APPLICATION_DATA => {
+                        if record_payload.is_empty() {
+                            empty_records += 1;
+                            ensure!(
+                                empty_records <= 64,
+                                "REALITY peer flooding empty application records"
+                            );
+                        } else {
+                            empty_records = 0;
+                        }
                         sink.write_all(&record_payload)
                             .await
                             .context("write REALITY plaintext into pipe")?;
@@ -346,7 +448,9 @@ async fn pump_inbound(
                         }
                     }
                     TLS_CONTENT_TYPE_ALERT => {
-                        if record_payload.len() == 2 && record_payload[1] == TLS_ALERT_CLOSE_NOTIFY
+                        if record_payload.len() == 2
+                            && record_payload[0] == TLS_ALERT_WARNING
+                            && record_payload[1] == TLS_ALERT_CLOSE_NOTIFY
                         {
                             try_send_control(&control, OutboundControl::CloseNotify);
                             sink.shutdown().await.ok();
@@ -355,11 +459,48 @@ async fn pump_inbound(
                         bail!("REALITY peer sent encrypted alert {:?}", record_payload);
                     }
                     TLS_CONTENT_TYPE_HANDSHAKE => {
-                        let mut messages = record_payload.as_slice();
-                        while !messages.is_empty() {
-                            let consumed =
-                                handle_post_handshake_message(&mut cipher, messages, &control)?;
-                            messages = &messages[consumed..];
+                        if record_payload.is_empty() {
+                            empty_records += 1;
+                            ensure!(
+                                empty_records <= 64,
+                                "REALITY peer flooding empty handshake records"
+                            );
+                        } else {
+                            empty_records = 0;
+                        }
+                        ensure!(
+                            handshake_buf.len() + record_payload.len() <= 256 * 1024,
+                            "REALITY post-handshake message exceeds size bound"
+                        );
+                        handshake_buf.extend_from_slice(&record_payload);
+                        loop {
+                            if handshake_buf.len() < 4 {
+                                break;
+                            }
+                            let message_len = read_u24_at(
+                                &handshake_buf,
+                                1,
+                                "REALITY post-handshake message length",
+                            )? as usize;
+                            ensure!(
+                                message_len <= 256 * 1024,
+                                "REALITY post-handshake message exceeds size bound"
+                            );
+                            if handshake_buf.len() < 4 + message_len {
+                                break;
+                            }
+                            let message: Vec<u8> = handshake_buf.drain(..4 + message_len).collect();
+                            if message[0] == TLS_HANDSHAKE_TYPE_NEW_SESSION_TICKET {
+                                session_tickets += 1;
+                                ensure!(
+                                    session_tickets <= 1024,
+                                    "REALITY peer flooding NewSessionTicket"
+                                );
+                            }
+                            handle_post_handshake_message(&mut cipher, &message, &control)?;
+                        }
+                        if cipher.sequence < cipher.suite.record_limit() * 3 / 4 {
+                            key_update_requested = false;
                         }
                     }
                     other => bail!("unexpected REALITY inner content type {other}"),
@@ -374,30 +515,27 @@ async fn pump_outbound(
     mut stream: tokio::net::tcp::OwnedWriteHalf,
     mut source: DuplexStream,
     mut cipher: RecordCipher,
-    mut control: Receiver<OutboundControl>,
+    control: Arc<ControlQueue>,
     vision: Option<Arc<VisionControl>>,
     progress: &WriteProgress,
 ) -> Result<()> {
     let mut buffer = vec![0u8; TLS_MAX_PLAINTEXT_LEN];
     let mut write_buf = Vec::with_capacity(4 * (TLS_MAX_PLAINTEXT_LEN + 32));
-    let mut control_closed = false;
     loop {
         tokio::select! {
             biased;
-            command = control.recv(), if !control_closed => {
-                match command {
-                    Some(OutboundControl::KeyUpdate) => {
-                        ensure!(!vision.as_ref().is_some_and(|v| v.write_direct()), "REALITY KeyUpdate after Vision DIRECT");
-                        send_key_update(&mut stream, &mut cipher).await?;
+            _ = control.notify.notified() => {
+                let (key_update, close_notify) = control.take();
+                if close_notify {
+                    if !vision.as_ref().is_some_and(|v| v.read_direct() || v.write_direct()) {
+                        send_close_notify(&mut stream, &mut cipher).await.ok();
                     }
-                    Some(OutboundControl::CloseNotify) => {
-                        if !vision.as_ref().is_some_and(|v| v.read_direct() || v.write_direct()) {
-                            send_close_notify(&mut stream, &mut cipher).await.ok();
-                        }
-                        stream.shutdown().await.ok();
-                        return Ok(());
-                    }
-                    None => control_closed = true,
+                    stream.shutdown().await.ok();
+                    return Ok(());
+                }
+                if let Some(request_update) = key_update {
+                    ensure!(!vision.as_ref().is_some_and(|v| v.write_direct()), "REALITY KeyUpdate after Vision DIRECT");
+                    send_key_update(&mut stream, &mut cipher, request_update).await?;
                 }
             }
             read = source.read(&mut buffer) => {
@@ -412,6 +550,17 @@ async fn pump_outbound(
                 write_buf.clear();
                 let mut total_plain = read;
                 let mut eof_after_batch = false;
+                // Active KeyUpdate: rekey before the AEAD
+                // record limit, with headroom for this batch
+                // (up to 4 records) plus the KeyUpdate record
+                // itself, which must precede the batch on the
+                // wire. Vision DIRECT has no TLS records left
+                // to protect and cannot rekey; it is exempt.
+                if !vision.as_ref().is_some_and(|v| v.write_direct())
+                    && cipher.key_update_due(5)
+                {
+                    send_key_update(&mut stream, &mut cipher, 0).await?;
+                }
                 if vision.as_ref().is_some_and(|v| v.write_direct()) {
                     write_buf.extend_from_slice(&buffer[..read]);
                 } else {
@@ -477,7 +626,7 @@ fn try_read_duplex(source: &mut DuplexStream, buffer: &mut [u8]) -> std::io::Res
 fn handle_post_handshake_message(
     cipher: &mut RecordCipher,
     bytes: &[u8],
-    control: &Sender<OutboundControl>,
+    control: &ControlQueue,
 ) -> Result<usize> {
     ensure!(
         bytes.len() >= 4,
@@ -514,6 +663,11 @@ async fn send_close_notify(
     stream: &mut tokio::net::tcp::OwnedWriteHalf,
     cipher: &mut RecordCipher,
 ) -> Result<()> {
+    // Even the final alert must not exceed the record limit:
+    // rekey first if the close_notify would cross it.
+    if cipher.key_update_due(2) {
+        send_key_update(stream, cipher, 0).await?;
+    }
     let record = cipher
         .encrypt_record(
             TLS_CONTENT_TYPE_ALERT,
@@ -530,8 +684,9 @@ async fn send_close_notify(
 async fn send_key_update(
     stream: &mut tokio::net::tcp::OwnedWriteHalf,
     cipher: &mut RecordCipher,
+    request_update: u8,
 ) -> Result<()> {
-    let message = build_handshake_message(TLS_HANDSHAKE_TYPE_KEY_UPDATE, &[0])
+    let message = build_handshake_message(TLS_HANDSHAKE_TYPE_KEY_UPDATE, &[request_update])
         .context("build REALITY KeyUpdate")?;
     let record = cipher
         .encrypt_record(TLS_CONTENT_TYPE_HANDSHAKE, &message)
@@ -547,18 +702,25 @@ async fn send_key_update(
 async fn read_server_hello(stream: &mut TcpStream) -> Result<Vec<u8>> {
     let mut handshake = Vec::new();
     let mut expected = None;
+    let mut ccs_count = 0usize;
     loop {
         let Some(record) = read_tls_record(stream).await? else {
             bail!("unexpected EOF before REALITY ServerHello");
         };
         match record.content_type {
             TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC => {
+                ccs_count += 1;
+                ensure!(ccs_count <= 4, "too many REALITY ChangeCipherSpec records");
                 ensure!(
                     record.payload == [1],
                     "invalid REALITY ChangeCipherSpec payload before ServerHello"
                 );
             }
             TLS_CONTENT_TYPE_HANDSHAKE => {
+                ensure!(
+                    handshake.len() + record.payload.len() <= 256 * 1024,
+                    "REALITY ServerHello exceeds size bound"
+                );
                 handshake.extend_from_slice(&record.payload);
                 if handshake.len() >= 4 && expected.is_none() {
                     ensure!(
@@ -569,14 +731,14 @@ async fn read_server_hello(stream: &mut TcpStream) -> Result<Vec<u8>> {
                         4 + read_u24_at(&handshake, 1, "REALITY ServerHello length")? as usize,
                     );
                 }
-                if let Some(expected) = expected {
-                    if handshake.len() >= expected {
-                        ensure!(
-                            handshake.len() == expected,
-                            "REALITY ServerHello contained trailing plaintext handshake bytes"
-                        );
-                        return Ok(handshake);
-                    }
+                if let Some(expected) = expected
+                    && handshake.len() >= expected
+                {
+                    ensure!(
+                        handshake.len() == expected,
+                        "REALITY ServerHello contained trailing plaintext handshake bytes"
+                    );
+                    return Ok(handshake);
                 }
             }
             TLS_CONTENT_TYPE_ALERT => bail!("REALITY peer sent plaintext alert before ServerHello"),
@@ -590,17 +752,23 @@ async fn read_server_handshake_messages(
     handshake_reader: &mut RecordCipher,
     suite: CipherSuite,
     auth_key: &[u8; 32],
+    offer: &ClientHelloOffer,
     transcript: &mut TranscriptHash,
     server_handshake_secret: &[u8],
 ) -> Result<()> {
     let mut buffer = Vec::new();
+    let mut ccs_count = 0usize;
+    let mut encrypted_extensions_seen = false;
     let mut certificate_public_key = None;
+    let mut certificate_verified = false;
     loop {
         let Some(mut record) = read_tls_record(stream).await? else {
             bail!("unexpected EOF before REALITY server Finished");
         };
         match record.content_type {
             TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC => {
+                ccs_count += 1;
+                ensure!(ccs_count <= 4, "too many REALITY ChangeCipherSpec records");
                 ensure!(
                     record.payload == [1],
                     "invalid REALITY ChangeCipherSpec payload"
@@ -615,16 +783,33 @@ async fn read_server_handshake_messages(
                     content_type == TLS_CONTENT_TYPE_HANDSHAKE,
                     "REALITY expected encrypted handshake record"
                 );
+                ensure!(
+                    buffer.len() + record.payload.len() <= 1024 * 1024,
+                    "REALITY server handshake exceeds size bound"
+                );
                 buffer.extend_from_slice(&record.payload);
                 while let Some(message) = take_handshake_message(&mut buffer)? {
                     match message[0] {
                         TLS_HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS => {
+                            ensure!(
+                                !encrypted_extensions_seen && certificate_public_key.is_none(),
+                                "REALITY EncryptedExtensions out of order or duplicate"
+                            );
+                            encrypted_extensions_seen = true;
                             // Parsed for validation; the negotiated ALPN is not consumed.
-                            parse_encrypted_extensions(&message)
+                            parse_encrypted_extensions(&message, offer)
                                 .context("parse REALITY EncryptedExtensions")?;
                             transcript.update(&message);
                         }
                         TLS_HANDSHAKE_TYPE_CERTIFICATE => {
+                            ensure!(
+                                encrypted_extensions_seen,
+                                "REALITY Certificate arrived before EncryptedExtensions"
+                            );
+                            ensure!(
+                                certificate_public_key.is_none(),
+                                "REALITY server sent duplicate Certificate"
+                            );
                             let certificate = parse_certificate_message(&message)
                                 .context("parse REALITY Certificate")?;
                             let public_key = verify_reality_certificate(&certificate, auth_key)
@@ -633,6 +818,10 @@ async fn read_server_handshake_messages(
                             transcript.update(&message);
                         }
                         TLS_HANDSHAKE_TYPE_CERTIFICATE_VERIFY => {
+                            ensure!(
+                                !certificate_verified,
+                                "REALITY server sent duplicate CertificateVerify"
+                            );
                             let public_key = certificate_public_key
                                 .context("REALITY CertificateVerify arrived before Certificate")?;
                             verify_certificate_verify(
@@ -642,9 +831,22 @@ async fn read_server_handshake_messages(
                                 &message,
                             )
                             .context("verify REALITY CertificateVerify")?;
+                            certificate_verified = true;
                             transcript.update(&message);
                         }
                         TLS_HANDSHAKE_TYPE_FINISHED => {
+                            // The Finished MAC only proves the peer
+                            // shares the ECDHE secret; without a
+                            // verified REALITY Certificate +
+                            // CertificateVerify any MITM that
+                            // terminates TLS could impersonate the
+                            // server. Require both first.
+                            ensure!(
+                                encrypted_extensions_seen
+                                    && certificate_public_key.is_some()
+                                    && certificate_verified,
+                                "REALITY server Finished arrived without verified Certificate/CertificateVerify"
+                            );
                             verify_finished(
                                 suite.hash_kind(),
                                 server_handshake_secret,
@@ -653,6 +855,15 @@ async fn read_server_handshake_messages(
                             )
                             .context("verify REALITY server Finished")?;
                             transcript.update(&message);
+                            // Anything after Finished in the
+                            // handshake flight is not a valid
+                            // message (NewSessionTicket travels
+                            // under application keys); do not
+                            // silently drop it (audit9 L2).
+                            ensure!(
+                                buffer.is_empty(),
+                                "REALITY trailing handshake bytes after Finished"
+                            );
                             return Ok(());
                         }
                         other => bail!("unexpected REALITY server handshake message type {other}"),
@@ -669,6 +880,10 @@ fn take_handshake_message(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let message_len = read_u24_at(buffer, 1, "REALITY handshake message length")? as usize;
+    ensure!(
+        message_len <= 1024 * 1024,
+        "REALITY handshake message exceeds size bound"
+    );
     let total_len = 4 + message_len;
     if buffer.len() < total_len {
         return Ok(None);
@@ -676,13 +891,125 @@ fn take_handshake_message(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
     Ok(Some(buffer.drain(..total_len).collect()))
 }
 
+/// The parts of our ClientHello the server's selections must
+/// be validated against.
+struct ClientHelloOffer {
+    session_id: Vec<u8>,
+    cipher_suites: Vec<u16>,
+    key_share_groups: Vec<u16>,
+    alpn_protocols: Vec<Vec<u8>>,
+    extension_types: Vec<u16>,
+}
+
+fn parse_client_hello_offer(raw: &[u8]) -> Result<ClientHelloOffer> {
+    ensure!(raw.len() >= 4 && raw[0] == 1, "invalid ClientHello");
+    ensure!(
+        read_u24_at(raw, 1, "ClientHello length")? as usize + 4 == raw.len(),
+        "ClientHello length mismatch"
+    );
+    let mut offset = 4 + 2 + 32; // legacy_version + random
+    ensure!(offset < raw.len(), "truncated ClientHello session id");
+    let session_id_len = raw[offset] as usize;
+    offset += 1;
+    ensure!(
+        offset + session_id_len <= raw.len(),
+        "truncated ClientHello session id"
+    );
+    let session_id = raw[offset..offset + session_id_len].to_vec();
+    offset += session_id_len;
+    let ciphers_len = read_u16_at(raw, offset, "ClientHello cipher suites length")? as usize;
+    offset += 2;
+    ensure!(
+        ciphers_len.is_multiple_of(2) && offset + ciphers_len <= raw.len(),
+        "truncated ClientHello cipher suites"
+    );
+    let mut cipher_suites = Vec::new();
+    for pair in raw[offset..offset + ciphers_len].as_chunks::<2>().0 {
+        cipher_suites.push(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    offset += ciphers_len;
+    ensure!(offset < raw.len(), "truncated ClientHello compression");
+    let compression_len = raw[offset] as usize;
+    offset += 1 + compression_len;
+    let extensions_len = read_u16_at(raw, offset, "ClientHello extensions length")? as usize;
+    offset += 2;
+    let extensions_end = offset + extensions_len;
+    ensure!(
+        extensions_end == raw.len(),
+        "ClientHello extensions length mismatch"
+    );
+    let mut offer = ClientHelloOffer {
+        session_id,
+        cipher_suites,
+        key_share_groups: Vec::new(),
+        alpn_protocols: Vec::new(),
+        extension_types: Vec::new(),
+    };
+    while offset < extensions_end {
+        let extension_type = read_u16_at(raw, offset, "ClientHello extension type")?;
+        let extension_len = read_u16_at(raw, offset + 2, "ClientHello extension length")? as usize;
+        let data_start = offset + 4;
+        let data_end = data_start + extension_len;
+        ensure!(
+            data_end <= extensions_end,
+            "truncated ClientHello extension"
+        );
+        let data = &raw[data_start..data_end];
+        offer.extension_types.push(extension_type);
+        match extension_type {
+            51 => {
+                // key_share: list length, then group/length/key.
+                let list_len = read_u16_at(data, 0, "ClientHello key_share list length")? as usize;
+                ensure!(
+                    list_len + 2 == data.len(),
+                    "ClientHello key_share length mismatch"
+                );
+                let mut entry = 2;
+                while entry < data.len() {
+                    let group = read_u16_at(data, entry, "ClientHello key_share group")?;
+                    let key_len =
+                        read_u16_at(data, entry + 2, "ClientHello key_share length")? as usize;
+                    ensure!(
+                        entry + 4 + key_len <= data.len(),
+                        "truncated ClientHello key_share entry"
+                    );
+                    offer.key_share_groups.push(group);
+                    entry += 4 + key_len;
+                }
+            }
+            16 => {
+                let list_len = read_u16_at(data, 0, "ClientHello ALPN list length")? as usize;
+                ensure!(
+                    list_len + 2 == data.len(),
+                    "ClientHello ALPN length mismatch"
+                );
+                let mut entry = 2;
+                while entry < data.len() {
+                    let protocol_len = data[entry] as usize;
+                    ensure!(
+                        protocol_len > 0 && entry + 1 + protocol_len <= data.len(),
+                        "truncated ClientHello ALPN protocol"
+                    );
+                    offer
+                        .alpn_protocols
+                        .push(data[entry + 1..entry + 1 + protocol_len].to_vec());
+                    entry += 1 + protocol_len;
+                }
+            }
+            _ => {}
+        }
+        offset = data_end;
+    }
+    Ok(offer)
+}
+
 struct ParsedServerHello {
     cipher_suite: u16,
     x25519_public_key: [u8; 32],
 }
 
-fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
-    ensure!(raw.len() >= 4 + 2 + 32 + 1, "truncated REALITY ServerHello");
+fn parse_server_hello(raw: &[u8], offer: &ClientHelloOffer) -> Result<ParsedServerHello> {
+    ensure!(raw.len() > 4 + 2 + 32, "truncated REALITY ServerHello");
     ensure!(raw[0] == 2, "REALITY expected ServerHello");
     let declared_len = read_u24_at(raw, 1, "REALITY ServerHello length")? as usize;
     ensure!(
@@ -715,12 +1042,28 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
         "truncated REALITY ServerHello session id length"
     );
     let session_id_len = raw[offset] as usize;
-    offset += 1 + session_id_len;
+    offset += 1;
+    ensure!(
+        offset + session_id_len <= raw.len(),
+        "truncated REALITY ServerHello session id"
+    );
+    // TLS 1.3 legacy_session_id_echo must echo ours exactly;
+    // a mismatch means this ServerHello answers a different
+    // ClientHello (or a middlebox spliced it).
+    ensure!(
+        raw[offset..offset + session_id_len] == offer.session_id[..],
+        "REALITY ServerHello session id does not echo the ClientHello"
+    );
+    offset += session_id_len;
     ensure!(
         offset + 3 <= raw.len(),
         "truncated REALITY ServerHello selected cipher"
     );
     let cipher_suite = read_u16_at(raw, offset, "REALITY ServerHello cipher suite")?;
+    ensure!(
+        offer.cipher_suites.contains(&cipher_suite),
+        "REALITY ServerHello cipher suite 0x{cipher_suite:04x} was not offered"
+    );
     offset += 2;
     ensure!(
         raw[offset] == 0,
@@ -738,6 +1081,7 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
     );
     let mut tls13 = false;
     let mut x25519_public_key = None;
+    let mut seen_extensions: Vec<u16> = Vec::new();
     while offset < extensions_end {
         let extension_type = read_u16_at(raw, offset, "REALITY ServerHello extension type")?;
         let extension_len =
@@ -748,6 +1092,14 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
             data_end <= extensions_end,
             "truncated REALITY ServerHello extension"
         );
+        // RFC 8446: an extension type must not appear twice.
+        // Last-wins parsing let a spliced second key_share or
+        // supported_versions override the first.
+        ensure!(
+            !seen_extensions.contains(&extension_type),
+            "REALITY ServerHello has duplicate extension {extension_type}"
+        );
+        seen_extensions.push(extension_type);
         let data = &raw[data_start..data_end];
         match extension_type {
             43 => {
@@ -767,6 +1119,10 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
                     "REALITY ServerHello key_share length mismatch"
                 );
                 ensure!(
+                    offer.key_share_groups.contains(&group),
+                    "REALITY ServerHello key_share group {group} was not offered"
+                );
+                ensure!(
                     group == TLS_GROUP_X25519,
                     "REALITY only supports X25519 server key_share for outbound"
                 );
@@ -778,7 +1134,10 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
                 key.copy_from_slice(&data[4..]);
                 x25519_public_key = Some(key);
             }
-            _ => {}
+            // Only supported_versions and key_share may appear
+            // in a TLS 1.3 ServerHello (pre_shared_key would
+            // mean PSK resumption, which we never offered).
+            other => bail!("unexpected REALITY ServerHello extension {other}"),
         }
         offset = data_end;
     }
@@ -789,7 +1148,7 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
     })
 }
 
-fn parse_encrypted_extensions(message: &[u8]) -> Result<Option<Vec<u8>>> {
+fn parse_encrypted_extensions(message: &[u8], offer: &ClientHelloOffer) -> Result<Option<Vec<u8>>> {
     ensure!(
         message.len() >= 6 && message[0] == TLS_HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS,
         "invalid REALITY EncryptedExtensions"
@@ -812,6 +1171,7 @@ fn parse_encrypted_extensions(message: &[u8]) -> Result<Option<Vec<u8>>> {
         "REALITY EncryptedExtensions extensions length mismatch"
     );
     let mut selected_alpn = None;
+    let mut seen_extensions: Vec<u16> = Vec::new();
     while offset < extensions_end {
         let extension_type = read_u16_at(
             message,
@@ -829,8 +1189,41 @@ fn parse_encrypted_extensions(message: &[u8]) -> Result<Option<Vec<u8>>> {
             data_end <= extensions_end,
             "truncated REALITY EncryptedExtensions extension"
         );
+        ensure!(
+            !seen_extensions.contains(&extension_type),
+            "REALITY EncryptedExtensions has duplicate extension {extension_type}"
+        );
+        seen_extensions.push(extension_type);
+        // EncryptedExtensions may only answer extensions the
+        // ClientHello actually offered, and only the extension
+        // types RFC 8446 permits there: key_share (51),
+        // supported_versions (43) and friends belong to
+        // ServerHello and must not reappear here (audit9 L-R3).
+        ensure!(
+            offer.extension_types.contains(&extension_type),
+            "REALITY EncryptedExtensions extension {extension_type} was not offered"
+        );
+        ensure!(
+            matches!(extension_type, 0 | 1 | 10 | 14 | 15 | 16 | 19 | 20 | 28),
+            "REALITY EncryptedExtensions extension {extension_type} is not permitted there"
+        );
+        if extension_type == 0 {
+            ensure!(
+                extension_len == 0,
+                "REALITY EncryptedExtensions server_name must be empty"
+            );
+        }
         if extension_type == 16 {
-            selected_alpn = Some(parse_selected_alpn(&message[data_start..data_end])?);
+            let selected = parse_selected_alpn(&message[data_start..data_end])?;
+            // The selected ALPN must be one we offered. (No
+            // ALPN extension at all stays acceptable: a server
+            // with no overlap omits it, and REALITY peers in
+            // the wild do; the caller does not consume ALPN.)
+            ensure!(
+                offer.alpn_protocols.contains(&selected),
+                "REALITY selected ALPN was not offered"
+            );
+            selected_alpn = Some(selected);
         }
         offset = data_end;
     }
@@ -863,7 +1256,12 @@ fn parse_certificate_message(message: &[u8]) -> Result<Vec<u8>> {
     );
     let mut offset = 4;
     let request_context_len = message[offset] as usize;
-    offset += 1 + request_context_len;
+    // Server Certificate request_context is always empty.
+    ensure!(
+        request_context_len == 0,
+        "REALITY Certificate request_context must be empty"
+    );
+    offset += 1;
     ensure!(
         offset + 3 <= message.len(),
         "truncated REALITY Certificate list length"
@@ -875,13 +1273,38 @@ fn parse_certificate_message(message: &[u8]) -> Result<Vec<u8>> {
         list_end == message.len(),
         "REALITY Certificate list length mismatch"
     );
-    let cert_len = read_u24_at(message, offset, "REALITY Certificate entry length")? as usize;
-    offset += 3;
+    // Validate every entry's framing, not just the first
+    // certificate: trailing garbage after the first entry was
+    // previously accepted unseen.
+    let mut first_certificate = None;
+    while offset < list_end {
+        let cert_len = read_u24_at(message, offset, "REALITY Certificate entry length")? as usize;
+        offset += 3;
+        ensure!(
+            cert_len > 0 && offset + cert_len + 2 <= list_end,
+            "truncated REALITY Certificate entry"
+        );
+        if first_certificate.is_none() {
+            first_certificate = Some(message[offset..offset + cert_len].to_vec());
+        }
+        offset += cert_len;
+        let extensions_len = read_u16_at(
+            message,
+            offset,
+            "REALITY Certificate entry extensions length",
+        )? as usize;
+        offset += 2;
+        ensure!(
+            offset + extensions_len <= list_end,
+            "truncated REALITY Certificate entry extensions"
+        );
+        offset += extensions_len;
+    }
     ensure!(
-        offset + cert_len + 2 <= list_end,
-        "truncated REALITY Certificate entry"
+        offset == list_end,
+        "REALITY Certificate list has trailing bytes"
     );
-    Ok(message[offset..offset + cert_len].to_vec())
+    first_certificate.context("REALITY Certificate list is empty")
 }
 
 fn verify_reality_certificate(certificate: &[u8], auth_key: &[u8; 32]) -> Result<[u8; 32]> {
@@ -891,7 +1314,7 @@ fn verify_reality_certificate(certificate: &[u8], auth_key: &[u8; 32]) -> Result
     hmac.update(&public_key);
     let expected = hmac.finalize().into_bytes();
     ensure!(
-        signature == expected.as_slice(),
+        crate::protocol::constant_time_eq(&signature, expected.as_slice()),
         "REALITY certificate HMAC signature mismatch"
     );
     Ok(public_key)
@@ -921,7 +1344,8 @@ fn certificate_public_key_and_signature(certificate: &[u8]) -> Result<([u8; 32],
         "REALITY certificate signature is not final element"
     );
     ensure!(
-        certificate[signature.content_start] == 0,
+        signature.content_end > signature.content_start
+            && certificate[signature.content_start] == 0,
         "REALITY certificate signature has unused bits"
     );
     let signature_bytes = certificate[signature.content_start + 1..signature.content_end].to_vec();
@@ -951,8 +1375,8 @@ fn certificate_public_key_and_signature(certificate: &[u8]) -> Result<([u8; 32],
         "REALITY certificate SPKI has trailing data"
     );
     ensure!(
-        certificate[bit_string.content_start] == 0
-            && bit_string.content_end == bit_string.content_start + 33,
+        bit_string.content_end == bit_string.content_start + 33
+            && certificate[bit_string.content_start] == 0,
         "REALITY certificate Ed25519 public key length mismatch"
     );
     let mut public_key = [0u8; 32];
@@ -960,15 +1384,27 @@ fn certificate_public_key_and_signature(certificate: &[u8]) -> Result<([u8; 32],
     Ok((public_key, signature_bytes))
 }
 
-fn certificate_tbs_spki<'a>(certificate: &'a [u8], tbs: &DerElement) -> Result<DerElement> {
+fn certificate_tbs_spki(certificate: &[u8], tbs: &DerElement) -> Result<DerElement> {
     let mut offset = tbs.content_start;
+    ensure!(
+        offset < tbs.content_end && offset < certificate.len(),
+        "REALITY certificate TBS is empty"
+    );
     if certificate[offset] == 0xa0 {
         offset = read_der_element(certificate, offset)?.end;
     }
     for _ in 0..5 {
         offset = read_der_element(certificate, offset)?.end;
+        ensure!(
+            offset <= tbs.content_end,
+            "REALITY certificate TBS element crosses TBS boundary"
+        );
     }
     let spki = read_der_element(certificate, offset)?;
+    ensure!(
+        spki.end <= tbs.content_end,
+        "REALITY certificate SPKI crosses TBS boundary"
+    );
     ensure!(
         spki.tag == 0x30,
         "REALITY certificate subjectPublicKeyInfo is not SEQUENCE"
@@ -1008,7 +1444,9 @@ fn verify_certificate_verify(
     let key = VerifyingKey::from_bytes(public_key).context("load REALITY Ed25519 public key")?;
     let signature =
         Signature::try_from(&message[8..]).context("load REALITY CertificateVerify signature")?;
-    key.verify(&signed, &signature)
+    // verify_strict rejects small-order A and cofactor
+    // malleability that plain verify accepts (audit9 L5).
+    key.verify_strict(&signed, &signature)
         .context("REALITY CertificateVerify signature mismatch")?;
     let _ = hash_kind;
     Ok(())
@@ -1031,7 +1469,7 @@ fn verify_finished(
     );
     let expected = finished_verify_data(hash_kind, base_key, transcript_hash)?;
     ensure!(
-        finished[4..] == expected,
+        crate::protocol::constant_time_eq(&finished[4..], &expected),
         "REALITY Finished verify_data mismatch"
     );
     Ok(())
@@ -1087,7 +1525,25 @@ where
     let Some(()) = read_exact_or_eof(reader, &mut header).await? else {
         return Ok(None);
     };
+    // legacy_record_version is always 0x0303 in TLS 1.3
+    // records (RFC 8446 §5.1); anything else is not a record
+    // this peer should be sending.
+    ensure!(
+        header[1] == 0x03 && header[2] == 0x03,
+        "REALITY record version must be 0x0303"
+    );
     let payload_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    // TLSCiphertext max is 2^14 + 256; TLSPlaintext max 2^14.
+    // A larger claim is rejected before allocating/reading it.
+    let max_payload = if header[0] == TLS_CONTENT_TYPE_APPLICATION_DATA {
+        TLS_MAX_PLAINTEXT_LEN + 256
+    } else {
+        TLS_MAX_PLAINTEXT_LEN
+    };
+    ensure!(
+        payload_len <= max_payload,
+        "REALITY record payload {payload_len} exceeds TLS limit"
+    );
     payload.resize(payload_len, 0);
     reader
         .read_exact(payload)
@@ -1128,28 +1584,53 @@ struct RecordCipher {
     sequence: u64,
 }
 
-const CONTROL_QUEUE: usize = 8;
+/// Merged outbound control state (audit9 L-01). The old
+/// bounded channel coalesced by dropping a KeyUpdate whenever
+/// anything was queued, which silently swallowed a
+/// KeyUpdateRequest behind a plain KeyUpdate: the peer was
+/// never asked to rekey. Here the two kinds merge by strength
+/// (request_update=1 wins) and CloseNotify is a separate flag,
+/// so nothing load-bearing can be dropped and the state is
+/// O(1) under a KeyUpdate flood.
+#[derive(Default)]
+struct ControlQueue {
+    state: Mutex<(Option<u8>, bool)>,
+    notify: Notify,
+}
 
-/// Enqueue a control command without ever blocking the inbound
-/// pump. KeyUpdate coalesces: if anything is already queued,
-/// another KeyUpdate adds nothing the outbound pump will not
-/// already do (it rekeys once per command, and the peer's
-/// request is satisfied by the queued one), so extras drop.
-/// That also guarantees a later CloseNotify always finds a
-/// slot — the queue can hold at most one KeyUpdate plus the
-/// CloseNotify. CloseNotify itself try_sends and drops only
-/// if the outbound pump is already gone, in which case the
-/// stream is closing anyway.
-fn try_send_control(control: &Sender<OutboundControl>, command: OutboundControl) {
-    if matches!(command, OutboundControl::KeyUpdate) && control.capacity() < CONTROL_QUEUE {
-        return;
+impl ControlQueue {
+    fn take(&self) -> (Option<u8>, bool) {
+        std::mem::take(&mut *self.state.lock().unwrap_or_else(|e| e.into_inner()))
     }
-    let _ = control.try_send(command);
+}
+
+fn try_send_control(control: &ControlQueue, command: OutboundControl) {
+    {
+        let mut state = control.state.lock().unwrap_or_else(|e| e.into_inner());
+        match command {
+            OutboundControl::KeyUpdate => {
+                state.0 = Some(state.0.unwrap_or(0));
+            }
+            OutboundControl::KeyUpdateRequest => {
+                state.0 = Some(1);
+            }
+            OutboundControl::CloseNotify => {
+                state.1 = true;
+            }
+        }
+    }
+    control.notify.notify_one();
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum OutboundControl {
+    /// Answer a peer KeyUpdate(request_update=1): rekey our
+    /// send direction, request_update=0.
     KeyUpdate,
+    /// Our inbound direction nears its AEAD record limit:
+    /// rekey our send direction and ask the peer to rekey
+    /// theirs (request_update=1).
+    KeyUpdateRequest,
     CloseNotify,
 }
 
@@ -1174,6 +1655,12 @@ impl RecordCipher {
             iv: nonce_iv,
             sequence: 0,
         })
+    }
+
+    /// True when encrypting `headroom` more records would
+    /// reach the suite's AEAD record limit.
+    fn key_update_due(&self, headroom: u64) -> bool {
+        self.sequence.saturating_add(headroom) >= self.suite.record_limit()
     }
 
     fn encrypt_record(&mut self, inner_content_type: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
@@ -1207,7 +1694,10 @@ impl RecordCipher {
             .seal_in_place_separate_tag(nonce, Aad::from(&header), &mut out[body_start..])
             .map_err(|_| anyhow::anyhow!("seal REALITY TLS record"))?;
         out.extend_from_slice(tag.as_ref());
-        self.sequence += 1;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .context("REALITY record sequence overflow")?;
         Ok(())
     }
 
@@ -1227,7 +1717,18 @@ impl RecordCipher {
             .open_in_place(nonce, Aad::from(&header), payload)
             .map_err(|_| anyhow::anyhow!("open REALITY TLS record"))?
             .len();
-        self.sequence += 1;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .context("REALITY record sequence overflow")?;
+        // TLSInnerPlaintext is at most 16384 content bytes plus
+        // the content-type byte (padding aside); a larger inner
+        // plaintext is a protocol violation even when the
+        // ciphertext fit the record bound (audit9 L3).
+        ensure!(
+            plain_len <= TLS_MAX_PLAINTEXT_LEN + 1,
+            "REALITY decrypted record exceeds TLS plaintext bound"
+        );
         payload.truncate(plain_len);
 
         let content_type_offset = payload
@@ -1283,7 +1784,7 @@ struct CipherSuite {
 impl CipherSuite {
     fn from_id(id: u16) -> Result<Self> {
         ensure!(
-            matches!(id, 0x1301 | 0x1302 | 0x1303),
+            matches!(id, 0x1301..=0x1303),
             "unsupported REALITY cipher suite 0x{id:04x}"
         );
         Ok(Self { id })
@@ -1306,6 +1807,20 @@ impl CipherSuite {
 
     fn tag_len(self) -> usize {
         16
+    }
+
+    /// AEAD confidentiality record limit per traffic key.
+    /// AES-GCM: 2^24 records (RFC 8446 Appendix B / NIST
+    /// bound; the same value rustls uses). ChaCha20-Poly1305
+    /// has no practical bound (rustls: unlimited); 2^32 is a
+    /// conservative rekey point that still never fires in
+    /// practice before connection churn, and KeyUpdate is
+    /// mandatory-to-receive in TLS 1.3.
+    fn record_limit(self) -> u64 {
+        match self.id {
+            0x1303 => 1 << 32,
+            _ => 1 << 24,
+        }
     }
 }
 
@@ -1540,10 +2055,14 @@ fn read_der_element(bytes: &[u8], offset: usize) -> Result<DerElement> {
         ensure!(len_len > 0, "indefinite DER length is not supported");
         ensure!(len_len <= 4, "DER length field is too large");
         ensure!(offset + 2 + len_len <= bytes.len(), "truncated DER length");
+        // DER lengths are minimal: long form only for >= 128
+        // and never with a leading zero byte (audit9 L4).
+        ensure!(bytes[offset + 2] != 0, "non-minimal DER length encoding");
         let mut len = 0usize;
         for &byte in &bytes[offset + 2..offset + 2 + len_len] {
             len = (len << 8) | byte as usize;
         }
+        ensure!(len >= 128, "non-minimal DER length encoding");
         (len, offset + 2 + len_len)
     };
     let content_end = content_start + len;

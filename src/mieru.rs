@@ -7,11 +7,11 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -38,7 +38,7 @@ use pattern::{random_padding, write_with_possible_fragment};
 use socks::{
     SOCKS_CMD_CONNECT, SOCKS_CMD_UDP_ASSOCIATE, SOCKS_NO_ACCEPTABLE, SOCKS_NO_AUTH, SOCKS_VERSION,
     SocksRequest, read_packet_over_stream, read_socks_greeting, read_socks_request,
-    read_socks_request_raw, read_socks_response_raw, write_packet_over_stream,
+    read_socks_request_raw, read_socks_response_raw, write_packet_over_stream_counted,
     write_socks_reply_with_bind,
 };
 use wire::{
@@ -49,7 +49,36 @@ use wire::{
     OPEN_SESSION_RESPONSE, PACKET_METADATA_LEN, PACKET_OVERHEAD, PACKET_RETRANSMIT_INTERVAL_MS,
     STATUS_OK, decode_mieru_packet_segment, decode_mieru_packet_segment_for_server,
     encode_mieru_packet_segment, read_first_server_segment, read_mieru_segment,
+    replay_checked_protocol,
 };
+
+/// UDP (packet) sessions with no inbound segment for this long
+/// are expired: heartbeats arrive every ~5s, so 120s is 24
+/// missed beats. Without expiry a vanished/spoofed peer pinned
+/// the session, its socket and a heartbeat stream forever.
+const PACKET_SESSION_IDLE_SECS: u64 = 120;
+/// Concurrent packet-server packet handlers. Excess packets are
+/// dropped (UDP retransmission recovers) instead of queueing
+/// unboundedly behind trial decryption.
+const MAX_PACKET_HANDLERS: usize = 256;
+/// Staging depth between the stream read loop and one session's
+/// receive-budget wait (see route_session_segment).
+const STREAM_STAGING_QUEUE: usize = 64;
+
+fn unix_secs_now() -> u64 {
+    // Monotonic seconds (name kept for call sites): idle expiry
+    // must not jump with wall-clock adjustments.
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
+fn next_entry_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 pub const MIERU_DEFAULT_MTU: usize = 1400;
 const DEFAULT_MTU: usize = MIERU_DEFAULT_MTU;
@@ -101,15 +130,28 @@ fn try_send_ack_command(tx: &mpsc::Sender<SessionCommand>, command: SessionComma
 const PACKET_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_RECEIVE_BYTES: usize = 1024 * 1024;
 const RECEIVE_ITEM_OVERHEAD: usize = std::mem::size_of::<ReceivedPayload>() + 64;
+/// Bounded inbound queue depth. Every queued payload holds a
+/// ReceiveFlow permit of at least RECEIVE_ITEM_OVERHEAD bytes
+/// against SESSION_RECEIVE_BYTES, so the byte budget already
+/// caps live items below this depth; the channel bound is a
+/// hard backstop that can never be the binding constraint in
+/// correct operation (try_send failure drops + frees permit).
+const SESSION_INBOUND_QUEUE: usize = SESSION_RECEIVE_BYTES / RECEIVE_ITEM_OVERHEAD + 16;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MieruUser {
     pub username: String,
     pub password: String,
     pub hashed_password: Option<[u8; MIERU_KEY_LEN]>,
 }
+impl std::fmt::Debug for MieruUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MieruUser").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MieruClientConfig {
     pub listen: SocketAddr,
     pub server_host: String,
@@ -118,13 +160,25 @@ pub struct MieruClientConfig {
     pub password: String,
     pub hashed_password: Option<[u8; MIERU_KEY_LEN]>,
     pub mtu: usize,
+    /// SOCKS UDP associate gate (mihomo `udp`).
+    pub udp: bool,
     pub transport: MieruTransport,
     pub traffic_pattern: Option<MieruTrafficPattern>,
 }
+impl std::fmt::Debug for MieruClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MieruClientConfig").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MieruServerConfig {
     pub listen: SocketAddr,
+    /// Standalone servers block private/reserved destinations
+    /// (SSRF guard) unless this is set. Ignored when an embedder
+    /// installs its own router on the core (NodeRS path).
+    pub allow_private_destinations: bool,
     pub username: String,
     pub password: String,
     pub users: Vec<MieruUser>,
@@ -133,18 +187,31 @@ pub struct MieruServerConfig {
     pub transport: MieruTransport,
     pub traffic_pattern: Option<MieruTrafficPattern>,
 }
+impl std::fmt::Debug for MieruServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MieruServerConfig").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum MieruTransport {
+    #[default]
     Tcp,
     Udp,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct MieruUserSecret {
     username: String,
     password: String,
     hashed_password: [u8; KEY_LEN],
+}
+impl std::fmt::Debug for MieruUserSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MieruUserSecret").finish_non_exhaustive()
+    }
 }
 
 struct MieruStreamWriter<W = OwnedWriteHalf> {
@@ -174,7 +241,7 @@ struct MieruPacketPeer {
 
 impl MieruPacketPeer {
     fn decode(
-        &mut self,
+        &self,
         packet: &[u8],
         key_epoch: u64,
         user_hint_mandatory: bool,
@@ -193,11 +260,14 @@ impl MieruPacketPeer {
                 || check_user_from_hint(self.user.username.as_bytes(), &packet[..NONCE_LEN]),
             "Mieru UDP user hint did not match cached user"
         );
-        let segment = decode_mieru_packet_segment(&mut self.cipher, packet)?;
-        if segment.metadata.protocol() == OPEN_SESSION_REQUEST {
-            replay.check_and_store(&packet[..PACKET_METADATA_LEN])?;
+        // Packet ciphers are stateless (nonce travels with the
+        // packet), so decode on a clone: callers can drop the
+        // peers lock before the AEAD work.
+        let mut cipher = self.cipher.clone();
+        let segment = decode_mieru_packet_segment(&mut cipher, packet)?;
+        if replay_checked_protocol(segment.metadata.protocol()) {
+            replay.check_and_store(&self.user.hashed_password, &packet[..PACKET_METADATA_LEN])?;
         }
-        self.last_rx = Instant::now();
         Ok(segment)
     }
 }
@@ -218,11 +288,21 @@ enum MieruAnyWriter {
     Packet(MieruPacketWriter),
 }
 
+type SendPermitFuture =
+    Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>> + Send>>;
+type SendReserveFuture = Pin<
+    Box<
+        dyn Future<Output = Result<mpsc::OwnedPermit<SessionCommand>, mpsc::error::SendError<()>>>
+            + Send,
+    >,
+>;
+
 pub struct MieruSession {
-    // Inbound stays unbounded-channel but byte-bounded by the
-    // ReceiveFlow semaphore: every queued payload holds a
-    // permit against SESSION_RECEIVE_BYTES.
-    inbound: mpsc::UnboundedReceiver<ReceivedPayload>,
+    // Inbound is byte-bounded by the ReceiveFlow semaphore
+    // (every queued payload holds a permit against
+    // SESSION_RECEIVE_BYTES) and depth-bounded by
+    // SESSION_INBOUND_QUEUE as a hard backstop.
+    inbound: mpsc::Receiver<ReceivedPayload>,
     outbound: mpsc::Sender<SessionCommand>,
     read_buffer: Vec<u8>,
     read_pos: usize,
@@ -230,30 +310,13 @@ pub struct MieruSession {
     receive_flow: Option<(Arc<ReceiveFlow>, u8)>,
     close_sent: bool,
     send_budget: Arc<Semaphore>,
-    send_permit: Option<
-        Pin<
-            Box<
-                dyn Future<Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>> + Send,
-            >,
-        >,
-    >,
+    send_permit: Option<SendPermitFuture>,
     /// Send-budget permit held while waiting for an outbound
     /// queue slot, and that slot reservation itself: Data must
     /// backpressure (Pending), never drop or error, when the
     /// bounded outbound queue is momentarily full.
     send_budget_permit: Option<OwnedSemaphorePermit>,
-    send_reserve: Option<
-        Pin<
-            Box<
-                dyn Future<
-                        Output = Result<
-                            mpsc::OwnedPermit<SessionCommand>,
-                            mpsc::error::SendError<()>,
-                        >,
-                    > + Send,
-            >,
-        >,
-    >,
+    send_reserve: Option<SendReserveFuture>,
 }
 
 #[derive(Debug)]
@@ -290,13 +353,22 @@ type MieruSessionOwner = (Arc<str>, [u8; KEY_LEN]);
 
 #[derive(Clone)]
 struct MieruSessionEntry {
-    inbound: mpsc::UnboundedSender<ReceivedPayload>,
+    /// Unique per entry instance: a stale output task must not
+    /// remove a same-owner successor that reused the session ID.
+    id: u64,
+    /// Last inbound segment time (unix secs), for UDP idle expiry.
+    last_active: Arc<AtomicU64>,
+    inbound: mpsc::Sender<ReceivedPayload>,
     outbound: mpsc::Sender<SessionCommand>,
     ordered: bool,
     recv: Arc<Mutex<MieruReceiveState>>,
     flow: Arc<ReceiveFlow>,
     writer: Arc<Mutex<MieruAnyWriter>>,
     owner: Option<MieruSessionOwner>,
+    /// Stream (unordered) sessions: staging queue drained by a
+    /// per-session router task so waiting for this session's
+    /// receive budget does not stall the underlay read loop.
+    staging: Option<mpsc::Sender<(Vec<u8>, u32)>>,
 }
 
 impl MieruSessionEntry {
@@ -304,9 +376,49 @@ impl MieruSessionEntry {
         self.owner
             .as_ref()
             .is_some_and(|(username, hashed_password)| {
-                username.as_ref() == user.username && *hashed_password == user.hashed_password
+                username.as_ref() == user.username
+                    && crate::protocol::constant_time_eq(hashed_password, &user.hashed_password)
             })
     }
+
+    fn touch(&self) {
+        self.last_active.store(unix_secs_now(), Ordering::Relaxed);
+    }
+
+    fn idle_expired(&self) -> bool {
+        unix_secs_now().saturating_sub(self.last_active.load(Ordering::Relaxed))
+            > PACKET_SESSION_IDLE_SECS
+    }
+}
+
+/// Drain one stream session's staging queue: reserve receive
+/// budget (the wait that used to block the whole underlay read
+/// loop behind one slow consumer), deliver in order, then ack.
+fn spawn_stream_router(
+    inbound: mpsc::Sender<ReceivedPayload>,
+    outbound: mpsc::Sender<SessionCommand>,
+    flow: Arc<ReceiveFlow>,
+    ack_protocol: u8,
+) -> mpsc::Sender<(Vec<u8>, u32)> {
+    let (tx, mut rx) = mpsc::channel::<(Vec<u8>, u32)>(STREAM_STAGING_QUEUE);
+    crate::client_tasks::spawn_client_task(async move {
+        while let Some((payload, seq)) = rx.recv().await {
+            let Ok(reserved) = flow.reserve_stream(payload).await else {
+                return;
+            };
+            deliver_session_payload(&inbound, reserved);
+            flow.un_ack_seq
+                .store(seq.wrapping_add(1), Ordering::Relaxed);
+            try_send_ack_command(
+                &outbound,
+                SessionCommand::SendAck {
+                    protocol: ack_protocol,
+                    immediate: false,
+                },
+            );
+        }
+    });
+    tx
 }
 
 #[derive(Debug, Default)]
@@ -347,10 +459,7 @@ impl ReceiveFlow {
     }
 
     fn refresh(&self) -> (u32, u32) {
-        let _guard = self
-            .refresh_lock
-            .lock()
-            .expect("Mieru receive window lock poisoned");
+        let _guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
         let window = (self.budget.available_permits() / self.packet_size).min(
             usize::from(ACK_WINDOW_SIZE)
                 .saturating_sub(self.pending.load(Ordering::Relaxed) as usize),
@@ -424,8 +533,11 @@ impl MieruUser {
     }
 
     fn into_secret(self) -> MieruUserSecret {
-        let username = self.username.trim().to_string();
-        let password = self.password.trim().to_string();
+        // Verbatim: username/password are hash material on both
+        // ends; trimming here made spaced credentials derive a
+        // different key than the (untrimmed) client.
+        let username = self.username;
+        let password = self.password;
         let hashed_password = self
             .hashed_password
             .unwrap_or_else(|| hash_mieru_password(password.as_bytes(), username.as_bytes()));
@@ -451,16 +563,12 @@ impl MieruUserSecret {
     }
 }
 
-impl Default for MieruTransport {
-    fn default() -> Self {
-        Self::Tcp
-    }
-}
-
 impl MieruTransport {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "" | "tcp" | "stream" => Ok(Self::Tcp),
+            // audit19 L09: "raw" is the xray spelling of TCP
+            // (network: raw already meant TCP in compat).
+            "" | "tcp" | "stream" | "raw" => Ok(Self::Tcp),
             "udp" | "packet" => Ok(Self::Udp),
             other => bail!("unsupported Mieru transport: {other}"),
         }
@@ -469,7 +577,11 @@ impl MieruTransport {
 
 impl MieruClientConfig {
     fn mtu(&self) -> usize {
-        if self.mtu == 0 { DEFAULT_MTU } else { self.mtu }
+        if self.mtu == 0 {
+            DEFAULT_MTU
+        } else {
+            self.mtu.clamp(128, 32768)
+        }
     }
 
     fn hashed_password(&self) -> [u8; KEY_LEN] {
@@ -481,20 +593,37 @@ impl MieruClientConfig {
 
 impl MieruServerConfig {
     fn mtu(&self) -> usize {
-        if self.mtu == 0 { DEFAULT_MTU } else { self.mtu }
+        if self.mtu == 0 {
+            DEFAULT_MTU
+        } else {
+            self.mtu.clamp(128, 32768)
+        }
     }
 
     fn effective_users(&self) -> Vec<MieruUserSecret> {
         let mut users = Vec::new();
-        if !self.password.trim().is_empty() {
+        // Passwords are verbatim: a whitespace-only password
+        // is a real credential, not an absent one.
+        if !self.password.is_empty() {
             let username = if self.username.trim().is_empty() {
                 "default".to_string()
             } else {
-                self.username.trim().to_string()
+                self.username.clone()
             };
-            users.push(MieruUser::password(username, self.password.trim()).into_secret());
+            users.push(MieruUser::password(username, self.password.clone()).into_secret());
         }
         for user in &self.users {
+            // An entry with no username, or no password and no
+            // hashed password, can never authenticate safely:
+            // its hint is empty and its key derives from empty
+            // material. Drop it instead of offering it as a
+            // trial-decryption candidate.
+            if user.username.trim().is_empty()
+                || (user.password.is_empty() && user.hashed_password.is_none())
+            {
+                tracing::warn!("ignoring Mieru user entry with empty username/password");
+                continue;
+            }
             users.push(user.clone().into_secret());
         }
         users
@@ -512,10 +641,10 @@ impl SharedMieruClientSession {
     async fn get_or_connect(&self) -> Result<(ClientUnderlay, bool)> {
         {
             let guard = self.underlay.lock().await;
-            if let Some(underlay) = guard.as_ref() {
-                if underlay.is_alive().await {
-                    return Ok((underlay.clone(), true));
-                }
+            if let Some(underlay) = guard.as_ref()
+                && underlay.is_alive().await
+            {
+                return Ok((underlay.clone(), true));
             }
         }
 
@@ -740,7 +869,7 @@ impl MieruAnyWriter {
 
 impl MieruSession {
     fn new(
-        inbound: mpsc::UnboundedReceiver<ReceivedPayload>,
+        inbound: mpsc::Receiver<ReceivedPayload>,
         outbound: mpsc::Sender<SessionCommand>,
     ) -> Self {
         Self {
@@ -930,16 +1059,24 @@ pub async fn run_mieru_client_listener_with_core(
         "Mieru client listening on socks5://{}",
         listener.local_addr()?
     );
+    if let Ok(addr) = listener.local_addr() {
+        crate::listener::warn_if_non_loopback_client_listener("Mieru", addr);
+    }
+    let admission = crate::listener::LocalClientAdmission::new();
     let shared = Arc::new(SharedMieruClientSession::new(config));
     loop {
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept SOCKS client")?;
+        let Some(permit) = admission.try_admit() else {
+            continue;
+        };
         let shared = shared.clone();
         let core = core.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
+            let _permit = permit;
             if let Err(error) = handle_mieru_socks_client(stream, shared, core, peer).await {
-                tracing::warn!("Mieru SOCKS client {peer} failed: {error:?}");
+                crate::gated_warn!("Mieru SOCKS client {peer} failed: {error:?}");
             }
         });
     }
@@ -952,6 +1089,10 @@ pub async fn run_mieru_server(config: MieruServerConfig) -> Result<()> {
         .map(|user| CoreUser::password(user.username.clone(), user.core_credential()))
         .collect();
     let core = ProxyCore::new(core_users)?;
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     run_mieru_server_with_core(config, core).await
 }
 
@@ -973,6 +1114,10 @@ pub async fn run_mieru_server_listener_with_core(
     config: MieruServerConfig,
     core: ProxyCore,
 ) -> Result<()> {
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     let users: Arc<[MieruUserSecret]> = config.effective_users().into();
     ensure!(!users.is_empty(), "Mieru server has no configured users");
     ensure!(
@@ -994,7 +1139,7 @@ pub async fn run_mieru_server_listener_with_core(
         let user_hint_mandatory = config.user_hint_mandatory;
         let traffic_pattern = config.traffic_pattern.clone();
         let replay = replay.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             let _admission = admission;
             if let Err(error) = handle_mieru_underlay_server(
                 stream,
@@ -1008,7 +1153,7 @@ pub async fn run_mieru_server_listener_with_core(
             )
             .await
             {
-                tracing::warn!("Mieru underlay {peer} failed: {error:?}");
+                crate::gated_warn!("Mieru underlay {peer} failed: {error:?}");
             }
         });
     }
@@ -1019,6 +1164,10 @@ pub async fn run_mieru_packet_server_socket_with_core(
     config: MieruServerConfig,
     core: ProxyCore,
 ) -> Result<()> {
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     let users = config.effective_users();
     ensure!(!users.is_empty(), "Mieru server has no configured users");
     ensure!(
@@ -1029,12 +1178,15 @@ pub async fn run_mieru_packet_server_socket_with_core(
 }
 
 pub fn parse_mieru_user(value: &str) -> Result<MieruUser> {
-    let value = value.trim();
-    ensure!(!value.is_empty(), "Mieru user entry is empty");
+    // No trim: leading/trailing spaces are part of the credential
+    // (hash material); only emptiness is judged on the trimmed form.
+    ensure!(!value.trim().is_empty(), "Mieru user entry is empty");
     if let Some((username, password)) = value.split_once(':').or_else(|| value.split_once('=')) {
         ensure!(!username.trim().is_empty(), "Mieru username is empty");
-        ensure!(!password.trim().is_empty(), "Mieru user password is empty");
-        return Ok(MieruUser::password(username.trim(), password.trim()));
+        // Whitespace-only password is a real verbatim
+        // credential, matching the config `password` field.
+        ensure!(!password.is_empty(), "Mieru user password is empty");
+        return Ok(MieruUser::password(username, password));
     }
     Ok(MieruUser::password(value, value))
 }
@@ -1050,23 +1202,55 @@ async fn handle_mieru_socks_client(
     } else {
         shared.config.username.clone()
     };
-    let _session = if let Some(core) = core.as_ref() {
+    // The core session must reach the relay: without it the
+    // client path billed nothing, ignored rate limits, and
+    // never observed cancellation.
+    let core_session = if let Some(core) = core.as_ref() {
         Some(core.authenticate_from(&credential, peer).await?)
     } else {
         None
     };
-    let greeting = read_socks_greeting(&mut local).await?;
+    // One deadline for the whole pre-relay exchange (greeting,
+    // request, underlay connect, session open, request write,
+    // response read, including the stale-underlay retry): the
+    // greeting/request reads were bounded individually, but the
+    // greeting reply, open_session, the request write and the
+    // response read had no bound at all, so a blackhole peer on
+    // either side pinned the local client task forever — twice
+    // over when the retry re-ran the same stall.
+    let deadline = tokio::time::Instant::now() + crate::io_util::HANDSHAKE_TIMEOUT * 2;
+    let greeting = tokio::time::timeout_at(deadline, read_socks_greeting(&mut local))
+        .await
+        .context("Mieru SOCKS greeting timed out")??;
     if !greeting[2..].contains(&SOCKS_NO_AUTH) {
-        local
-            .write_all(&[SOCKS_VERSION, SOCKS_NO_ACCEPTABLE])
-            .await?;
+        let _ = tokio::time::timeout_at(
+            deadline,
+            local.write_all(&[SOCKS_VERSION, SOCKS_NO_ACCEPTABLE]),
+        )
+        .await;
         bail!("SOCKS client did not offer no-auth method");
     }
-    local.write_all(&[SOCKS_VERSION, SOCKS_NO_AUTH]).await?;
+    tokio::time::timeout_at(deadline, local.write_all(&[SOCKS_VERSION, SOCKS_NO_AUTH]))
+        .await
+        .context("Mieru SOCKS greeting reply timed out")??;
 
-    let request = read_socks_request_raw(&mut local).await?;
+    let request = tokio::time::timeout_at(deadline, read_socks_request_raw(&mut local))
+        .await
+        .context("Mieru SOCKS request timed out")??;
     let command = request[1];
-    let (mut session, response) = match async {
+    if command == SOCKS_CMD_UDP_ASSOCIATE && !shared.config.udp {
+        let _ = tokio::time::timeout_at(
+            deadline,
+            write_socks_reply_with_bind(
+                &mut local,
+                crate::socks::REPLY_COMMAND_NOT_SUPPORTED,
+                unspecified_v4(),
+            ),
+        )
+        .await;
+        bail!("Mieru UDP is disabled by client config");
+    }
+    let (mut session, response) = match tokio::time::timeout_at(deadline, async {
         let mut attempt = 0u8;
         loop {
             let (underlay, reused) = shared.get_or_connect().await?;
@@ -1089,15 +1273,31 @@ async fn handle_mieru_socks_client(
                 Err(error) => break Err(error),
             }
         }
-    }
+    })
     .await
     {
-        Ok(pair) => pair,
-        Err(error) => {
-            let _ = write_socks_reply_with_bind(
-                &mut local,
-                crate::socks::reply_code_for_proxy_error(&error),
-                unspecified_v4(),
+        Ok(Ok(pair)) => pair,
+        Ok(Err(error)) => {
+            let _ = tokio::time::timeout(
+                crate::io_util::HANDSHAKE_TIMEOUT,
+                write_socks_reply_with_bind(
+                    &mut local,
+                    crate::socks::reply_code_for_proxy_error(&error),
+                    unspecified_v4(),
+                ),
+            )
+            .await;
+            return Err(error);
+        }
+        Err(_) => {
+            let error = anyhow::anyhow!("Mieru SOCKS open timed out");
+            let _ = tokio::time::timeout(
+                crate::io_util::HANDSHAKE_TIMEOUT,
+                write_socks_reply_with_bind(
+                    &mut local,
+                    crate::socks::reply_code_for_proxy_error(&error),
+                    unspecified_v4(),
+                ),
             )
             .await;
             return Err(error);
@@ -1105,14 +1305,30 @@ async fn handle_mieru_socks_client(
     };
     match command {
         SOCKS_CMD_CONNECT => {
-            local.write_all(&response).await?;
+            tokio::time::timeout(
+                crate::io_util::HANDSHAKE_TIMEOUT,
+                local.write_all(&response),
+            )
+            .await
+            .context("Mieru SOCKS response write timed out")??;
             ensure!(response[1] == 0, "remote SOCKS CONNECT failed");
-            tokio::io::copy_bidirectional(&mut local, &mut session)
-                .await
-                .context("relay Mieru TCP stream")?;
+            match core_session {
+                Some(core_session) => {
+                    relay_bidirectional_counted(&mut local, &mut session, core_session, "Mieru")
+                        .await
+                        .context("relay Mieru TCP stream")?;
+                }
+                None => {
+                    tokio::io::copy_bidirectional(&mut local, &mut session)
+                        .await
+                        .context("relay Mieru TCP stream")?;
+                }
+            }
             Ok(())
         }
-        SOCKS_CMD_UDP_ASSOCIATE => handle_mieru_client_udp(local, session, response).await,
+        SOCKS_CMD_UDP_ASSOCIATE => {
+            handle_mieru_client_udp(local, session, response, core_session).await
+        }
         other => bail!("unsupported SOCKS command for Mieru client: {other:#x}"),
     }
 }
@@ -1121,31 +1337,47 @@ async fn handle_mieru_client_udp(
     mut control: TcpStream,
     session: MieruSession,
     response: Vec<u8>,
+    core_session: Option<CoreSession>,
 ) -> Result<()> {
     if response[1] != 0 {
-        control.write_all(&response).await?;
+        let _ = tokio::time::timeout(
+            crate::io_util::HANDSHAKE_TIMEOUT,
+            control.write_all(&response),
+        )
+        .await;
         bail!("remote SOCKS UDP ASSOCIATE failed");
     }
-    let bind_ip = match control.local_addr()?.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
+    let bind_ip = crate::protocol::associate_bind_ip(control.local_addr()?.ip());
     let udp = Arc::new(
         socket_protect::bind_udp(SocketAddr::new(bind_ip, 0))
             .await
             .with_context(|| format!("bind local Mieru UDP associate socket on {bind_ip}:0"))?,
     );
-    write_socks_reply_with_bind(&mut control, 0, udp.local_addr()?).await?;
+    tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        write_socks_reply_with_bind(&mut control, 0, udp.local_addr()?),
+    )
+    .await
+    .context("Mieru SOCKS bind reply timed out")??;
 
     let (mut session_reader, session_writer) = split(session);
     let session_writer = Arc::new(Mutex::new(session_writer));
     let peer = Arc::new(Mutex::new(None::<SocketAddr>));
+    // Lock the association to the first sender from the control
+    // connection's IP; later packets from elsewhere must not
+    // steal the downlink (same-NAT-IP senders remain
+    // indistinguishable, as with any SOCKS UDP associate).
+    // Fail-closed: without a known control IP nobody may use
+    // the association.
+    let control_ip = control.peer_addr().map(|addr| addr.ip()).ok();
+    let last_activity = Arc::new(AtomicU64::new(unix_secs_now()));
 
     let udp_to_tunnel = {
         let udp = udp.clone();
         let peer = peer.clone();
         let session_writer = session_writer.clone();
+        let last_activity = last_activity.clone();
+        let core_session = core_session.clone();
         async move {
             let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
@@ -1154,9 +1386,43 @@ async fn handle_mieru_client_udp(
                     Err(error) if is_ignorable_udp_recv_error(&error) => continue,
                     Err(error) => return Err(error.into()),
                 };
-                *peer.lock().await = Some(source);
-                write_packet_over_stream(&mut *session_writer.lock().await, &buffer[..read])
-                    .await?;
+                if !crate::protocol::udp_peer_allowed(control_ip, source.ip()) {
+                    continue;
+                }
+                // Parse before locking the reply peer: a
+                // malformed datagram must not claim the
+                // association. Payload length is the billed
+                // quantity (SOCKS header excluded, as elsewhere).
+                let payload_len = match uot::parse_socks_udp_packet(&buffer[..read]) {
+                    Ok((_target, payload)) => payload.len(),
+                    Err(_) => continue,
+                };
+                {
+                    let mut locked = peer.lock().await;
+                    match *locked {
+                        None => *locked = Some(source),
+                        Some(existing) if existing != source => continue,
+                        _ => {}
+                    }
+                }
+                last_activity.store(unix_secs_now(), Ordering::Relaxed);
+                if let Some(session) = &core_session {
+                    session.record_upload(payload_len).await?;
+                }
+                let (delivered, written) = write_packet_over_stream_counted(
+                    &mut *session_writer.lock().await,
+                    &buffer[..read],
+                )
+                .await;
+                if let Err(error) = written {
+                    if let Some(session) = &core_session {
+                        let delivered_payload = delivered
+                            .saturating_sub(read - payload_len)
+                            .min(payload_len);
+                        session.unrecord_upload(payload_len - delivered_payload);
+                    }
+                    return Err(error);
+                }
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
@@ -1166,15 +1432,48 @@ async fn handle_mieru_client_udp(
     let tunnel_to_udp = {
         let udp = udp.clone();
         let peer = peer.clone();
+        let last_activity = last_activity.clone();
+        let core_session = core_session.clone();
         async move {
             let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
+                // A malformed packet-over-stream frame means the
+                // stream is desynchronized; that stays fatal.
                 let read = read_packet_over_stream(&mut session_reader, &mut buffer).await?;
-                let peer = (*peer.lock().await).context("SOCKS UDP peer is not known yet")?;
-                udp.send_to(&buffer[..read], peer).await?;
+                // Downlink before any uplink: drop the packet,
+                // do not kill the association.
+                let Some(peer) = *peer.lock().await else {
+                    tracing::debug!("Mieru UDP downlink before peer known; dropping");
+                    continue;
+                };
+                let payload_len = match uot::parse_socks_udp_packet(&buffer[..read]) {
+                    Ok((_target, payload)) => payload.len(),
+                    Err(_) => continue,
+                };
+                last_activity.store(unix_secs_now(), Ordering::Relaxed);
+                if let Some(session) = &core_session {
+                    session.record_download(payload_len).await?;
+                }
+                if udp.send_to(&buffer[..read], peer).await.is_err()
+                    && let Some(session) = &core_session
+                {
+                    session.unrecord_download(payload_len);
+                }
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
+        }
+    };
+
+    let idle_expired = {
+        let last_activity = last_activity.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if unix_secs_now().saturating_sub(last_activity.load(Ordering::Relaxed)) > 300 {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
         }
     };
 
@@ -1188,13 +1487,31 @@ async fn handle_mieru_client_udp(
     };
 
     tokio::select! {
+        _ = async {
+            match &core_session {
+                Some(session) => session.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => Err(anyhow::anyhow!("core session cancelled")),
         result = udp_to_tunnel => result,
         result = tunnel_to_udp => result,
         result = control_closed => result,
+        result = idle_expired => result,
     }
 }
 
 async fn connect_mieru_underlay(config: &MieruClientConfig) -> Result<ClientUnderlay> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connect_mieru_underlay_inner(config),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect_mieru_underlay timed out"))?
+}
+
+async fn connect_mieru_underlay_inner(config: &MieruClientConfig) -> Result<ClientUnderlay> {
     if config.transport == MieruTransport::Udp {
         return connect_mieru_packet_underlay(config).await;
     }
@@ -1221,7 +1538,7 @@ async fn connect_mieru_underlay(config: &MieruClientConfig) -> Result<ClientUnde
     let closed = Arc::new(Mutex::new(None));
     let had_session = Arc::new(AtomicBool::new(false));
     let abort = Arc::new(TaskAbort::new());
-    tokio::spawn(run_mieru_client_read_loop(
+    crate::client_tasks::spawn_client_task(run_mieru_client_read_loop(
         reader,
         recv,
         writer.clone(),
@@ -1229,7 +1546,7 @@ async fn connect_mieru_underlay(config: &MieruClientConfig) -> Result<ClientUnde
         closed.clone(),
         abort.clone(),
     ));
-    tokio::spawn(run_mieru_underlay_cleaner(
+    crate::client_tasks::spawn_client_task(run_mieru_underlay_cleaner(
         sessions.clone(),
         Some(writer.clone()),
         Some(closed.clone()),
@@ -1247,6 +1564,17 @@ async fn connect_mieru_underlay(config: &MieruClientConfig) -> Result<ClientUnde
 }
 
 async fn connect_mieru_packet_underlay(config: &MieruClientConfig) -> Result<ClientUnderlay> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connect_mieru_packet_underlay_inner(config),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect_mieru_packet_underlay timed out"))?
+}
+
+async fn connect_mieru_packet_underlay_inner(config: &MieruClientConfig) -> Result<ClientUnderlay> {
     let candidates = tokio::net::lookup_host((config.server_host.as_str(), config.server_port))
         .await
         .with_context(|| {
@@ -1298,7 +1626,7 @@ async fn connect_mieru_packet_underlay(config: &MieruClientConfig) -> Result<Cli
     let closed = Arc::new(Mutex::new(None));
     let had_session = Arc::new(AtomicBool::new(false));
     let abort = Arc::new(TaskAbort::new());
-    tokio::spawn(run_mieru_packet_client_read_loop(
+    crate::client_tasks::spawn_client_task(run_mieru_packet_client_read_loop(
         socket,
         candidates,
         recv,
@@ -1306,8 +1634,9 @@ async fn connect_mieru_packet_underlay(config: &MieruClientConfig) -> Result<Cli
         sessions.clone(),
         closed.clone(),
         abort.clone(),
+        config.hashed_password(),
     ));
-    tokio::spawn(run_mieru_underlay_cleaner(
+    crate::client_tasks::spawn_client_task(run_mieru_underlay_cleaner(
         sessions.clone(),
         Some(writer.clone()),
         Some(closed.clone()),
@@ -1340,11 +1669,23 @@ impl ClientUnderlay {
         while session_id == 0 || self.sessions.lock().await.contains_key(&session_id) {
             session_id = random_u32()?;
         }
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (inbound_tx, inbound_rx) = mpsc::channel(SESSION_INBOUND_QUEUE);
         let (outbound_tx, outbound_rx) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
         let flow = ReceiveFlow::new(mtu);
         let receive_flow = flow.clone();
+        let entry_id = next_entry_id();
+        let last_active = Arc::new(AtomicU64::new(unix_secs_now()));
+        let staging = (!self.reliable).then(|| {
+            spawn_stream_router(
+                inbound_tx.clone(),
+                outbound_tx.clone(),
+                flow.clone(),
+                ACK_CLIENT_TO_SERVER,
+            )
+        });
         let entry = MieruSessionEntry {
+            id: entry_id,
+            last_active: last_active.clone(),
             inbound: inbound_tx,
             outbound: outbound_tx.clone(),
             ordered: self.reliable,
@@ -1352,19 +1693,25 @@ impl ClientUnderlay {
             flow,
             writer: self.writer.clone(),
             owner: None,
+            staging,
         };
         let session = MieruSession::new(inbound_rx, outbound_tx)
             .with_receive_flow(&entry, ACK_CLIENT_TO_SERVER);
         {
+            // audit16 L17: final id choice + insert in one
+            // critical section (check-then-insert raced).
             let mut sessions = self.sessions.lock().await;
             ensure!(
                 !mieru_session_table_full(sessions.len()),
                 "Mieru session table exceeds {MAX_MIERU_SESSIONS} sessions"
             );
+            while session_id == 0 || sessions.contains_key(&session_id) {
+                session_id = random_u32()?;
+            }
             sessions.insert(session_id, entry);
         }
         self.had_session.store(true, Ordering::Relaxed);
-        tokio::spawn(run_mieru_session_output(
+        crate::client_tasks::spawn_client_task(run_mieru_session_output(
             session_id,
             true,
             false,
@@ -1376,11 +1723,14 @@ impl ClientUnderlay {
             self.sessions.clone(),
             Some(self.abort.clone()),
             None,
+            entry_id,
+            last_active,
         ));
         Ok(session)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_mieru_underlay_server(
     stream: TcpStream,
     users: Arc<[MieruUserSecret]>,
@@ -1400,7 +1750,7 @@ async fn handle_mieru_underlay_server(
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let abort = Arc::new(TaskAbort::new());
     let had_session = Arc::new(AtomicBool::new(false));
-    let cleaner = tokio::spawn(run_mieru_underlay_cleaner(
+    let cleaner = crate::client_tasks::spawn_client_task(run_mieru_underlay_cleaner(
         sessions.clone(),
         Some(writer.clone()),
         None,
@@ -1498,6 +1848,7 @@ async fn run_mieru_client_read_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_mieru_server_read_loop(
     mut reader: OwnedReadHalf,
     writer: Arc<Mutex<MieruAnyWriter>>,
@@ -1532,7 +1883,7 @@ async fn run_mieru_server_read_loop(
                 .set_cipher(cipher.clone_reset_implicit());
             recv = Some(cipher);
             user = Some(matched_user);
-            handle_server_segment(
+            let result = handle_server_segment(
                 segment,
                 writer.clone(),
                 sessions.clone(),
@@ -1544,7 +1895,12 @@ async fn run_mieru_server_read_loop(
                 Some(abort.clone()),
                 Some(had_session.clone()),
             )
-            .await?;
+            .await;
+            if let Err(error) = result {
+                // One session's open/auth/route failure must not
+                // tear down the whole underlay and every session.
+                tracing::debug!("Mieru session segment failed: {error:?}");
+            }
             continue;
         }
         let segment = tokio::select! {
@@ -1555,7 +1911,7 @@ async fn run_mieru_server_read_loop(
                 false,
             ) => result?,
         };
-        handle_server_segment(
+        if let Err(error) = handle_server_segment(
             segment,
             writer.clone(),
             sessions.clone(),
@@ -1567,10 +1923,14 @@ async fn run_mieru_server_read_loop(
             Some(abort.clone()),
             Some(had_session.clone()),
         )
-        .await?;
+        .await
+        {
+            tracing::debug!("Mieru session segment failed: {error:?}");
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_mieru_packet_client_read_loop(
     socket: Arc<UdpSocket>,
     candidates: Vec<SocketAddr>,
@@ -1579,7 +1939,11 @@ async fn run_mieru_packet_client_read_loop(
     sessions: MieruSessionMap,
     closed: Arc<Mutex<Option<String>>>,
     abort: Arc<TaskAbort>,
+    hashed_password: [u8; KEY_LEN],
 ) {
+    // A captured server CLOSE packet replayed later would kill
+    // a successor session reusing the ID; reject exact repeats.
+    let replay = MieruReplayCache::new();
     let result: Result<()> = async {
         let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize);
         loop {
@@ -1597,15 +1961,16 @@ async fn run_mieru_packet_client_read_loop(
                     };
                     let peer = canonicalize_socket_addr(peer);
                     {
-                        let mut writer = writer.lock().await;
-                        if let Some(locked) = writer.packet_peer() {
-                            if peer != locked {
-                                continue;
-                            }
-                        } else if candidates.contains(&peer) {
-                            writer.lock_packet_peer(peer);
-                        } else {
-                            continue;
+                        // Eligibility check only; the peer locks
+                        // after the segment decodes and passes
+                        // replay, so a spoofed/garbage datagram
+                        // from a candidate address cannot claim
+                        // the association.
+                        let writer = writer.lock().await;
+                        match writer.packet_peer() {
+                            Some(locked) if peer != locked => continue,
+                            None if !candidates.contains(&peer) => continue,
+                            _ => {}
                         }
                     }
                     let segment = match decode_mieru_packet_segment(&mut recv, &buffer[..read]) {
@@ -1615,6 +1980,18 @@ async fn run_mieru_packet_client_read_loop(
                             continue;
                         }
                     };
+                    if replay_checked_protocol(segment.metadata.protocol())
+                        && replay
+                            .check_and_store(
+                                &hashed_password,
+                                &buffer[..PACKET_METADATA_LEN.min(read)],
+                            )
+                            .is_err()
+                    {
+                        tracing::debug!("drop replayed Mieru UDP close packet from {peer}");
+                        continue;
+                    }
+                    writer.lock().await.lock_packet_peer(peer);
                     match segment.metadata.protocol() {
                         OPEN_SESSION_RESPONSE | DATA_SERVER_TO_CLIENT => {
                             if let Some(un_ack_seq) = segment.metadata.un_ack_seq() {
@@ -1682,17 +2059,26 @@ async fn run_mieru_packet_server(
     let socket = Arc::new(socket);
     tracing::info!("Mieru UDP server listening on {}", socket.local_addr()?);
     let sessions = Arc::new(Mutex::new(HashMap::new()));
-    let replay = MieruReplayCache::new();
+    let replay = Arc::new(MieruReplayCache::new());
     let abort = Arc::new(TaskAbort::new());
-    tokio::spawn(run_mieru_underlay_cleaner(
+    crate::client_tasks::spawn_client_task(run_mieru_underlay_cleaner(
         sessions.clone(),
         None,
         None,
         abort,
         Arc::new(AtomicBool::new(false)),
     ));
+    let users: Arc<[MieruUserSecret]> = users.into();
+    let peers = Arc::new(Mutex::new(HashMap::<SocketAddr, MieruPacketPeer>::new()));
+    // Bounded handler concurrency: previously every packet was
+    // decoded and handled serially in the recv loop, so one
+    // flood of trial-decryption work (or one slow segment
+    // handler) stalled all peers and overflowed the socket
+    // buffer. Excess packets drop; UDP retransmission recovers.
+    // Handlers may reorder packets; the session reorder buffer
+    // and retransmission already handle that.
+    let handlers = Arc::new(Semaphore::new(MAX_PACKET_HANDLERS));
     let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize);
-    let mut peers = HashMap::<SocketAddr, MieruPacketPeer>::new();
     let mut clean_at = Instant::now() + SESSION_CLEAN_INTERVAL;
     loop {
         let (read, peer) = match socket.recv_from(&mut buffer).await {
@@ -1703,82 +2089,149 @@ async fn run_mieru_packet_server(
             }
         };
         let peer = canonicalize_socket_addr(peer);
-        let key_epoch = mieru_key_epoch()?;
         if Instant::now() >= clean_at {
-            peers.retain(|_, cached| cached.last_rx.elapsed() < PACKET_PEER_IDLE_TIMEOUT);
+            peers
+                .lock()
+                .await
+                .retain(|_, cached| cached.last_rx.elapsed() < PACKET_PEER_IDLE_TIMEOUT);
             clean_at = Instant::now() + SESSION_CLEAN_INTERVAL;
         }
-        if let Some(cached) = peers.get_mut(&peer)
-            && let Ok(segment) = cached.decode(
-                &buffer[..read],
-                key_epoch,
-                config.user_hint_mandatory,
-                &replay,
-            )
-        {
-            // Every packet still passes AEAD, timestamp, hint and replay checks.
-            // Reuse the authenticated underlay key and writer until key rotation.
-            handle_server_segment(
-                segment,
-                cached.writer.clone(),
-                sessions.clone(),
-                core.clone(),
-                cached.user.clone(),
-                mtu,
-                true,
-                peer,
-                None,
-                None,
-            )
-            .await?;
+        let Ok(permit) = handlers.clone().try_acquire_owned() else {
             continue;
-        }
-        let (segment, user, cipher) = match decode_mieru_packet_segment_for_server(
-            &buffer[..read],
-            &users,
-            config.user_hint_mandatory,
-            config.traffic_pattern.as_ref(),
-            &replay,
-        ) {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                tracing::debug!("drop undecodable Mieru UDP packet from {peer}: {error:?}");
-                continue;
-            }
         };
-        let session_id = segment.metadata.session_id();
-        // Rebinding an existing session's writer to this peer/cipher is what
-        // lets a client roam, so it must only happen for the session's owner:
-        // otherwise any authenticated user who guesses a session ID could
-        // redirect that session's downstream traffic to themselves.
-        let existing = owned_session_writer(&sessions, session_id, &user)
-            .await
-            .or_else(|| {
-                peers
-                    .get(&peer)
-                    .filter(|cached| {
-                        cached.user.username == user.username
-                            && cached.user.hashed_password == user.hashed_password
-                    })
-                    .map(|cached| cached.writer.clone())
-            });
-        let writer = if let Some(existing) = existing {
-            {
-                let mut writer = existing.lock().await;
-                writer.lock_packet_peer(peer);
-                writer.set_cipher(cipher.clone());
-            }
-            existing
-        } else {
-            Arc::new(Mutex::new(MieruAnyWriter::Packet(MieruPacketWriter::new(
-                socket.clone(),
-                Some(peer),
-                Vec::new(),
-                cipher.clone(),
+        let packet = buffer[..read].to_vec();
+        let socket = socket.clone();
+        let sessions = sessions.clone();
+        let core = core.clone();
+        let users = users.clone();
+        let peers = peers.clone();
+        let replay = replay.clone();
+        let user_hint_mandatory = config.user_hint_mandatory;
+        let traffic_pattern = config.traffic_pattern.clone();
+        crate::client_tasks::spawn_client_task(async move {
+            let _permit = permit;
+            if let Err(error) = handle_mieru_packet(
+                packet,
+                peer,
+                socket,
+                sessions,
+                core,
+                users,
+                peers,
+                replay,
                 mtu,
-                config.traffic_pattern.clone(),
-            ))))
-        };
+                user_hint_mandatory,
+                traffic_pattern,
+            )
+            .await
+            {
+                // One bad segment must not kill the packet server.
+                tracing::debug!("Mieru UDP packet from {peer} failed: {error:?}");
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_mieru_packet(
+    packet: Vec<u8>,
+    peer: SocketAddr,
+    socket: Arc<UdpSocket>,
+    sessions: MieruSessionMap,
+    core: ProxyCore,
+    users: Arc<[MieruUserSecret]>,
+    peers: Arc<Mutex<HashMap<SocketAddr, MieruPacketPeer>>>,
+    replay: Arc<MieruReplayCache>,
+    mtu: usize,
+    user_hint_mandatory: bool,
+    traffic_pattern: Option<MieruTrafficPattern>,
+) -> Result<()> {
+    let key_epoch = mieru_key_epoch()?;
+    let cached = {
+        let peers = peers.lock().await;
+        peers.get(&peer).map(|cached| MieruPacketPeer {
+            cipher: cached.cipher.clone(),
+            user: cached.user.clone(),
+            writer: cached.writer.clone(),
+            key_epoch: cached.key_epoch,
+            last_rx: cached.last_rx,
+        })
+    };
+    if let Some(cached) = cached
+        && let Ok(segment) = cached.decode(&packet, key_epoch, user_hint_mandatory, &replay)
+    {
+        // Every packet still passes AEAD, timestamp, hint and replay checks.
+        // Reuse the authenticated underlay key and writer until key rotation.
+        if let Some(entry) = peers.lock().await.get_mut(&peer) {
+            entry.last_rx = Instant::now();
+        }
+        return handle_server_segment(
+            segment,
+            cached.writer.clone(),
+            sessions,
+            core,
+            cached.user.clone(),
+            mtu,
+            true,
+            peer,
+            None,
+            None,
+        )
+        .await;
+    }
+    let (segment, user, cipher) = match decode_mieru_packet_segment_for_server(
+        &packet,
+        &users,
+        user_hint_mandatory,
+        traffic_pattern.as_ref(),
+        &replay,
+    ) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            tracing::debug!("drop undecodable Mieru UDP packet from {peer}: {error:?}");
+            return Ok(());
+        }
+    };
+    let session_id = segment.metadata.session_id();
+    // Rebinding an existing session's writer to this peer/cipher is what
+    // lets a client roam, so it must only happen for the session's owner:
+    // otherwise any authenticated user who guesses a session ID could
+    // redirect that session's downstream traffic to themselves.
+    let peer_writer = {
+        let peers = peers.lock().await;
+        peers
+            .get(&peer)
+            .filter(|cached| {
+                cached.user.username == user.username
+                    && crate::protocol::constant_time_eq(
+                        &cached.user.hashed_password,
+                        &user.hashed_password,
+                    )
+            })
+            .map(|cached| cached.writer.clone())
+    };
+    let existing = owned_session_writer(&sessions, session_id, &user)
+        .await
+        .or(peer_writer);
+    let writer = if let Some(existing) = existing {
+        {
+            let mut writer = existing.lock().await;
+            writer.lock_packet_peer(peer);
+            writer.set_cipher(cipher.clone());
+        }
+        existing
+    } else {
+        Arc::new(Mutex::new(MieruAnyWriter::Packet(MieruPacketWriter::new(
+            socket,
+            Some(peer),
+            Vec::new(),
+            cipher.clone(),
+            mtu,
+            traffic_pattern.clone(),
+        ))))
+    };
+    {
+        let mut peers = peers.lock().await;
         if peers.len() < MAX_PACKET_PEERS || peers.contains_key(&peer) {
             peers.insert(
                 peer,
@@ -1791,22 +2244,14 @@ async fn run_mieru_packet_server(
                 },
             );
         }
-        handle_server_segment(
-            segment,
-            writer,
-            sessions.clone(),
-            core.clone(),
-            user,
-            mtu,
-            true,
-            peer,
-            None,
-            None,
-        )
-        .await?;
     }
+    handle_server_segment(
+        segment, writer, sessions, core, user, mtu, true, peer, None, None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_server_segment(
     segment: MieruSegment,
     writer: Arc<Mutex<MieruAnyWriter>>,
@@ -1839,7 +2284,12 @@ async fn handle_server_segment(
     match segment.metadata.protocol() {
         OPEN_SESSION_REQUEST => {
             let session_id = segment.metadata.session_id();
-            ensure!(session_id != 0, "Mieru session ID 0 is reserved");
+            if session_id == 0 {
+                // Drop only this open request; erroring would
+                // tear down the whole underlay (see L-24).
+                tracing::debug!("dropping Mieru open request with reserved session ID 0");
+                return Ok(());
+            }
             {
                 let locked = sessions.lock().await;
                 if locked.contains_key(&session_id) {
@@ -1867,11 +2317,23 @@ async fn handle_server_segment(
             let core_session = core
                 .authenticate_from(&user.core_credential(), peer)
                 .await?;
-            let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+            let (inbound_tx, inbound_rx) = mpsc::channel(SESSION_INBOUND_QUEUE);
             let (outbound_tx, outbound_rx) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
             let flow = ReceiveFlow::new(mtu);
             let receive_flow = flow.clone();
+            let entry_id = next_entry_id();
+            let last_active = Arc::new(AtomicU64::new(unix_secs_now()));
+            let staging = (!reliable).then(|| {
+                spawn_stream_router(
+                    inbound_tx.clone(),
+                    outbound_tx.clone(),
+                    flow.clone(),
+                    ACK_SERVER_TO_CLIENT,
+                )
+            });
             let entry = MieruSessionEntry {
+                id: entry_id,
+                last_active: last_active.clone(),
                 inbound: inbound_tx.clone(),
                 outbound: outbound_tx.clone(),
                 ordered: reliable,
@@ -1879,6 +2341,7 @@ async fn handle_server_segment(
                 flow,
                 writer: writer.clone(),
                 owner: Some(user.owner_key()),
+                staging,
             };
             let session = MieruSession::new(inbound_rx, outbound_tx.clone())
                 .with_receive_flow(&entry, ACK_SERVER_TO_CLIENT);
@@ -1916,7 +2379,7 @@ async fn handle_server_segment(
             if let Some(had_session) = had_session.as_ref() {
                 had_session.store(true, Ordering::Relaxed);
             }
-            tokio::spawn(run_mieru_session_output(
+            crate::client_tasks::spawn_client_task(run_mieru_session_output(
                 session_id,
                 false,
                 false,
@@ -1928,6 +2391,8 @@ async fn handle_server_segment(
                 sessions.clone(),
                 abort,
                 Some(user.owner_key()),
+                entry_id,
+                last_active,
             ));
             if outbound_tx
                 .try_send(SessionCommand::SendSegment(MieruSegment {
@@ -1947,7 +2412,7 @@ async fn handle_server_segment(
             }
             route_session_segment(&sessions, segment, reliable.then_some(ACK_SERVER_TO_CLIENT))
                 .await?;
-            tokio::spawn(async move {
+            crate::client_tasks::spawn_client_task(async move {
                 if let Err(error) = handle_mieru_server_socks_session(session, core_session).await {
                     tracing::warn!("Mieru session {session_id} failed: {error:?}");
                 }
@@ -1970,12 +2435,17 @@ async fn handle_server_segment(
             let session_id = segment.metadata.session_id();
             write_close_response(&writer, session_id).await?;
             let owner = user.owner_key();
-            close_owned_mieru_session_entry(&sessions, session_id, Some(&owner)).await;
+            close_owned_mieru_session_entry(&sessions, session_id, Some(&owner), None).await;
         }
         CLOSE_SESSION_RESPONSE => {
             let owner = user.owner_key();
-            close_owned_mieru_session_entry(&sessions, segment.metadata.session_id(), Some(&owner))
-                .await;
+            close_owned_mieru_session_entry(
+                &sessions,
+                segment.metadata.session_id(),
+                Some(&owner),
+                None,
+            )
+            .await;
         }
         ACK_CLIENT_TO_SERVER => {
             ack_session_segments(
@@ -2070,7 +2540,7 @@ impl PacketSendWindow {
             let segment = unacked.remove(&seq).unwrap();
             acknowledged += 1;
             if segment.attempts == 1 {
-                sample = Some(now.duration_since(segment.sent).as_secs_f64());
+                sample = Some(now.saturating_duration_since(segment.sent).as_secs_f64());
             }
         }
         self.peer_ack = ack;
@@ -2121,6 +2591,7 @@ impl PacketSendWindow {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_mieru_session_output(
     session_id: u32,
     is_client: bool,
@@ -2133,6 +2604,8 @@ async fn run_mieru_session_output(
     sessions: MieruSessionMap,
     abort: Option<Arc<TaskAbort>>,
     owner: Option<MieruSessionOwner>,
+    entry_id: u64,
+    last_active: Arc<AtomicU64>,
 ) {
     let mut flow = PacketSendWindow::default();
     let (mut data_packets, mut ack_packets, mut fast_retransmits, mut timeout_retransmits) =
@@ -2280,6 +2753,16 @@ async fn run_mieru_session_output(
                     tokio::task::yield_now().await;
                 }
                 _ = tokio::time::sleep_until(heartbeat_at), if opened => {
+                    // UDP session whose peer vanished (or was
+                    // spoofed): stop heartbeating into the void
+                    // and expire instead of pinning the session.
+                    if reliable
+                        && unix_secs_now()
+                            .saturating_sub(last_active.load(Ordering::Relaxed))
+                            > PACKET_SESSION_IDLE_SECS
+                    {
+                        return Ok::<(), anyhow::Error>(());
+                    }
                     writer
                         .lock()
                         .await
@@ -2324,14 +2807,12 @@ async fn run_mieru_session_output(
     }
     // Only remove our own entry: a successor session reusing this ID (same
     // or another user) must survive this task's late exit.
-    close_owned_mieru_session_entry(&sessions, session_id, owner.as_ref()).await;
+    close_owned_mieru_session_entry(&sessions, session_id, owner.as_ref(), Some(entry_id)).await;
     if let Err(error) = result {
         tracing::debug!("Mieru session {session_id} output stopped: {error:?}");
-        if !reliable {
-            if let Some(abort) = abort {
-                abort.trigger();
-                let _ = writer.lock().await.shutdown().await;
-            }
+        if !reliable && let Some(abort) = abort {
+            abort.trigger();
+            let _ = writer.lock().await.shutdown().await;
         }
     }
 }
@@ -2383,7 +2864,14 @@ async fn run_mieru_underlay_cleaner(
         }
         {
             let mut sessions = sessions.lock().await;
-            sessions.retain(|_, entry| !entry.outbound.is_closed());
+            // Packet-server table (writer None): also expire UDP
+            // sessions idle past the heartbeat horizon. Dropping
+            // the entry closes its inbound sender, so the socks
+            // session task sees EOF and releases its socket.
+            let expire_idle = writer.is_none();
+            sessions.retain(|_, entry| {
+                !entry.outbound.is_closed() && !(expire_idle && entry.idle_expired())
+            });
             if writer.is_none() || !had_session.load(Ordering::Relaxed) || !sessions.is_empty() {
                 continue;
             }
@@ -2413,12 +2901,12 @@ async fn close_owned_mieru_session_entry(
     sessions: &MieruSessionMap,
     session_id: u32,
     owner: Option<&MieruSessionOwner>,
+    entry_id: Option<u64>,
 ) {
     let mut sessions = sessions.lock().await;
-    if sessions
-        .get(&session_id)
-        .is_some_and(|entry| entry.owner.as_ref() == owner)
-    {
+    if sessions.get(&session_id).is_some_and(|entry| {
+        entry.owner.as_ref() == owner && entry_id.is_none_or(|id| entry.id == id)
+    }) {
         sessions.remove(&session_id);
     }
 }
@@ -2465,6 +2953,17 @@ async fn route_session_segment(
     let payload = segment.payload;
     let entry = sessions.lock().await.get(&session_id).cloned();
     if let Some(entry) = entry {
+        entry.touch();
+        if let Some(staging) = &entry.staging {
+            // Stream session: hand off to the per-session router
+            // so this session's receive-budget wait cannot stall
+            // the underlay read loop for every other session.
+            // Only a full staging queue (64 segments already
+            // waiting on a slow consumer) backpressures here;
+            // dropping would corrupt the byte stream.
+            let _ = staging.send((payload, seq)).await;
+            return Ok(());
+        }
         let (un_ack_seq, immediate) = if entry.ordered {
             let mut recv = entry.recv.lock().await;
             let mut immediate = seq != recv.next_seq;
@@ -2518,12 +3017,13 @@ async fn route_session_segment(
     Ok(())
 }
 
-fn deliver_session_payload(
-    sender: &mpsc::UnboundedSender<ReceivedPayload>,
-    payload: ReceivedPayload,
-) {
-    if !payload.payload.is_empty() {
-        let _ = sender.send(payload);
+fn deliver_session_payload(sender: &mpsc::Sender<ReceivedPayload>, payload: ReceivedPayload) {
+    if !payload.payload.is_empty() && sender.try_send(payload).is_err() {
+        // Queue full/closed: drop the payload; its ReceiveFlow
+        // permit frees with it. Depth is sized above the byte
+        // budget's item cap, so full means a stalled consumer
+        // already holding the whole budget.
+        tracing::debug!("Mieru session inbound queue full; dropping payload");
     }
 }
 
@@ -2535,6 +3035,7 @@ async fn ack_session_segments(
 ) {
     let entry = sessions.lock().await.get(&session_id).cloned();
     if let Some(entry) = entry {
+        entry.touch();
         try_send_ack_command(
             &entry.outbound,
             SessionCommand::PeerAck {
@@ -2599,6 +3100,16 @@ async fn handle_mieru_server_socks_session(
     }
 }
 
+/// Idle cap for a Mieru UDP association, aligned with the
+/// VLESS/Trojan/VMess stream-carried UDP associations (60s).
+/// This was 300s; unified to 60s so every stream-carried
+/// association reaps on the same bound (a client that wants a
+/// longer-lived mapping sends keepalive packets, as it must
+/// already do for VLESS/Trojan/VMess). The SOCKS inbound keeps
+/// its separate 300s because its control connection is a
+/// distinct TCP connection with its own lifetime.
+const MIERU_UDP_IDLE_TIMEOUT_SECS: u64 = 60;
+
 async fn handle_mieru_server_udp(
     mut session: MieruSession,
     core_session: CoreSession,
@@ -2611,16 +3122,42 @@ async fn handle_mieru_server_udp(
     write_socks_reply_with_bind(&mut session, 0, udp.direct_socket().local_addr()?).await?;
     let (mut reader, writer) = split(session);
     let writer = Arc::new(Mutex::new(writer));
+    let last_activity = Arc::new(AtomicU64::new(unix_secs_now()));
     let udp_to_remote = {
         let udp = udp.clone();
         let core_session = core_session.clone();
+        let last_activity = last_activity.clone();
         async move {
             let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
                 let read = read_packet_over_stream(&mut reader, &mut buffer).await?;
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
-                udp.send_routed_counted(&core_session, &target, payload)
-                    .await?;
+                // A malformed packet or one packet's DNS/send
+                // failure drops that packet; it must not kill
+                // the whole association. A routing Block is
+                // already Ok(false) and likewise just drops the
+                // packet. Session cancellation still ends it.
+                let (target, payload) = match uot::parse_socks_udp_packet(&buffer[..read]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        tracing::debug!(?error, "discard invalid Mieru UDP packet");
+                        continue;
+                    }
+                };
+                last_activity.store(unix_secs_now(), Ordering::Relaxed);
+                if let Err(error) = udp
+                    .send_routed_counted(&core_session, &target, payload)
+                    .await
+                {
+                    if core_session.is_cancelled() {
+                        return Err(error);
+                    }
+                    tracing::debug!(
+                        ?error,
+                        target = %target_name(&target),
+                        "send Mieru UDP payload failed; dropping packet"
+                    );
+                }
+                last_activity.store(unix_secs_now(), Ordering::Relaxed);
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
@@ -2628,6 +3165,8 @@ async fn handle_mieru_server_udp(
     };
     let remote_to_udp = {
         let udp = udp.clone();
+        let core_session = core_session.clone();
+        let last_activity = last_activity.clone();
         async move {
             loop {
                 let (source, payload) = match udp.recv().await {
@@ -2641,21 +3180,48 @@ async fn handle_mieru_server_udp(
                     }
                     Err(error) => return Err(error),
                 };
-                let packet = uot::encode_socks_udp_packet(&source, &payload)?;
+                // Encode before charging; an unencodable reply
+                // drops that packet unbilled, not the association.
+                let packet = match uot::encode_socks_udp_packet(&source, &payload) {
+                    Ok(packet) => packet,
+                    Err(error) => {
+                        tracing::debug!(?error, "discard unencodable Mieru UDP reply");
+                        continue;
+                    }
+                };
+                last_activity.store(unix_secs_now(), Ordering::Relaxed);
                 core_session.record_download(payload.len()).await?;
-                let written = write_packet_over_stream(&mut *writer.lock().await, &packet).await;
-                if written.is_err() {
-                    core_session.unrecord_download(payload.len());
+                let (delivered, written) =
+                    write_packet_over_stream_counted(&mut *writer.lock().await, &packet).await;
+                if let Err(error) = written {
+                    let delivered_payload = delivered
+                        .saturating_sub(packet.len() - payload.len())
+                        .min(payload.len());
+                    core_session.unrecord_download(payload.len() - delivered_payload);
+                    return Err(error);
                 }
-                written?;
+                last_activity.store(unix_secs_now(), Ordering::Relaxed);
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
         }
     };
+    let idle_expired = async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(MIERU_UDP_IDLE_TIMEOUT_SECS / 4)).await;
+            if unix_secs_now().saturating_sub(last_activity.load(Ordering::Relaxed))
+                >= MIERU_UDP_IDLE_TIMEOUT_SECS
+            {
+                tracing::debug!("Mieru UDP association idle; closing");
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    };
     tokio::select! {
+        _ = core_session.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
         result = udp_to_remote => result,
         result = remote_to_udp => result,
+        result = idle_expired => result,
     }
 }
 
@@ -2664,21 +3230,12 @@ fn unspecified_v4() -> SocketAddr {
 }
 
 fn is_ignorable_udp_recv_error(error: &io::Error) -> bool {
-    if matches!(
+    matches!(
         error.kind(),
         io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::BrokenPipe
-    ) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        if error.raw_os_error() == Some(10054) {
-            return true;
-        }
-    }
-    false
+    )
 }
 
 fn random_u32() -> Result<u32> {

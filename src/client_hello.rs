@@ -27,7 +27,7 @@ const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002d;
 const EXT_KEY_SHARE: u16 = 0x0033;
 const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClientHelloParams {
     pub server_name: String,
     pub fingerprint: UtlsFingerprint,
@@ -37,7 +37,7 @@ pub struct ClientHelloParams {
     pub private_key: Option<[u8; 32]>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BuiltClientHello {
     pub record: Vec<u8>,
     pub handshake: Vec<u8>,
@@ -47,6 +47,30 @@ pub struct BuiltClientHello {
     pub private_key: [u8; 32],
     pub public_key: [u8; 32],
     pub ja3: String,
+}
+
+impl std::fmt::Debug for ClientHelloParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientHelloParams")
+            .field("server_name", &self.server_name)
+            .field("fingerprint", &self.fingerprint)
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for BuiltClientHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuiltClientHello")
+            .field("session_id_offset", &self.session_id_offset)
+            .field("session_id_len", &self.session_id_len)
+            .field("private_key", &"<redacted>")
+            .field("ja3", &self.ja3)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -103,10 +127,12 @@ impl ClientHelloParams {
 }
 
 pub fn build_client_hello(params: ClientHelloParams) -> Result<BuiltClientHello> {
-    ensure!(
-        !params.server_name.trim().is_empty(),
-        "ClientHello SNI is required"
-    );
+    // Encode exactly what was validated: a padded server_name
+    // used to validate trimmed but encode verbatim, producing
+    // an illegal SNI (audit9 L-04).
+    let server_name = params.server_name.trim().to_string();
+    crate::protocol::validate_domain_target(&server_name)
+        .context("ClientHello SNI is not a valid hostname")?;
     let mut profile = profile_spec(params.fingerprint)?;
     let grease = if profile.include_grease {
         Some(random_grease()?)
@@ -165,7 +191,7 @@ pub fn build_client_hello(params: ClientHelloParams) -> Result<BuiltClientHello>
     body.push(1);
     body.push(0);
 
-    let extensions = encode_extensions(&profile, &params.server_name, &alpn, public_key, grease)?;
+    let extensions = encode_extensions(&profile, &server_name, &alpn, public_key, grease)?;
     push_u16(
         &mut body,
         checked_u16_len(extensions.len(), "ClientHello extensions")?,
@@ -577,9 +603,20 @@ fn random_byte() -> Result<u8> {
     Ok(byte[0])
 }
 
+fn random_below(bound: usize) -> Result<usize> {
+    // Rejection sampling: plain modulo of a byte is biased.
+    let limit = 256 - (256 % bound);
+    loop {
+        let byte = random_byte()? as usize;
+        if byte < limit {
+            return Ok(byte % bound);
+        }
+    }
+}
+
 fn shuffle_u16(values: &mut [u16]) -> Result<()> {
     for index in (1..values.len()).rev() {
-        values.swap(index, random_byte()? as usize % (index + 1));
+        values.swap(index, random_below(index + 1)?);
     }
     Ok(())
 }
@@ -598,7 +635,7 @@ fn shuffle_extensions(values: &mut Vec<ExtensionKind>) -> Result<()> {
         }
     }
     for index in (1..randomizable.len()).rev() {
-        randomizable.swap(index, random_byte()? as usize % (index + 1));
+        randomizable.swap(index, random_below(index + 1)?);
     }
     values.extend(fixed);
     values.extend(randomizable);

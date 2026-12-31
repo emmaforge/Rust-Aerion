@@ -30,6 +30,7 @@ async fn socks_client_reaches_tcp_target_through_vless_server() -> Result<()> {
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: "00000000-0000-0000-0000-000000000000".to_string(),
         users: vec![user_id.clone()],
@@ -119,6 +120,7 @@ async fn socks_client_reaches_tcp_target_through_vless_websocket() -> Result<()>
     let server_addr = unused_tcp_addr()?;
     let transport = VlessTransportConfig::websocket(Some("/vless".to_string()), None, Vec::new());
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),
@@ -209,6 +211,7 @@ async fn socks_client_reaches_tcp_target_through_vless_httpupgrade() -> Result<(
     let transport =
         VlessTransportConfig::http_upgrade(Some("/upgrade".to_string()), None, Vec::new());
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),
@@ -298,6 +301,7 @@ async fn socks_client_reaches_tcp_target_through_vless_http2() -> Result<()> {
     let server_addr = unused_tcp_addr()?;
     let transport = VlessTransportConfig::http2(Some("/h2".to_string()), None, Vec::new());
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),
@@ -387,6 +391,7 @@ async fn socks_client_reaches_tcp_target_through_vless_grpc() -> Result<()> {
     let server_addr = unused_tcp_addr()?;
     let transport = VlessTransportConfig::grpc(Some("TunService".to_string()), None, Vec::new());
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),
@@ -481,6 +486,7 @@ async fn socks_client_reaches_tcp_target_through_vless_xhttp() -> Result<()> {
         Some("stream-one".to_string()),
     )?;
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),
@@ -569,6 +575,7 @@ async fn socks_client_reaches_tcp_target_through_vless_reality() -> Result<()> {
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),
@@ -673,6 +680,7 @@ async fn socks_client_reaches_tcp_target_through_vless_vision() -> Result<()> {
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),
@@ -780,6 +788,7 @@ async fn vision_inner_tls_reaches_target_over_tls_and_reality() -> Result<()> {
         let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
         let server_addr = unused_tcp_addr()?;
         let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             user_id: user_id.clone(),
             users: Vec::new(),
@@ -903,6 +912,7 @@ async fn socks_client_reaches_tcp_target_through_vless_mux() -> Result<()> {
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),
@@ -992,6 +1002,7 @@ async fn vless_mux_server_finishes_when_tcp_target_fins() -> Result<()> {
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),
@@ -1094,6 +1105,7 @@ async fn socks_udp_associate_reaches_udp_target_through_vless_xudp() -> Result<(
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         user_id: user_id.clone(),
         users: Vec::new(),

@@ -12,7 +12,6 @@ use super::obfs::{
 };
 use crate::listener::ListenerStopToken;
 use crate::quic;
-use crate::replay_cache::ReplayCache;
 use crate::socket_protect;
 use crate::tls::{self, ServerTlsAcceptor};
 use crate::vless_transport::{self, BoxedTransportStream, VlessTransportConfig};
@@ -22,7 +21,7 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Endpoint, VarInt};
 use rustls::pki_types::ServerName;
 use std::future::Future;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -31,12 +30,15 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
-const QUIC_STREAM_WINDOW: u32 = 32 * 1024 * 1024;
-const QUIC_CONN_WINDOW: u32 = 48 * 1024 * 1024;
+const QUIC_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+const QUIC_CONN_WINDOW: u32 = 8 * 1024 * 1024;
 /// Lazy datagram queue cap per connection (see
 /// HY2_DATAGRAM_BUFFER_SIZE in hysteria2.rs).
-const QUIC_DATAGRAM_BUF: usize = 2 * 1024 * 1024;
+const QUIC_DATAGRAM_BUF: usize = 512 * 1024;
 const FRAME_IO_BUF_CAP: usize = 64 * 1024;
+/// audit16 L28: once any byte of a frame has arrived, the rest
+/// must complete within this bound (half-frame stall).
+const FRAME_COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct FluxChannelGuard {
     stop: ListenerStopToken,
@@ -79,6 +81,16 @@ pub struct FluxFrameReader {
     reader: Box<dyn AsyncRead + Unpin + Send>,
     quic_conn: Option<quinn::Connection>,
     buf: BytesMut,
+    /// audit17 L04: age of the buffered partial frame, kept
+    /// across read_frame calls so an interleaved QUIC datagram
+    /// (or the previous frame's processing time) cannot reset
+    /// the frame-completion deadline forever.
+    partial_since: Option<tokio::time::Instant>,
+    /// audit18 L29: QUIC datagram side errored (connection
+    /// closing); disable that select branch instead of
+    /// busy-looping on its immediate Err until the frame
+    /// deadline while a partial frame is buffered.
+    datagram_dead: bool,
     _guard: Arc<FluxChannelGuard>,
 }
 
@@ -110,24 +122,74 @@ impl FluxFrameReader {
                 if self.buf.len() >= 4 + len {
                     let _ = self.buf.split_to(4);
                     let body = self.buf.split_to(len).freeze();
+                    // Leftover bytes are the next frame's partial;
+                    // their age starts now (they arrived with or
+                    // after this frame), not at the old deadline.
+                    self.partial_since = if self.buf.is_empty() {
+                        None
+                    } else {
+                        Some(tokio::time::Instant::now())
+                    };
                     return Ok(Some(decode_frame_body_bytes(body)?));
                 }
-                self.buf.reserve((4 + len).saturating_sub(self.buf.len()));
+                // Reserve incrementally, not the full declared
+                // frame length up front.
+                self.buf.reserve(
+                    (4 + len)
+                        .saturating_sub(self.buf.len())
+                        .min(FRAME_IO_BUF_CAP),
+                );
             } else if self.buf.capacity() - self.buf.len() < FRAME_IO_BUF_CAP {
                 self.buf.reserve(FRAME_IO_BUF_CAP);
             }
+            // audit16 L28 frame-completion deadline.
+            if !self.buf.is_empty() {
+                let since = *self
+                    .partial_since
+                    .get_or_insert_with(tokio::time::Instant::now);
+                ensure!(
+                    since.elapsed() < FRAME_COMPLETION_TIMEOUT,
+                    "Flux frame completion timed out"
+                );
+            } else {
+                self.partial_since = None;
+            }
+            let read_deadline = self
+                .partial_since
+                .map(|since| since + FRAME_COMPLETION_TIMEOUT);
             if let Some(conn) = &self.quic_conn {
                 tokio::select! {
+                    _ = async {
+                        match read_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        bail!("Flux frame completion timed out");
+                    }
                     read = self.reader.read_buf(&mut self.buf) => {
                         if read.context("read Flux QUIC stream")? == 0 {
                             ensure!(self.buf.is_empty(), "truncated Flux QUIC frame");
                             return Ok(None);
                         }
                     }
-                    dgram = conn.read_datagram() => {
+                    dgram = conn.read_datagram(), if !self.datagram_dead => {
                         match dgram {
-                            Ok(bytes) => return Ok(Some(decode_frame_body_bytes(bytes)?)),
+                            Ok(bytes) => {
+                                if let Some(since) = self.partial_since {
+                                    ensure!(
+                                        since.elapsed() < FRAME_COMPLETION_TIMEOUT,
+                                        "Flux frame completion timed out"
+                                    );
+                                }
+                                ensure!(
+                                    bytes.len() <= MAX_FLUX_FRAME_LEN,
+                                    "Flux datagram frame too large"
+                                );
+                                return Ok(Some(decode_frame_body_bytes(bytes)?));
+                            }
                             Err(_) => {
+                                self.datagram_dead = true;
                                 if self.buf.is_empty() {
                                     return Ok(None);
                                 }
@@ -136,11 +198,19 @@ impl FluxFrameReader {
                     }
                 }
             } else {
-                let read = self
-                    .reader
-                    .read_buf(&mut self.buf)
-                    .await
-                    .context("read Flux stream")?;
+                let read = match read_deadline {
+                    Some(deadline) => {
+                        tokio::time::timeout_at(deadline, self.reader.read_buf(&mut self.buf))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("Flux frame completion timed out"))?
+                            .context("read Flux stream")?
+                    }
+                    None => self
+                        .reader
+                        .read_buf(&mut self.buf)
+                        .await
+                        .context("read Flux stream")?,
+                };
                 if read == 0 {
                     ensure!(self.buf.is_empty(), "truncated Flux stream frame");
                     return Ok(None);
@@ -238,6 +308,8 @@ pub fn split_boxed_stream_with_binding(
             reader: Box::new(reader),
             quic_conn: None,
             buf: BytesMut::with_capacity(FRAME_IO_BUF_CAP),
+            partial_since: None,
+            datagram_dead: false,
             _guard: guard.clone(),
         },
         FluxFrameWriter {
@@ -267,6 +339,8 @@ pub fn split_quic_channel(
             reader: Box::new(recv),
             quic_conn: Some(connection.clone()),
             buf: BytesMut::with_capacity(FRAME_IO_BUF_CAP),
+            partial_since: None,
+            datagram_dead: false,
             _guard: guard.clone(),
         },
         FluxFrameWriter {
@@ -289,8 +363,11 @@ fn build_quic_transport_config(
     // Flux QUIC connection carries exactly one bidi channel stream
     // and no uni streams; 16 each leaves reconnect headroom while
     // bounding stream-open floods.
-    cfg.max_concurrent_bidi_streams(VarInt::from_u32(16))
-        .max_concurrent_uni_streams(VarInt::from_u32(16))
+    // One bidi stream carries the whole channel; a few spare
+    // slots only. Large windows/streams let one unauthenticated
+    // QUIC peer pin tens of MiB before the hello is checked.
+    cfg.max_concurrent_bidi_streams(VarInt::from_u32(4))
+        .max_concurrent_uni_streams(VarInt::from_u32(4))
         .stream_receive_window(VarInt::from_u32(QUIC_STREAM_WINDOW))
         .receive_window(VarInt::from_u32(QUIC_CONN_WINDOW))
         .send_window(u64::from(QUIC_CONN_WINDOW))
@@ -501,7 +578,7 @@ pub struct PreparedStreamListener {
     pub config: FluxChannelServerConfig,
     pub vless_transport: VlessTransportConfig,
     pub tls_acceptor: Option<ServerTlsAcceptor>,
-    pub(crate) obfs_replay: Option<Arc<ReplayCache<[u8; 32]>>>,
+    pub(crate) obfs_replay: Option<Arc<crate::flux::obfs::ObfsReplayCache>>,
 }
 
 impl PreparedStreamListener {
@@ -523,7 +600,11 @@ impl PreparedStreamListener {
                 }
             }
             FluxSecurityMode::Obfs => {
-                obfs_replay = Some(Arc::new(ReplayCache::new(Duration::from_secs(240), 65_536)));
+                obfs_replay = Some(Arc::new(crate::flux::obfs::ObfsReplayCache::new(
+                    Duration::from_secs(240),
+                    65_536,
+                    512,
+                )));
             }
         }
 
@@ -557,7 +638,13 @@ impl PreparedStreamListener {
                         .tls_acceptor
                         .as_ref()
                         .context("missing Flux TLS acceptor")?;
-                    let tls_stream = acceptor.accept(stream).await.context("accept Flux TLS")?;
+                    let tls_stream = tokio::time::timeout(
+                        crate::io_util::HANDSHAKE_TIMEOUT,
+                        acceptor.accept(stream),
+                    )
+                    .await
+                    .context("accept Flux TLS timed out")?
+                    .context("accept Flux TLS")?;
                     let mut binding = [0u8; 32];
                     tls_stream
                         .export_keying_material(&mut binding, b"EXPORTER-Flux-v2", b"")
@@ -592,8 +679,12 @@ impl PreparedStreamListener {
                         let replay = replay.clone();
                         let mut next = inner_handler.clone();
                         async move {
+                            let source = peer
+                                .map(|addr| addr.ip())
+                                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
                             let (decrypted, binding) =
-                                server_obfs_handshake(outer, private_key_bytes, &replay).await?;
+                                server_obfs_handshake(outer, private_key_bytes, &replay, source)
+                                    .await?;
                             next(decrypted, Some(binding)).await
                         }
                     },
@@ -612,9 +703,15 @@ pub fn bind_server_tcp_listener(addr: SocketAddr, v6_only: bool) -> Result<TcpLi
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
         .with_context(|| format!("create Flux TCP listener socket for {addr}"))?;
-    let _ = socket.set_reuse_address(true);
+    if let Err(error) = socket.set_reuse_address(true) {
+        tracing::warn!(%error, "set Flux listener SO_REUSEADDR failed");
+    }
     if addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
-        let _ = socket.set_only_v6(v6_only);
+        // only_v6 decides dual-stack vs v6-only; silently
+        // ignoring failure changes which families are served.
+        socket
+            .set_only_v6(v6_only)
+            .with_context(|| format!("set Flux listener IPV6_V6ONLY={v6_only} for {addr}"))?;
     }
     socket
         .set_nonblocking(true)
@@ -636,9 +733,15 @@ pub fn bind_server_udp_socket(addr: SocketAddr, v6_only: bool) -> Result<std::ne
     };
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .with_context(|| format!("create Flux UDP socket on {addr}"))?;
-    let _ = socket.set_reuse_address(true);
+    if let Err(error) = socket.set_reuse_address(true) {
+        tracing::warn!(%error, "set Flux listener SO_REUSEADDR failed");
+    }
     if addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
-        let _ = socket.set_only_v6(v6_only);
+        // only_v6 decides dual-stack vs v6-only; silently
+        // ignoring failure changes which families are served.
+        socket
+            .set_only_v6(v6_only)
+            .with_context(|| format!("set Flux listener IPV6_V6ONLY={v6_only} for {addr}"))?;
     }
     socket
         .set_nonblocking(true)

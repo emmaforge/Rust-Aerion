@@ -22,7 +22,15 @@ async fn idle_handshake(is_tls: bool) -> Result<()> {
     let (stream, addr) = listener.accept().await?;
     let core = ProxyCore::from_credentials("secret", &[]);
     let padding = PaddingScheme::from_lines(PaddingScheme::default_lines())?;
-    let task = tokio::spawn(handle_client(stream, acceptor, padding, core, 5, addr));
+    let task = tokio::spawn(handle_client(
+        stream,
+        acceptor,
+        padding,
+        core,
+        5,
+        MAX_SESSION_STREAMS,
+        addr,
+    ));
     let mut peer: Box<dyn crate::vless_transport::TransportStream> = if is_tls {
         Box::new(
             tokio_rustls::TlsConnector::from(tls::client_config(true))
@@ -74,12 +82,17 @@ async fn queued_dial_does_not_block_mux_parser_and_fin_cancels_it() -> Result<()
     let stream = stream?;
     let mut peer = peer?;
     let (_reader, writer) = split(EarlyDataTlsStream::new(stream, Vec::new()));
-    let writer = Arc::new(Mutex::new(writer));
+    let connection_abort = Arc::new(TaskAbort::new());
+    let writer = spawn_anytls_writer(writer, connection_abort.clone());
     let core = ProxyCore::from_credentials("secret", &[]);
     let session = core.authenticate("secret").await?;
-    let connection_abort = Arc::new(TaskAbort::new());
-    let budget = Arc::new(Semaphore::new(1));
-    let held = budget.clone().acquire_owned().await?;
+    // Dial and uplink are separate budgets in production (pending
+    // dial count vs queued-uplink bytes); holding the only dial
+    // permit queues the first stream's dial without touching the
+    // byte budget its initial payload is charged against.
+    let dial_budget = Arc::new(Semaphore::new(1));
+    let uplink_budget = Arc::new(Semaphore::new(MAX_QUEUED_UPLINK_PER_CONNECTION));
+    let held = dial_budget.clone().acquire_owned().await?;
     let target = TcpListener::bind("127.0.0.1:0").await?;
     let mut payload = encode_target(&ProxyTarget::Ip(target.local_addr()?))?;
     payload.extend_from_slice(b"hello");
@@ -94,7 +107,9 @@ async fn queued_dial_does_not_block_mux_parser_and_fin_cancels_it() -> Result<()
             writer.clone(),
             session.clone(),
             connection_abort.clone(),
-            budget.clone(),
+            dial_budget.clone(),
+            uplink_budget.clone(),
+            Arc::new(crate::admission::try_acquire_stream().expect("stream budget")),
         ),
     )
     .await??;
@@ -110,7 +125,9 @@ async fn queued_dial_does_not_block_mux_parser_and_fin_cancels_it() -> Result<()
         writer,
         session,
         connection_abort.clone(),
-        budget,
+        dial_budget.clone(),
+        uplink_budget,
+        Arc::new(crate::admission::try_acquire_stream().expect("stream budget")),
     )
     .await?;
     let (mut remote, _) = tokio::time::timeout(Duration::from_secs(1), target.accept()).await??;
@@ -130,4 +147,41 @@ async fn queued_dial_does_not_block_mux_parser_and_fin_cancels_it() -> Result<()
     );
     connection_abort.trigger();
     Ok(())
+}
+
+#[tokio::test]
+async fn expire_pending_reaps_stale_syn_and_uot() {
+    let (tx, mut rx) = mpsc::channel::<OutFrame>(16);
+    let writer = AnyTlsWriter::new(tx, Arc::new(Semaphore::new(1024)));
+    let old = std::time::Instant::now() - PENDING_SYN_TIMEOUT - Duration::from_secs(1);
+    let permit = || Arc::new(crate::admission::try_acquire_stream().expect("stream permit"));
+    let mut pending = HashMap::from([
+        (1, (old, permit())),
+        (2, (std::time::Instant::now(), permit())),
+    ]);
+    let mut pending_uot = HashMap::from([(
+        3,
+        (
+            ProxyTarget::Domain("example.com".into(), 53),
+            vec![1, 2],
+            old,
+            permit(),
+        ),
+    )]);
+    expire_pending(
+        &mut pending,
+        &mut pending_uot,
+        &writer,
+        &mut std::collections::VecDeque::new(),
+    );
+    assert!(!pending.contains_key(&1), "stale SYN reaped");
+    assert!(pending.contains_key(&2), "fresh SYN kept");
+    assert!(pending_uot.is_empty(), "stale pending UOT reaped");
+    let mut finned = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        assert_eq!(frame.cmd, CMD_FIN);
+        finned.push(frame.stream_id);
+    }
+    finned.sort_unstable();
+    assert_eq!(finned, vec![1, 3]);
 }

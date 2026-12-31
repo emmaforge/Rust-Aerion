@@ -70,10 +70,14 @@ enum Command {
         tun: Option<String>,
         #[arg(long = "tun-fd")]
         tun_fd: Option<i32>,
-        #[arg(long = "close-fd-on-drop")]
+        #[arg(long = "close-fd-on-drop", conflicts_with = "no_close_fd_on_drop")]
         close_fd_on_drop: bool,
-        #[arg(long)]
+        #[arg(long = "no-close-fd-on-drop")]
+        no_close_fd_on_drop: bool,
+        #[arg(long, conflicts_with = "no_setup")]
         setup: bool,
+        #[arg(long = "no-setup")]
+        no_setup: bool,
         #[arg(long, default_value_t = DEFAULT_TUN_MTU)]
         mtu: u16,
         #[arg(long, default_value = "direct")]
@@ -84,8 +88,10 @@ enum Command {
         virtual_dns_pool: String,
         #[arg(long = "bypass")]
         bypass: Vec<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_ipv6")]
         ipv6: bool,
+        #[arg(long = "no-ipv6")]
+        no_ipv6: bool,
         #[arg(long, default_value = "info")]
         verbosity: TunVerbosity,
         #[arg(long = "tcp-timeout", default_value_t = 600)]
@@ -94,10 +100,17 @@ enum Command {
         udp_timeout_secs: u64,
         #[arg(long = "max-sessions", default_value_t = 200)]
         max_sessions: usize,
-        #[arg(long = "exit-on-fatal-error")]
+        #[arg(
+            long = "exit-on-fatal-error",
+            conflicts_with = "no_exit_on_fatal_error"
+        )]
         exit_on_fatal_error: bool,
-        #[arg(long = "packet-information")]
+        #[arg(long = "no-exit-on-fatal-error")]
+        no_exit_on_fatal_error: bool,
+        #[arg(long = "packet-information", conflicts_with = "no_packet_information")]
         packet_information: bool,
+        #[arg(long = "no-packet-information")]
+        no_packet_information: bool,
     },
     HttpConnect {
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -110,7 +123,10 @@ enum Command {
         listen: SocketAddr,
         #[arg(long)]
         server: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "password (visible in process list; prefer a config file)"
+        )]
         password: String,
         #[arg(long)]
         sni: Option<String>,
@@ -118,13 +134,16 @@ enum Command {
         insecure: bool,
         #[arg(long = "padding-line")]
         padding_scheme: Vec<String>,
-        #[arg(long, default_value_t = default_heartbeat_interval_secs())]
+        #[arg(long, default_value_t = default_heartbeat_interval_secs(), value_parser = parse_heartbeat_secs)]
         heartbeat_interval_secs: u64,
     },
     Server {
         #[arg(long, default_value = "0.0.0.0:8443")]
         listen: SocketAddr,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "password (visible in process list; prefer a config file)"
+        )]
         password: String,
         #[arg(long)]
         cert: PathBuf,
@@ -134,15 +153,23 @@ enum Command {
         users: Vec<String>,
         #[arg(long = "padding-line")]
         padding_scheme: Vec<String>,
-        #[arg(long, default_value_t = default_heartbeat_interval_secs())]
+        #[arg(long, default_value_t = default_heartbeat_interval_secs(), value_parser = parse_heartbeat_secs)]
         heartbeat_interval_secs: u64,
+        #[arg(
+            long = "allow-private-destinations",
+            help = "allow clients to reach private/reserved destinations (default: blocked)"
+        )]
+        allow_private_destinations: bool,
     },
     Hysteria2Client {
         #[arg(long, default_value = "127.0.0.1:1080")]
         listen: SocketAddr,
         #[arg(long)]
         server: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "password (visible in process list; prefer a config file)"
+        )]
         password: String,
         #[arg(long)]
         sni: Option<String>,
@@ -160,7 +187,7 @@ enum Command {
         upload_bandwidth: Option<u64>,
         #[arg(long = "download-bandwidth")]
         download_bandwidth: Option<u64>,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
         udp: bool,
         #[arg(long = "congestion-control", default_value = "bbr")]
         congestion_control: String,
@@ -168,7 +195,10 @@ enum Command {
     Hysteria2Server {
         #[arg(long, default_value = "0.0.0.0:8443")]
         listen: SocketAddr,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "password (visible in process list; prefer a config file)"
+        )]
         password: String,
         #[arg(long)]
         cert: PathBuf,
@@ -182,14 +212,19 @@ enum Command {
         obfs_password: Option<String>,
         #[arg(long = "upload-bandwidth")]
         upload_bandwidth: Option<u64>,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
         udp: bool,
         #[arg(long, default_value = "0")]
         cc_rx: String,
         #[arg(long = "congestion-control", default_value = "bbr")]
         congestion_control: String,
-        #[arg(long = "auth-timeout", default_value_t = 10)]
+        #[arg(long = "auth-timeout", default_value_t = 10, value_parser = parse_auth_timeout_secs)]
         auth_timeout: u64,
+        #[arg(
+            long = "allow-private-destinations",
+            help = "allow clients to reach private/reserved destinations (default: blocked)"
+        )]
+        allow_private_destinations: bool,
     },
     MieruClient {
         #[arg(long, default_value = "127.0.0.1:1080")]
@@ -198,9 +233,12 @@ enum Command {
         server: String,
         #[arg(long, default_value = "default")]
         username: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "password (visible in process list; prefer a config file)"
+        )]
         password: String,
-        #[arg(long, default_value_t = 1400)]
+        #[arg(long, default_value_t = 1400, value_parser = parse_mtu)]
         mtu: usize,
         #[arg(long, default_value = "tcp")]
         transport: String,
@@ -210,16 +248,24 @@ enum Command {
         listen: SocketAddr,
         #[arg(long, default_value = "default")]
         username: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "password (visible in process list; prefer a config file)"
+        )]
         password: String,
         #[arg(long = "user")]
         users: Vec<String>,
-        #[arg(long, default_value_t = 1400)]
+        #[arg(long, default_value_t = 1400, value_parser = parse_mtu)]
         mtu: usize,
         #[arg(long = "user-hint-mandatory")]
         user_hint_mandatory: bool,
         #[arg(long, default_value = "tcp")]
         transport: String,
+        #[arg(
+            long = "allow-private-destinations",
+            help = "allow clients to reach private/reserved destinations (default: blocked)"
+        )]
+        allow_private_destinations: bool,
     },
     TuicClient {
         #[arg(long, default_value = "127.0.0.1:1080")]
@@ -228,13 +274,16 @@ enum Command {
         server: String,
         #[arg(long)]
         uuid: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "password (visible in process list; prefer a config file)"
+        )]
         password: String,
         #[arg(long)]
         sni: Option<String>,
         #[arg(long)]
         insecure: bool,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
         udp: bool,
         #[arg(long = "udp-relay-mode", default_value = "native")]
         udp_relay_mode: String,
@@ -242,7 +291,7 @@ enum Command {
         congestion_control: String,
         #[arg(long = "alpn")]
         alpn_protocols: Vec<String>,
-        #[arg(long, default_value_t = default_heartbeat_interval_secs())]
+        #[arg(long, default_value_t = default_heartbeat_interval_secs(), value_parser = parse_heartbeat_secs)]
         heartbeat_interval_secs: u64,
     },
     TuicServer {
@@ -250,7 +299,10 @@ enum Command {
         listen: SocketAddr,
         #[arg(long)]
         uuid: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "password (visible in process list; prefer a config file)"
+        )]
         password: String,
         #[arg(long = "user")]
         users: Vec<String>,
@@ -258,25 +310,112 @@ enum Command {
         cert: PathBuf,
         #[arg(long)]
         key: PathBuf,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
         udp: bool,
         #[arg(long = "congestion-control", default_value = "cubic")]
         congestion_control: String,
         #[arg(long = "alpn")]
         alpn_protocols: Vec<String>,
-        #[arg(long, default_value_t = default_heartbeat_interval_secs())]
+        #[arg(long, default_value_t = default_heartbeat_interval_secs(), value_parser = parse_heartbeat_secs)]
         heartbeat_interval_secs: u64,
+        #[arg(
+            long = "allow-private-destinations",
+            help = "allow clients to reach private/reserved destinations (default: blocked)"
+        )]
+        allow_private_destinations: bool,
     },
+}
+
+fn parse_heartbeat_secs(value: &str) -> std::result::Result<u64, String> {
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid heartbeat: {value}"))?;
+    // Same range the AnyTLS client/server validate (1..=3600);
+    // the CLI used to accept up to 7 days and then fail later.
+    if (1..=3600).contains(&parsed) {
+        Ok(parsed)
+    } else {
+        Err("heartbeat must be between 1 and 3600 seconds".to_string())
+    }
+}
+
+fn parse_auth_timeout_secs(value: &str) -> std::result::Result<u64, String> {
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid auth timeout: {value}"))?;
+    if (1..=24 * 3600).contains(&parsed) {
+        Ok(parsed)
+    } else {
+        Err(format!(
+            "auth timeout must be between 1 and {} seconds",
+            24 * 3600
+        ))
+    }
+}
+
+fn parse_mtu(value: &str) -> std::result::Result<usize, String> {
+    let parsed: usize = value.parse().map_err(|_| format!("invalid mtu: {value}"))?;
+    // Mieru clamps to 128..=32768; reject here instead of
+    // silently running a different MTU than asked.
+    if (128..=32768).contains(&parsed) {
+        Ok(parsed)
+    } else {
+        Err("mtu must be between 128 and 32768".to_string())
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tls::init_crypto();
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "aerion=info".into()))
-        .init();
+    let env_filter = match EnvFilter::try_from_default_env() {
+        Ok(filter) => filter,
+        Err(error) => {
+            // An unset RUST_LOG is normal; a set-but-invalid one
+            // must not silently turn into `aerion=info` (the
+            // operator asked for e.g. `error` and would get
+            // *more* logging, with no hint why).
+            if std::env::var_os("RUST_LOG").is_some() {
+                eprintln!("warning: ignoring invalid RUST_LOG ({error}); using aerion=info");
+            }
+            "aerion=info".into()
+        }
+    };
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    tokio::select! {
+        result = run_command(command) => result,
+        _ = shutdown_signal() => {
+            tracing::info!("shutdown signal received; stopping");
+            Ok(())
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(term) => term,
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn run_command(command: Command) -> Result<()> {
+    match command {
         Command::Run {
             config,
             profile,
@@ -287,41 +426,52 @@ async fn main() -> Result<()> {
             tun,
             tun_fd,
             close_fd_on_drop,
+            no_close_fd_on_drop,
             setup,
+            no_setup,
             mtu,
             dns,
             dns_addr,
             virtual_dns_pool,
             bypass,
             ipv6,
+            no_ipv6,
             verbosity,
             tcp_timeout_secs,
             udp_timeout_secs,
             max_sessions,
             exit_on_fatal_error,
+            no_exit_on_fatal_error,
             packet_information,
+            no_packet_information,
         } => {
             let mut config = TunConfig::new(proxy);
             config.tun_name = tun;
             config.tun_fd = tun_fd;
-            config.close_fd_on_drop = close_fd_on_drop;
+            config.close_fd_on_drop = close_fd_on_drop && !no_close_fd_on_drop;
             if setup {
                 config.setup = true;
+            }
+            if no_setup {
+                config.setup = false;
             }
             config.mtu = mtu;
             if packet_information {
                 config.packet_information = true;
             }
+            if no_packet_information {
+                config.packet_information = false;
+            }
             config.dns = dns;
             config.dns_addr = dns_addr;
             config.virtual_dns_pool = virtual_dns_pool;
             config.bypass = bypass;
-            config.ipv6 = ipv6;
+            config.ipv6 = ipv6 && !no_ipv6;
             config.verbosity = verbosity;
             config.tcp_timeout_secs = tcp_timeout_secs;
             config.udp_timeout_secs = udp_timeout_secs;
             config.max_sessions = max_sessions;
-            config.exit_on_fatal_error = exit_on_fatal_error;
+            config.exit_on_fatal_error = exit_on_fatal_error && !no_exit_on_fatal_error;
             run_tun(config, TunCancellationToken::new())
                 .await
                 .map(|_| ())
@@ -364,6 +514,8 @@ async fn main() -> Result<()> {
                     padding_scheme
                 },
                 heartbeat_interval_secs,
+                udp: true,
+                multiplex: Default::default(),
             })
             .await
         }
@@ -375,8 +527,10 @@ async fn main() -> Result<()> {
             users,
             padding_scheme,
             heartbeat_interval_secs,
+            allow_private_destinations,
         } => {
             run_server(ServerConfig {
+                allow_private_destinations,
                 listen,
                 password,
                 users,
@@ -391,6 +545,7 @@ async fn main() -> Result<()> {
                 },
                 heartbeat_interval_secs,
                 ech: None,
+                multiplex: Default::default(),
             })
             .await
         }
@@ -445,8 +600,10 @@ async fn main() -> Result<()> {
             cc_rx,
             congestion_control,
             auth_timeout,
+            allow_private_destinations,
         } => {
             run_hysteria2_server(Hysteria2ServerConfig {
+                allow_private_destinations,
                 listen,
                 password,
                 users,
@@ -484,6 +641,7 @@ async fn main() -> Result<()> {
                 password,
                 hashed_password: None,
                 mtu,
+                udp: true,
                 transport: MieruTransport::parse(&transport)?,
                 traffic_pattern: None,
             })
@@ -497,12 +655,14 @@ async fn main() -> Result<()> {
             mtu,
             user_hint_mandatory,
             transport,
+            allow_private_destinations,
         } => {
             let users = users
                 .iter()
                 .map(|user| parse_mieru_user(user))
                 .collect::<Result<Vec<_>>>()?;
             run_mieru_server(MieruServerConfig {
+                allow_private_destinations,
                 listen,
                 username,
                 password,
@@ -560,6 +720,7 @@ async fn main() -> Result<()> {
             congestion_control,
             alpn_protocols,
             heartbeat_interval_secs,
+            allow_private_destinations,
         } => {
             let users = users
                 .iter()
@@ -568,6 +729,7 @@ async fn main() -> Result<()> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             run_tuic_server(TuicServerConfig {
+                allow_private_destinations,
                 listen,
                 uuid,
                 password,
@@ -694,6 +856,20 @@ async fn run_file_config(
         }
         FileConfig::Xray(config) => {
             config.reject_unsupported_top_level_fields()?;
+            if !config.outbounds.is_empty() {
+                for inbound in &config.inbounds {
+                    if !matches!(
+                        inbound.protocol.to_ascii_lowercase().as_str(),
+                        "socks" | "tun" | "dokodemo-door"
+                    ) {
+                        tracing::warn!(
+                            inbound = %inbound.name(),
+                            protocol = %inbound.protocol,
+                            "xray inbound is not listened on in client mode (outbounds present)"
+                        );
+                    }
+                }
+            }
             if config.outbounds.is_empty() {
                 let inbound = select_xray_inbound(&config.inbounds, profile)?;
                 return run_xray_server_config(inbound.to_server_config()?).await;
@@ -726,6 +902,20 @@ async fn run_file_config(
         }
         FileConfig::SingBox(config) => {
             config.reject_unsupported_top_level_fields()?;
+            if !config.outbounds.is_empty() {
+                for inbound in &config.inbounds {
+                    if !matches!(
+                        inbound.kind.to_ascii_lowercase().as_str(),
+                        "socks" | "mixed" | "tun"
+                    ) {
+                        tracing::warn!(
+                            inbound = %inbound.name(),
+                            kind = %inbound.kind,
+                            "sing-box inbound is not listened on in client mode (outbounds present)"
+                        );
+                    }
+                }
+            }
             if config.outbounds.is_empty() {
                 let inbound = select_singbox_inbound(&config.inbounds, profile)?;
                 return run_singbox_server_config(inbound.to_server_config()?).await;
@@ -803,7 +993,11 @@ async fn run_mihomo_route_config(
     };
     run_route_stack(
         router_listener,
-        RouteProxyConfig { routes, upstreams },
+        RouteProxyConfig {
+            routes,
+            upstreams,
+            private_block: false,
+        },
         tun,
         outbound_rx,
     )
@@ -848,7 +1042,11 @@ async fn run_singbox_route_config(
     };
     run_route_stack(
         router_listener,
-        RouteProxyConfig { routes, upstreams },
+        RouteProxyConfig {
+            routes,
+            upstreams,
+            private_block: false,
+        },
         tun,
         outbound_rx,
     )
@@ -891,7 +1089,11 @@ async fn run_xray_route_config(
     };
     run_route_stack(
         router_listener,
-        RouteProxyConfig { routes, upstreams },
+        RouteProxyConfig {
+            routes,
+            upstreams,
+            private_block: false,
+        },
         tun,
         outbound_rx,
     )
@@ -904,18 +1106,25 @@ async fn run_aerion_config(
     listen: Option<SocketAddr>,
 ) -> Result<()> {
     if let Some(profile) = profile {
-        if let Some(client) = config
+        let mut clients: Vec<ClientFileConfig> = config
             .clients
             .into_iter()
-            .find(|client| native_client_name(client) == profile)
-        {
-            return run_native_client(client, listen).await;
-        }
-        if let Some(server) = config
+            .filter(|client| native_client_name(client) == profile)
+            .collect();
+        let mut servers: Vec<ServerFileConfig> = config
             .servers
             .into_iter()
-            .find(|server| native_server_name(server) == profile)
-        {
+            .filter(|server| native_server_name(server) == profile)
+            .collect();
+        ensure!(
+            clients.len() + servers.len() <= 1,
+            "Aerion TOML profile {profile} is defined {} times; rename the duplicates",
+            clients.len() + servers.len()
+        );
+        if let Some(client) = clients.pop() {
+            return run_native_client(client, listen).await;
+        }
+        if let Some(server) = servers.pop() {
             return run_native_server(server, listen).await;
         }
         bail!("Aerion TOML profile {profile} was not found");
@@ -935,6 +1144,7 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
     if let Some(listen) = listen {
         client.listen = listen;
     }
+    validate_native_client_fields(&client)?;
     ensure!(
         client.reality_public_key.is_none()
             || is_vless(&client.protocol)
@@ -992,6 +1202,7 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
             password: client.password,
             hashed_password: None,
             mtu: client.mtu,
+            udp: client.udp,
             transport: MieruTransport::parse(&client.transport)?,
             traffic_pattern: MieruTrafficPattern::parse_pair(
                 client.traffic_pattern.as_deref(),
@@ -1035,6 +1246,7 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
             disable_system_roots: client.disable_system_roots,
             pinned_cert_sha256: client.pinned_cert_sha256,
             extra_headers: client.headers.into_iter().collect(),
+            udp: client.udp,
             udp_over_tcp: client.udp_over_tcp,
             quic: client.transport.eq_ignore_ascii_case("quic")
                 || client.protocol.eq_ignore_ascii_case("naive+quic"),
@@ -1242,6 +1454,12 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
         pinned_cert_sha256: client.pinned_cert_sha256,
         padding_scheme: client.padding_scheme,
         heartbeat_interval_secs: client.heartbeat_interval_secs,
+        udp: client.udp,
+        multiplex: aerion::AnyTlsMultiplexOptions {
+            enabled: client.multiplex || client.mux,
+            max_connections: client.multiplex_max_connections,
+            max_streams: client.multiplex_max_streams,
+        },
     })
     .await
 }
@@ -1250,6 +1468,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
     if let Some(listen) = listen {
         server.listen = listen;
     }
+    validate_native_server_fields(&server)?;
     ensure!(
         server.reality_private_key.is_none()
             || is_vless(&server.protocol)
@@ -1303,6 +1522,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
         let (cert_path, key_path) = native_tls_paths(&server, "Hysteria2")?;
         let ech = native_ech_server_keys(&server);
         return run_hysteria2_server(Hysteria2ServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             password: server.password,
             users: server.users,
@@ -1323,7 +1543,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
                 }
                 None => None,
             },
-            alpn_protocols: Vec::new(),
+            alpn_protocols: server.alpn_protocols,
             ech,
         })
         .await;
@@ -1331,6 +1551,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
     if is_hysteria(&server.protocol) {
         let (cert_path, key_path) = native_tls_paths(&server, "Hysteria")?;
         return run_hysteria_server(HysteriaServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             password: server.password,
             users: server.users,
@@ -1350,6 +1571,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
     }
     if is_socks_proxy(&server.protocol) {
         return run_socks_server(SocksServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             password: String::new(),
             users: Vec::new(),
@@ -1372,6 +1594,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
             (PathBuf::new(), PathBuf::new())
         };
         return run_http_server(HttpServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             password: String::new(),
             users: Vec::new(),
@@ -1392,6 +1615,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
             .map(|user| parse_mieru_user(user))
             .collect::<Result<Vec<_>>>()?;
         return run_mieru_server(MieruServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             username: server.username,
             password: server.password,
@@ -1417,6 +1641,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
             })
             .collect::<Result<Vec<_>>>()?;
         return run_tuic_server(TuicServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             uuid: server.username,
             password: server.password,
@@ -1435,6 +1660,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
     }
     if is_shadowsocks(&server.protocol) {
         return run_shadowsocks_server(ShadowsocksServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             method: server
                 .security
@@ -1450,6 +1676,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
     if is_naive(&server.protocol) {
         let (cert_path, key_path) = native_tls_paths(&server, "Naive")?;
         return run_naive_server(NaiveServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             username: server.username,
             password: server.password,
@@ -1483,6 +1710,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
             (cert_path, key_path, server.certificates, server.key_pem)
         };
         return run_trojan_server(TrojanServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             password: server.password,
             users: server.users,
@@ -1517,6 +1745,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
         let certificates = if tls { server.certificates } else { Vec::new() };
         let key = if tls { server.key_pem } else { None };
         return run_vless_server(VlessServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             user_id: native_user_id(server.user_id, &server.username, "VLESS server")?,
             users: server.users,
@@ -1554,6 +1783,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
             (None, None, Vec::new(), None)
         };
         return run_vmess_server(VmessServerConfig {
+            allow_private_destinations: server.allow_private_destinations,
             listen: server.listen,
             user_id: native_user_id(server.user_id, &server.username, "VMess server")?,
             users: server.users,
@@ -1586,6 +1816,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
     let (cert_path, key_path) = native_tls_paths(&server, "AnyTLS")?;
     let ech = native_ech_server_keys(&server);
     run_server(ServerConfig {
+        allow_private_destinations: server.allow_private_destinations,
         listen: server.listen,
         password: server.password,
         users: server.users,
@@ -1596,6 +1827,11 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
         padding_scheme: server.padding_scheme,
         heartbeat_interval_secs: server.heartbeat_interval_secs,
         ech,
+        multiplex: aerion::AnyTlsMultiplexOptions {
+            enabled: server.multiplex,
+            max_connections: 0,
+            max_streams: server.multiplex_max_streams,
+        },
     })
     .await
 }
@@ -1829,10 +2065,17 @@ fn select_xray_outbound<'a>(
     profile: Option<&str>,
 ) -> Result<&'a XrayOutbound> {
     if let Some(profile) = profile {
-        return outbounds
+        let mut matches = outbounds
             .iter()
-            .find(|outbound| outbound.name() == profile)
-            .with_context(|| format!("xray outbound {profile} was not found"));
+            .filter(|outbound| outbound.name() == profile);
+        let first = matches
+            .next()
+            .with_context(|| format!("xray outbound {profile} was not found"))?;
+        ensure!(
+            matches.next().is_none(),
+            "xray outbound profile {profile} is defined more than once"
+        );
+        return Ok(first);
     }
     match outbounds {
         [outbound] => Ok(outbound),
@@ -1853,10 +2096,22 @@ fn select_xray_inbound<'a>(
     profile: Option<&str>,
 ) -> Result<&'a aerion::config_compat::xray::XrayInbound> {
     if let Some(profile) = profile {
-        return inbounds
-            .iter()
-            .find(|inbound| inbound.name() == profile)
-            .with_context(|| format!("xray config has no inbound profile {profile}"));
+        let mut matches = inbounds.iter().filter(|inbound| inbound.name() == profile);
+        let first = matches
+            .next()
+            .with_context(|| format!("xray config has no inbound profile {profile}"))?;
+        ensure!(
+            matches.next().is_none(),
+            "xray inbound profile {profile} is defined more than once"
+        );
+        if inbounds.len() > 1 {
+            tracing::warn!(
+                profile,
+                total = inbounds.len(),
+                "running only the selected xray inbound; other inbounds are not listened on"
+            );
+        }
+        return Ok(first);
     }
     match inbounds {
         [] => bail!("xray server config has no inbounds"),
@@ -1899,10 +2154,22 @@ fn select_singbox_inbound<'a>(
     profile: Option<&str>,
 ) -> Result<&'a aerion::config_compat::singbox::SingBoxInbound> {
     if let Some(profile) = profile {
-        return inbounds
-            .iter()
-            .find(|inbound| inbound.name() == profile)
-            .with_context(|| format!("sing-box config has no inbound profile {profile}"));
+        let mut matches = inbounds.iter().filter(|inbound| inbound.name() == profile);
+        let first = matches
+            .next()
+            .with_context(|| format!("sing-box config has no inbound profile {profile}"))?;
+        ensure!(
+            matches.next().is_none(),
+            "sing-box inbound profile {profile} is defined more than once"
+        );
+        if inbounds.len() > 1 {
+            tracing::warn!(
+                profile,
+                total = inbounds.len(),
+                "running only the selected sing-box inbound; other inbounds are not listened on"
+            );
+        }
+        return Ok(first);
     }
     match inbounds {
         [] => bail!("sing-box server config has no inbounds"),
@@ -1946,6 +2213,8 @@ fn parse_host_port(value: &str) -> Result<(String, u16)> {
             .with_context(|| format!("server port is missing: {value}"))?
             .parse::<u16>()
             .with_context(|| format!("parse server port: {value}"))?;
+        ensure!(!host.trim().is_empty(), "server host is empty: {value}");
+        ensure!(port != 0, "server port must not be 0: {value}");
         return Ok((host.to_string(), port));
     }
     let (host, port) = value
@@ -1954,11 +2223,12 @@ fn parse_host_port(value: &str) -> Result<(String, u16)> {
     if host.contains(':') {
         bail!("IPv6 server address must use [addr]:port form: {value}");
     }
-    Ok((
-        host.to_string(),
-        port.parse::<u16>()
-            .with_context(|| format!("parse server port: {value}"))?,
-    ))
+    let port = port
+        .parse::<u16>()
+        .with_context(|| format!("parse server port: {value}"))?;
+    ensure!(!host.trim().is_empty(), "server host is empty: {value}");
+    ensure!(port != 0, "server port must not be 0: {value}");
+    Ok((host.to_string(), port))
 }
 
 /// Native SOCKS/HTTP server credentials: primary `username` +
@@ -1986,10 +2256,18 @@ fn native_proxy_user_pairs(
             Some((name, pass)) if !name.is_empty() && !pass.is_empty() => {
                 pairs.push((name.to_string(), pass.to_string()))
             }
-            _ => pairs.push((user.clone(), user.clone())),
+            // Empty entries and `name:` / `:pass` fragments are
+            // dropped, not turned into ("", "")-style credentials.
+            Some(_) => {}
+            None if !user.is_empty() => pairs.push((user.clone(), user.clone())),
+            None => {}
         }
     }
     pairs
+}
+
+fn is_anytls(protocol: &str) -> bool {
+    protocol.eq_ignore_ascii_case("anytls") || protocol.eq_ignore_ascii_case("any-tls")
 }
 
 fn is_hysteria2(protocol: &str) -> bool {
@@ -2128,9 +2406,268 @@ fn native_reality_server_config(
     Ok(Some(config))
 }
 
+/// Reject native-config fields that the selected protocol does
+/// not use. Previously they were silently discarded, so e.g.
+/// `protocol = "socks"` with `tls = true` and a cert/key started
+/// a plaintext SOCKS server, and `tls = false` on Trojan/AnyTLS
+/// (always TLS) was ignored. Fields with defaults are only
+/// checked when they differ from the default, since an explicit
+/// default value is indistinguishable from an omitted one.
+fn validate_native_server_fields(server: &ServerFileConfig) -> Result<()> {
+    let protocol = server.protocol.as_str();
+    let anytls = is_anytls(protocol);
+    let hy2 = is_hysteria2(protocol);
+    let hy1 = is_hysteria(protocol);
+    let tuic = is_tuic(protocol);
+    let naive = is_naive(protocol);
+    let trojan = is_trojan(protocol);
+    let vless = is_vless(protocol);
+    let vmess = is_vmess(protocol);
+    let socks = is_socks_proxy(protocol);
+    let http = is_http_proxy(protocol);
+    let ss = is_shadowsocks(protocol);
+    let mieru = is_mieru(protocol);
+    let always_tls = anytls || hy2 || hy1 || tuic || naive || trojan;
+    let no_tls = socks || ss || mieru;
+    let has_cert_material = server.cert.is_some()
+        || server.key.is_some()
+        || !server.certificates.is_empty()
+        || server.key_pem.is_some();
+    let reject = |field: &str| -> Result<()> {
+        bail!(
+            "{protocol} server does not use {field}; remove it (it would otherwise be silently ignored)"
+        )
+    };
+    if server.tls == Some(false) && always_tls {
+        bail!("{protocol} server is always TLS; tls = false cannot be honoured");
+    }
+    if server.tls == Some(true) && no_tls {
+        bail!("{protocol} server has no TLS mode; tls = true cannot be honoured");
+    }
+    if has_cert_material && no_tls {
+        return reject("cert/key");
+    }
+    if server.tls == Some(false) && has_cert_material && (vless || vmess || http) {
+        bail!("{protocol} server sets cert/key while tls = false; remove one of them");
+    }
+    if server.reality_private_key.is_some() && has_cert_material {
+        bail!(
+            "{protocol} server sets both REALITY and cert/key; REALITY replaces the TLS identity, remove the cert/key"
+        );
+    }
+    if server.reality_private_key.is_some() && server.tls == Some(true) {
+        bail!("{protocol} server sets both REALITY and tls = true; remove one of them");
+    }
+    let ech_set = server
+        .ech_server_keys
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    if ech_set && server.tls == Some(false) {
+        bail!("{protocol} server sets ech_server_keys while tls = false");
+    }
+    if ech_set && server.reality_private_key.is_some() {
+        bail!("{protocol} server sets both ech_server_keys and REALITY; they cannot be combined");
+    }
+    if !server.alpn_protocols.is_empty() && !(hy2 || tuic) {
+        return reject("alpn");
+    }
+    if server.masquerade.is_some() && !hy2 {
+        return reject("masquerade");
+    }
+    if (server.obfs.is_some() || server.obfs_password.is_some()) && !(hy2 || hy1) {
+        return reject("obfs/obfs_password");
+    }
+    if !server.flow.is_empty() && !vless {
+        return reject("flow");
+    }
+    if (server.network.is_some()
+        || server.path.is_some()
+        || server.host.is_some()
+        || !server.headers.is_empty())
+        && !(trojan || vless || vmess)
+    {
+        return reject("network/path/host/headers");
+    }
+    if server.security.is_some() && !(ss || vmess) {
+        return reject("security/cipher");
+    }
+    if server.user_id.is_some() && !(vless || vmess) {
+        return reject("user_id");
+    }
+    if server.mtu != 0 && !mieru {
+        return reject("mtu");
+    }
+    if (server.user_hint_mandatory
+        || server.traffic_pattern.is_some()
+        || server.nonce_pattern.is_some())
+        && !mieru
+    {
+        return reject("user_hint_mandatory/traffic_pattern/nonce_pattern");
+    }
+    if !server.transport.eq_ignore_ascii_case("tcp") && !(mieru || naive) {
+        return reject("transport");
+    }
+    if server.udp_over_tcp && !(ss || naive) {
+        return reject("udp_over_tcp");
+    }
+    if server.upload_bandwidth.is_some() && !(hy2 || hy1) {
+        return reject("upload_bandwidth");
+    }
+    if server.download_bandwidth.is_some() && !hy1 {
+        return reject("download_bandwidth");
+    }
+    if server.cc_rx != "0" && !hy2 {
+        return reject("cc_rx");
+    }
+    if server.congestion_control != "bbr" && !(hy2 || tuic) {
+        return reject("congestion_control");
+    }
+    if server.auth_timeout != 10 && !(hy2 || hy1) {
+        return reject("auth_timeout");
+    }
+    if server.quic_congestion_control != "bbr" && !naive {
+        return reject("quic_congestion_control");
+    }
+    if server.udp_relay_mode != "native" {
+        return reject("udp_relay_mode (client-side only)");
+    }
+    if server.heartbeat_interval_secs != default_heartbeat_interval_secs() && !(anytls || tuic) {
+        return reject("heartbeat_interval_secs");
+    }
+    if server.padding_scheme != PaddingScheme::default_lines() && !anytls {
+        return reject("padding_scheme");
+    }
+    if (server.multiplex || server.multiplex_max_streams != 0) && !anytls {
+        return reject("multiplex/multiplex_max_streams");
+    }
+    Ok(())
+}
+
+fn validate_native_client_fields(client: &ClientFileConfig) -> Result<()> {
+    let protocol = client.protocol.as_str();
+    let anytls = is_anytls(protocol);
+    let hy2 = is_hysteria2(protocol);
+    let tuic = is_tuic(protocol);
+    let naive = is_naive(protocol);
+    let trojan = is_trojan(protocol);
+    let vless = is_vless(protocol);
+    let vmess = is_vmess(protocol);
+    let socks = is_socks_proxy(protocol);
+    let http = is_http_proxy(protocol);
+    let ss = is_shadowsocks(protocol);
+    let mieru = is_mieru(protocol);
+    let always_tls = anytls || hy2 || tuic || naive || trojan;
+    let no_tls = socks || ss || mieru;
+    let tls_options_set = client.insecure
+        || client.sni.is_some()
+        || !client.ca_cert_paths.is_empty()
+        || !client.ca_certificates.is_empty()
+        || client.disable_system_roots
+        || !client.pinned_cert_sha256.is_empty()
+        || client.client_fingerprint.is_some()
+        || client.certificate_fingerprint.is_some();
+    let reject = |field: &str| -> Result<()> {
+        bail!(
+            "{protocol} client does not use {field}; remove it (it would otherwise be silently ignored)"
+        )
+    };
+    if client.tls == Some(false) && always_tls {
+        bail!("{protocol} client is always TLS; tls = false cannot be honoured");
+    }
+    if client.tls == Some(true) && no_tls {
+        bail!("{protocol} client has no TLS mode; tls = true cannot be honoured");
+    }
+    if tls_options_set && no_tls {
+        return reject("TLS options (insecure/sni/ca/pin/fingerprint)");
+    }
+    if client.tls == Some(false) && tls_options_set && (vless || vmess || http) {
+        bail!("{protocol} client sets TLS options while tls = false; remove one of them");
+    }
+    if client.reality_public_key.is_some() && client.tls == Some(true) {
+        bail!("{protocol} client sets both REALITY and tls = true; remove one of them");
+    }
+    if !client.alpn_protocols.is_empty() && !tuic {
+        return reject("alpn");
+    }
+    if (client.network.is_some() || client.path.is_some() || client.host.is_some())
+        && !(trojan || vless || vmess)
+    {
+        return reject("network/path/host");
+    }
+    if !client.headers.is_empty() && !(trojan || vless || vmess || naive || http) {
+        return reject("headers");
+    }
+    if !client.flow.is_empty() && !vless {
+        return reject("flow");
+    }
+    if !client.packet_encoding.is_empty() && !(vless || vmess) {
+        return reject("packet_encoding");
+    }
+    if client.mux && !(vless || anytls) {
+        return reject("mux");
+    }
+    if (client.multiplex
+        || client.multiplex_max_connections != 0
+        || client.multiplex_max_streams != 0)
+        && !anytls
+    {
+        return reject("multiplex/multiplex_max_connections/multiplex_max_streams");
+    }
+    if (client.obfs.is_some() || client.obfs_password.is_some()) && !hy2 {
+        return reject("obfs/obfs_password");
+    }
+    if (client.upload_bandwidth.is_some() || client.download_bandwidth.is_some()) && !hy2 {
+        return reject("upload/download_bandwidth");
+    }
+    if client.certificate_fingerprint.is_some() && !hy2 {
+        return reject("certificate_fingerprint");
+    }
+    if client.security.is_some() && !(ss || vmess) {
+        return reject("security/cipher");
+    }
+    if client.user_id.is_some() && !(vless || vmess) {
+        return reject("user_id");
+    }
+    if client.mtu != 0 && !mieru {
+        return reject("mtu");
+    }
+    if (client.traffic_pattern.is_some() || client.nonce_pattern.is_some()) && !mieru {
+        return reject("traffic_pattern/nonce_pattern");
+    }
+    if !client.transport.eq_ignore_ascii_case("tcp") && !(mieru || naive) {
+        return reject("transport");
+    }
+    if client.udp_over_tcp && !(ss || naive) {
+        return reject("udp_over_tcp");
+    }
+    if client.congestion_control != "bbr" && !(hy2 || tuic) {
+        return reject("congestion_control");
+    }
+    if client.quic_congestion_control != "bbr" && !naive {
+        return reject("quic_congestion_control");
+    }
+    if client.udp_relay_mode != "native" && !tuic {
+        return reject("udp_relay_mode");
+    }
+    if client.heartbeat_interval_secs != default_heartbeat_interval_secs() && !(anytls || tuic) {
+        return reject("heartbeat_interval_secs");
+    }
+    if client.padding_scheme != PaddingScheme::default_lines() && !anytls {
+        return reject("padding_scheme");
+    }
+    Ok(())
+}
+
+/// Native file-config protocols handled by the generic
+/// client/server dispatch below. Protocols with dedicated
+/// dispatch earlier (flux/sudoku/socks/http/...) never reach
+/// here; this list is that dispatch's subset, not the whole
+/// supported set — keep it in sync when adding a generic
+/// protocol, or it will be rejected here despite dispatch.
 fn ensure_supported_protocol(protocol: &str) -> Result<()> {
     const SUPPORTED: &[&str] = &[
         "anytls",
+        "any-tls",
         "hysteria2",
         "mieru",
         "naive",
@@ -2144,5 +2681,111 @@ fn ensure_supported_protocol(protocol: &str) -> Result<()> {
         Ok(())
     } else {
         bail!("unsupported protocol: {protocol}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client_config(json: serde_json::Value) -> ClientFileConfig {
+        serde_json::from_value(json).expect("client config")
+    }
+
+    fn server_config(json: serde_json::Value) -> ServerFileConfig {
+        serde_json::from_value(json).expect("server config")
+    }
+
+    #[test]
+    fn native_server_rejects_tls_fields_on_plaintext_protocols() {
+        let server = server_config(serde_json::json!({
+            "protocol": "socks",
+            "listen": "127.0.0.1:1080",
+            "password": "x",
+            "tls": true,
+            "cert": "cert.pem",
+            "key": "key.pem"
+        }));
+        assert!(validate_native_server_fields(&server).is_err());
+        let server = server_config(serde_json::json!({
+            "protocol": "trojan",
+            "listen": "127.0.0.1:443",
+            "password": "x",
+            "tls": false
+        }));
+        assert!(validate_native_server_fields(&server).is_err());
+        let server = server_config(serde_json::json!({
+            "protocol": "vless",
+            "listen": "127.0.0.1:443",
+            "password": "x",
+            "tls": false,
+            "ech_server_keys": "abc"
+        }));
+        assert!(validate_native_server_fields(&server).is_err());
+        // Ordinary configs still pass.
+        let server = server_config(serde_json::json!({
+            "protocol": "hysteria2",
+            "listen": "127.0.0.1:443",
+            "password": "x",
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "alpn": ["h3"]
+        }));
+        assert!(validate_native_server_fields(&server).is_ok());
+    }
+
+    #[test]
+    fn native_client_rejects_irrelevant_fields() {
+        let client = client_config(serde_json::json!({
+            "protocol": "shadowsocks",
+            "listen": "127.0.0.1:1080",
+            "server": "example.com:8388",
+            "password": "x",
+            "security": "aes-256-gcm",
+            "insecure": true
+        }));
+        assert!(validate_native_client_fields(&client).is_err());
+        let client = client_config(serde_json::json!({
+            "protocol": "anytls",
+            "listen": "127.0.0.1:1080",
+            "server": "example.com:443",
+            "password": "x",
+            "alpn": ["h2"]
+        }));
+        assert!(validate_native_client_fields(&client).is_err());
+    }
+
+    #[test]
+    fn parse_host_port_rejects_empty_host_and_zero_port() {
+        assert!(parse_host_port(":443").is_err());
+        assert!(parse_host_port("example.com:0").is_err());
+        assert!(parse_host_port("[::1]:0").is_err());
+        assert_eq!(
+            parse_host_port("example.com:443").unwrap(),
+            ("example.com".to_string(), 443)
+        );
+    }
+
+    #[test]
+    fn proxy_user_pairs_skip_malformed_entries() {
+        let pairs = native_proxy_user_pairs(
+            "default",
+            "main-pass",
+            &[
+                "".to_string(),
+                ":x".to_string(),
+                "alice:".to_string(),
+                "bob:bob-pass".to_string(),
+                "uuid-1".to_string(),
+            ],
+        );
+        assert_eq!(
+            pairs,
+            vec![
+                ("main-pass".to_string(), "main-pass".to_string()),
+                ("bob".to_string(), "bob-pass".to_string()),
+                ("uuid-1".to_string(), "uuid-1".to_string()),
+            ]
+        );
     }
 }

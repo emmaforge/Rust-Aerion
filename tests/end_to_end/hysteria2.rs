@@ -28,6 +28,7 @@ async fn socks_client_reaches_tcp_target_through_hysteria2_server() -> Result<()
 
     let server_addr = unused_udp_addr()?;
     let server_task = tokio::spawn(run_hysteria2_server(Hysteria2ServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         password: "unused-password".to_string(),
         users: vec!["test-password".to_string()],
@@ -129,6 +130,7 @@ async fn hysteria2_server_finishes_when_tcp_target_fins() -> Result<()> {
 
     let server_addr = unused_udp_addr()?;
     let server_task = tokio::spawn(run_hysteria2_server(Hysteria2ServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         password: "test-password".to_string(),
         users: Vec::new(),
@@ -229,6 +231,7 @@ async fn socks_udp_associate_reaches_udp_target_through_hysteria2_datagrams() ->
 
     let server_addr = unused_udp_addr()?;
     let server_task = tokio::spawn(run_hysteria2_server(Hysteria2ServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         password: "test-password".to_string(),
         users: Vec::new(),

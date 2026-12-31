@@ -36,11 +36,13 @@ fn udp_payload_reuses_metadata_nonce() -> Result<()> {
 #[test]
 fn replay_cache_rejects_duplicate_first_segment() -> Result<()> {
     let cache = MieruReplayCache::new();
-    cache.check_and_store(b"first-segment")?;
+    cache.check_and_store(&[1; 32], b"first-segment")?;
     let error = cache
-        .check_and_store(b"first-segment")
+        .check_and_store(&[1; 32], b"first-segment")
         .expect_err("duplicate first segment must be rejected");
     assert!(error.to_string().contains("replay"));
-    cache.check_and_store(b"other-segment")?;
+    cache.check_and_store(&[1; 32], b"other-segment")?;
+    // Same bytes under another user are a different partition.
+    cache.check_and_store(&[2; 32], b"first-segment")?;
     Ok(())
 }

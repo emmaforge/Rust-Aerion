@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 
 fn server_config(private_key: String) -> FluxServerConfig {
     FluxServerConfig {
+        allow_private_destinations: true,
         key: "user-token".into(),
         users: vec![],
         udp: true,

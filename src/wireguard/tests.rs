@@ -253,3 +253,112 @@ fn handshake_and_transport_round_trip() {
         .unwrap();
     assert!(consume_response(&client_secret, &peer, &_pending, &response).is_err());
 }
+
+#[test]
+fn endpoint_cache_expires_for_dns_but_not_ip_literal() {
+    let learned = Instant::now();
+    assert!(endpoint_cache_fresh(learned, false, learned));
+    assert!(endpoint_cache_fresh(
+        learned,
+        false,
+        learned + ENDPOINT_DNS_TTL - Duration::from_secs(1)
+    ));
+    assert!(!endpoint_cache_fresh(
+        learned,
+        false,
+        learned + ENDPOINT_DNS_TTL
+    ));
+    assert!(endpoint_cache_fresh(
+        learned,
+        true,
+        learned + Duration::from_secs(86400)
+    ));
+}
+
+#[test]
+fn audit20_explicit_empty_allowed_ips_rejected_both_spellings() {
+    let listen: SocketAddr = "127.0.0.1:1080".parse().unwrap();
+    for key in ["allowed_ips", "allowedIPs"] {
+        let mut peer = json!({
+            "public_key": key_b64(2),
+            "endpoint": "162.159.195.1:2408"
+        });
+        peer[key] = json!([]);
+        let result = WireGuardClientConfig::from_json(
+            &json!({
+                "settings": {
+                    "secret_key": key_b64(1),
+                    "local_address": ["172.16.0.2/32"],
+                    "peers": [peer]
+                }
+            }),
+            listen,
+        );
+        assert!(result.is_err(), "{key}: [] must not become full tunnel");
+    }
+    // Placeholder reserved inherits the top-level value.
+    let config = WireGuardClientConfig::from_json(
+        &json!({
+            "settings": {
+                "secret_key": key_b64(1),
+                "local_address": ["172.16.0.2/32"],
+                "reserved": [7, 8, 9],
+                "peers": [{
+                    "public_key": key_b64(2),
+                    "endpoint": "162.159.195.1:2408",
+                    "allowed_ips": ["0.0.0.0/0"],
+                    "reserved": []
+                }]
+            }
+        }),
+        listen,
+    )
+    .unwrap();
+    assert_eq!(config.peers[0].reserved, [7, 8, 9]);
+}
+
+#[test]
+fn audit21_placeholder_container_allowed_ips_rejected() {
+    let listen: SocketAddr = "127.0.0.1:1080".parse().unwrap();
+    for key in ["allowed_ips", "allowedIPs"] {
+        for placeholder in [json!([null]), json!([""]), json!({"a": null})] {
+            let mut peer = json!({
+                "public_key": key_b64(2),
+                "endpoint": "162.159.195.1:2408"
+            });
+            peer[key] = placeholder.clone();
+            let result = WireGuardClientConfig::from_json(
+                &json!({
+                    "settings": {
+                        "secret_key": key_b64(1),
+                        "local_address": ["172.16.0.2/32"],
+                        "peers": [peer]
+                    }
+                }),
+                listen,
+            );
+            assert!(
+                result.is_err(),
+                "{key}: {placeholder} must not become full tunnel"
+            );
+        }
+    }
+    // Placeholder twin beside a real value is fine.
+    let config = WireGuardClientConfig::from_json(
+        &json!({
+            "settings": {
+                "secret_key": key_b64(1),
+                "local_address": ["172.16.0.2/32"],
+                "peers": [{
+                    "public_key": key_b64(2),
+                    "endpoint": "162.159.195.1:2408",
+                    "allowed_ips": [null],
+                    "allowedIPs": ["10.0.0.0/8"]
+                }]
+            }
+        }),
+        listen,
+    )
+    .unwrap();
+    assert_eq!(config.peers[0].allowed_ips.len(), 1);
+}

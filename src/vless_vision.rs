@@ -359,7 +359,10 @@ where
             return Poll::Ready(Ok(()));
         }
 
-        loop {
+        // Bound work per poll: a peer streaming zero-content
+        // CONTINUE/padding frames must not pin this task's CPU
+        // inside one poll_read forever.
+        for _ in 0..64 {
             // Finish cached content, padding and following blocks before
             // polling the network, including the DIRECT transport transition.
             self.decode_available(false)?;
@@ -392,6 +395,8 @@ where
                 Poll::Pending => return Poll::Pending,
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -401,7 +406,42 @@ fn encode_end_frame(user: &[u8; 16], payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn encode_continue_frame(user: &[u8; 16], write_uuid: bool, payload: &[u8]) -> Result<Vec<u8>> {
-    encode_vision_frame(user, write_uuid, COMMAND_PADDING_CONTINUE, payload)
+    encode_vision_frames(user, write_uuid, COMMAND_PADDING_CONTINUE, payload)
+}
+
+/// Encode `payload` as one or more Vision frames: frame content
+/// length is u16, so payloads over 64 KiB (a larger relay buffer,
+/// or a held-back record tail prepended to the next chunk) are
+/// split into CONTINUE frames with `final_command` on the last
+/// one instead of failing the stream. The decoder reassembles
+/// frame contents in order, so this is wire-compatible.
+fn encode_vision_frames(
+    user: &[u8; 16],
+    write_uuid: bool,
+    final_command: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    if payload.len() <= u16::MAX as usize {
+        return encode_vision_frame(user, write_uuid, final_command, payload);
+    }
+    let mut encoded = Vec::with_capacity(payload.len() + payload.len() / 256 + 64);
+    let mut chunks = payload.chunks(u16::MAX as usize).peekable();
+    let mut first = true;
+    while let Some(chunk) = chunks.next() {
+        let command = if chunks.peek().is_none() {
+            final_command
+        } else {
+            COMMAND_PADDING_CONTINUE
+        };
+        encoded.extend(encode_vision_frame(
+            user,
+            write_uuid && first,
+            command,
+            chunk,
+        )?);
+        first = false;
+    }
+    Ok(encoded)
 }
 
 #[cfg(test)]
@@ -496,7 +536,7 @@ impl VisionEncoder {
             self.direct = filter.direct;
             self.uuid_written = true;
             self.pending = payload[boundary..].to_vec();
-            encode_vision_frame(
+            encode_vision_frames(
                 &self.user,
                 write_uuid,
                 if self.direct {
@@ -509,7 +549,7 @@ impl VisionEncoder {
         } else if !filter.tls && self.blocks >= 8 {
             self.ended = true;
             self.uuid_written = true;
-            encode_vision_frame(&self.user, write_uuid, COMMAND_PADDING_END, payload)
+            encode_vision_frames(&self.user, write_uuid, COMMAND_PADDING_END, payload)
         } else {
             self.uuid_written = true;
             encode_continue_frame(&self.user, write_uuid, payload)
@@ -529,7 +569,7 @@ impl VisionEncoder {
         self.ended = true;
         let write_uuid = !self.uuid_written;
         self.uuid_written = true;
-        encode_vision_frame(&self.user, write_uuid, COMMAND_PADDING_END, &pending)
+        encode_vision_frames(&self.user, write_uuid, COMMAND_PADDING_END, &pending)
     }
 }
 

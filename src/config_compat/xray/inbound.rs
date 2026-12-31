@@ -12,12 +12,30 @@ impl XrayInbound {
         let owner = format!("xray {} inbound {}", self.protocol, self.name());
         ensure_no_extra_fields(&owner, &self.extra)?;
         self.settings.reject_unsupported_extra_fields(&owner)?;
+        self.settings
+            .reject_irrelevant_fields(&owner, &self.protocol, true)?;
+        for (index, client) in self.settings.clients.iter().enumerate() {
+            client.reject_irrelevant_fields(
+                &format!("{owner} settings.clients[{index}]"),
+                &self.protocol,
+                true,
+            )?;
+        }
+        if self.listen.is_none() {
+            tracing::warn!(
+                inbound = %self.name(),
+                "xray inbound has no listen address; defaulting to 0.0.0.0 (all interfaces)"
+            );
+        }
         let allow_tcp_http_header = matches!(
             self.protocol.trim().to_ascii_lowercase().as_str(),
             "vless" | "vmess" | "trojan"
         );
-        self.stream_settings
-            .reject_unsupported_fields(&owner, allow_tcp_http_header)?;
+        self.stream_settings.reject_unsupported_fields(
+            &owner,
+            allow_tcp_http_header,
+            &self.protocol,
+        )?;
         match self.protocol.trim().to_ascii_lowercase().as_str() {
             "anytls" | "any-tls" => Ok(XrayServerConfig::AnyTls(
                 self.to_anytls_server_config()
@@ -65,20 +83,34 @@ impl XrayInbound {
             stream_security
         );
         let primary = self.settings.clients.first();
-        let method = primary
-            .and_then(|user| user.method.clone().or(user.security.clone()))
-            .or(self.settings.method.clone())
-            .or(self.settings.security.clone())
-            .with_context(|| {
-                format!("xray Shadowsocks inbound {} is missing method", self.name())
-            })?;
+        let owner = format!("xray Shadowsocks inbound {}", self.name());
+        let method = merge_optional_trimmed_text(
+            &owner,
+            "method",
+            primary.and_then(|user| user.method.clone()),
+            merge_optional_trimmed_text(
+                &owner,
+                "method/security",
+                primary.and_then(|user| user.security.clone()),
+                merge_optional_trimmed_text(
+                    &owner,
+                    "method/security",
+                    self.settings.method.clone(),
+                    self.settings.security.clone(),
+                )?,
+            )?,
+        )?
+        .with_context(|| format!("xray Shadowsocks inbound {} is missing method", self.name()))?;
         // Multi-client shape: every client is a user and
         // settings.password (if any) is the server key. Promoting
         // the first client to `password` would drop that user from
         // trial-decryption/EIH multi-user serving entirely.
         let multi_client = self.settings.clients.len() > 1;
         let password = if multi_client {
-            self.settings.password.clone().unwrap_or_default()
+            crate::config_compat::common::warn_if_empty_credential(
+                "password",
+                self.settings.password.clone().unwrap_or_default(),
+            )
         } else {
             primary
                 .and_then(|user| user.password.clone())
@@ -92,6 +124,7 @@ impl XrayInbound {
         };
         let (tcp, udp) = xray_tcp_udp_network(self.settings.network.as_deref())?;
         Ok(ShadowsocksServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("xray", self.listen.as_deref().unwrap_or("0.0.0.0"))?,
                 self.port.with_context(|| {
@@ -99,32 +132,76 @@ impl XrayInbound {
                 })?,
             ),
             method: method.clone(),
-            password,
-            users: self
-                .settings
-                .clients
-                .iter()
-                .skip(if multi_client { 0 } else { 1 })
-                .map(|user| {
-                    let user_method = user
-                        .method
-                        .as_deref()
-                        .or(user.security.as_deref())
-                        .unwrap_or_default();
+            password: password.clone(),
+            users: {
+                let mut users = Vec::new();
+                // Single-client shape: a differing settings.password
+                // is another credential, not an override to drop.
+                if !multi_client
+                    && let Some(extra) = self
+                        .settings
+                        .password
+                        .as_ref()
+                        .filter(|extra| !extra.trim().is_empty() && **extra != password)
+                {
+                    users.push(extra.clone());
+                }
+                users.extend(
+                    self.settings
+                        .clients
+                        .iter()
+                        .skip(if multi_client { 0 } else { 1 })
+                        .map(|user| {
+                    let user_method = merge_optional_trimmed_text(
+                        &format!("xray Shadowsocks inbound {}", self.name()),
+                        "method/security",
+                        user.method.clone(),
+                        user.security.clone(),
+                    )?
+                    .unwrap_or_default();
                     ensure!(
                         user_method.trim().is_empty() || user_method.eq_ignore_ascii_case(&method),
                         "xray Shadowsocks inbound {} client uses method {}; Aerion Shadowsocks server expects one method per inbound",
                         self.name(),
                         user_method
                     );
-                    user.password.clone().with_context(|| {
-                        format!(
-                            "xray Shadowsocks inbound {} client is missing password",
+                            user.password.clone().with_context(|| {
+                                format!(
+                                    "xray Shadowsocks inbound {} client is missing password",
+                                    self.name()
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                );
+                // Duplicate credentials serve one user; dedupe
+                // (never log the credential itself).
+                {
+                    let before = users.len();
+                    let mut seen = std::collections::HashSet::new();
+                    users.retain(|user| seen.insert(user.clone()));
+                    if users.len() != before {
+                        tracing::warn!(
+                            "xray Shadowsocks inbound {} has duplicate client credentials; deduplicated",
                             self.name()
-                        )
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
+                        );
+                    }
+                }
+                // Legacy multi-client shape: settings.password is
+                // optional and `password` stays empty while every
+                // client is a user (checked non-empty below). A
+                // 2022 method instead needs settings.password as
+                // the server key (iPSK), so empty stays an error.
+                let is_2022 = method.trim().to_ascii_lowercase().starts_with("2022-");
+                ensure!(
+                    !method.trim().is_empty()
+                        && (!password.trim().is_empty() || (multi_client && !is_2022))
+                        && users.iter().all(|user| !user.trim().is_empty()),
+                    "xray Shadowsocks inbound {} has an empty method or password",
+                    self.name()
+                );
+                users
+            },
             tcp,
             udp,
             udp_over_tcp: false,
@@ -140,6 +217,14 @@ impl XrayInbound {
             self.name(),
             stream_security
         );
+        ensure_no_alpn(
+            "xray",
+            self.name(),
+            self.stream_settings
+                .tls_settings
+                .as_ref()
+                .and_then(|settings| settings.alpn.as_ref()),
+        )?;
         let certificate = xray_first_server_certificate(
             self.stream_settings.tls_settings.as_ref(),
             "AnyTLS",
@@ -148,25 +233,47 @@ impl XrayInbound {
         let (cert_path, key_path, certificates, key) =
             xray_tls_server_identity(certificate, "AnyTLS", self.name())?;
         let ech = xray_tls_ech_server_keys(self.stream_settings.tls_settings.as_ref())?;
-        let password = self
-            .settings
-            .password
-            .clone()
-            .or_else(|| {
-                self.settings
-                    .clients
-                    .first()
-                    .and_then(|user| user.password.clone().or(user.id.clone()))
-            })
+        // Merge every credential source: settings.password and
+        // all clients. Taking one source used to drop the first
+        // client whenever settings.password was also present.
+        let mut credentials: Vec<String> = Vec::new();
+        if let Some(password) = &self.settings.password {
+            credentials.push(password.clone());
+        }
+        for user in &self.settings.clients {
+            let credential = merge_optional_text(
+                &format!("xray AnyTLS inbound {}", self.name()),
+                "password/id",
+                user.password.clone(),
+                user.id.clone(),
+            )?
+            .with_context(|| {
+                format!(
+                    "xray AnyTLS inbound {} client is missing password",
+                    self.name()
+                )
+            })?;
+            ensure!(
+                !credential.trim().is_empty(),
+                "xray AnyTLS inbound {} has a client with an empty password",
+                self.name()
+            );
+            credentials.push(credential);
+        }
+        // settings.password "" is a generator placeholder.
+        credentials.retain(|password| !password.trim().is_empty());
+        // Dedupe preserving source order: the first credential
+        // is the primary password, sorting would silently
+        // promote a different user to primary.
+        let mut seen = std::collections::HashSet::new();
+        credentials.retain(|password| seen.insert(password.clone()));
+        let mut credentials = credentials.into_iter();
+        let password = credentials
+            .next()
             .with_context(|| format!("xray AnyTLS inbound {} is missing password", self.name()))?;
-        let users = self
-            .settings
-            .clients
-            .iter()
-            .skip(1)
-            .filter_map(|user| user.password.clone().or(user.id.clone()))
-            .collect();
+        let users: Vec<String> = credentials.collect();
         Ok(ServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("xray", self.listen.as_deref().unwrap_or("0.0.0.0"))?,
                 self.port.with_context(|| {
@@ -182,6 +289,7 @@ impl XrayInbound {
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
             ech,
+            multiplex: Default::default(),
         })
     }
 
@@ -194,55 +302,84 @@ impl XrayInbound {
             self.name(),
             stream_security
         );
-        let primary = self
+        if let Some(network) = self.settings.network.as_deref().map(str::trim)
+            && !network.is_empty()
+            && !network.eq_ignore_ascii_case("tcp")
+            && !network.eq_ignore_ascii_case("udp")
+        {
+            bail!(
+                "xray Mieru inbound {} uses settings.network {network}; Aerion Mieru supports tcp or udp",
+                self.name()
+            );
+        }
+        // Merge every credential source: each client plus the
+        // top-level user/password/auth spelling. Taking the
+        // clients alone used to drop the top-level user.
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for user in &self.settings.clients {
+            let password = merge_optional_text(
+                &format!("xray Mieru inbound {}", self.name()),
+                "password/auth",
+                user.password.clone(),
+                user.auth.clone(),
+            )?
+            .with_context(|| {
+                format!(
+                    "xray Mieru inbound {} user is missing password",
+                    self.name()
+                )
+            })?;
+            ensure!(
+                !password.trim().is_empty(),
+                "xray Mieru inbound {} has a user with an empty password",
+                self.name()
+            );
+            let username = user
+                .id
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| password.clone());
+            pairs.push((username, password));
+        }
+        let top_password = merge_optional_text(
+            &format!("xray Mieru inbound {}", self.name()),
+            "password/auth",
+            self.settings.password.clone(),
+            self.settings.auth.clone(),
+        )?;
+        if let Some(password) = top_password.filter(|value| !value.trim().is_empty()) {
+            let username = self
+                .settings
+                .user
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| password.clone());
+            pairs.push((username, password));
+        } else if self
             .settings
-            .clients
-            .first()
-            .cloned()
-            .unwrap_or_else(|| XrayUser {
-                id: self.settings.user.clone(),
-                password: self.settings.password.clone(),
-                auth: self.settings.auth.clone(),
-                method: None,
-                encryption: None,
-                flow: None,
-                packet_encoding: None,
-                security: None,
-                alter_id: None,
-                extra: Map::new(),
-            });
-        let password = primary
-            .password
-            .or(primary.auth)
-            .or(self.settings.password.clone())
-            .with_context(|| format!("xray Mieru inbound {} is missing password", self.name()))?;
-        let username = primary
-            .id
-            .or(self.settings.user.clone())
-            .unwrap_or_else(|| password.clone());
-        let users = self
-            .settings
-            .clients
-            .iter()
-            .skip(1)
-            .map(|user| {
-                let password = user
-                    .password
-                    .clone()
-                    .or(user.auth.clone())
-                    .with_context(|| {
-                        format!(
-                            "xray Mieru inbound {} user is missing password",
-                            self.name()
-                        )
-                    })?;
-                Ok(MieruUser::password(
-                    user.id.clone().unwrap_or_else(|| password.clone()),
-                    password,
-                ))
+            .user
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|user| {
+                !user.is_empty() && !pairs.iter().any(|(username, _)| username == user)
             })
-            .collect::<Result<Vec<_>>>()?;
+        {
+            bail!(
+                "xray Mieru inbound {} sets settings.user without a password",
+                self.name()
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        pairs.retain(|pair| seen.insert(pair.clone()));
+        let mut pairs = pairs.into_iter();
+        let (username, password) = pairs
+            .next()
+            .with_context(|| format!("xray Mieru inbound {} is missing password", self.name()))?;
+        let users = pairs
+            .map(|(username, password)| MieruUser::password(username, password))
+            .collect::<Vec<_>>();
         Ok(MieruServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("xray", self.listen.as_deref().unwrap_or("0.0.0.0"))?,
                 self.port.with_context(|| {
@@ -258,6 +395,7 @@ impl XrayInbound {
                 self.settings
                     .network
                     .as_deref()
+                    .filter(|value| !value.trim().is_empty())
                     .unwrap_or(&self.stream_settings.network),
             )?,
             traffic_pattern: None,
@@ -266,12 +404,13 @@ impl XrayInbound {
 
     fn to_hysteria2_server_config(&self) -> Result<Hysteria2ServerConfig> {
         let hysteria = self.stream_settings.hysteria_settings.as_ref();
-        let version = self
-            .settings
-            .version
-            .or_else(|| hysteria.and_then(|settings| settings.version));
+        let version = xray_hysteria_version(
+            &format!("xray Hysteria inbound {}", self.name()),
+            self.settings.version,
+            hysteria.and_then(|settings| settings.version),
+        )?;
         ensure!(
-            !self.protocol.eq_ignore_ascii_case("hysteria") || version == Some(2),
+            !self.protocol.trim().eq_ignore_ascii_case("hysteria") || version == Some(2),
             "xray Hysteria inbound {} uses version {:?}; Aerion supports Hysteria2 version 2",
             self.name(),
             version
@@ -303,14 +442,15 @@ impl XrayInbound {
         ensure!(
             !hysteria
                 .and_then(|settings| settings.udp_hop.as_ref())
-                .map(value_has_data)
-                .unwrap_or(false),
+                .is_some_and(|value| !value_is_default_placeholder(value)),
             "xray Hysteria inbound {} enables UDP port hopping; Aerion Hysteria2 server expects one fixed port",
             self.name()
         );
         let masquerade = match hysteria.and_then(|settings| settings.masquerade.as_ref()) {
-            Some(value) if value_has_data(value) => crate::hysteria2::parse_masquerade_value(value)
-                .with_context(|| format!("xray Hysteria inbound {} masquerade", self.name()))?,
+            Some(value) if !value_is_default_placeholder(value) => {
+                crate::hysteria2::parse_masquerade_value(value)
+                    .with_context(|| format!("xray Hysteria inbound {} masquerade", self.name()))?
+            }
             _ => None,
         };
         let tls = self.stream_settings.tls_settings.as_ref();
@@ -338,8 +478,7 @@ impl XrayInbound {
                     .quic_params
                     .as_ref()
                     .and_then(|params| params.udp_hop.as_ref())
-                    .map(value_has_data)
-                    .unwrap_or(false),
+                    .is_some_and(|value| !value_is_default_placeholder(value)),
                 "xray Hysteria inbound {} enables finalmask UDP port hopping; Aerion Hysteria2 server expects one fixed port",
                 self.name()
             );
@@ -388,62 +527,87 @@ impl XrayInbound {
                         )
                     })?
                     .to_string();
+                ensure!(
+                    !password.is_empty(),
+                    "xray Hysteria inbound {} salamander mask password must not be empty",
+                    self.name()
+                );
                 (Some("salamander".to_string()), Some(password))
             }
             None => (None, None),
         };
-        let congestion_control = finalmask
-            .and_then(|finalmask| finalmask.quic_params.as_ref())
-            .and_then(|params| params.congestion.clone())
-            .or_else(|| hysteria.and_then(|settings| settings.congestion.clone()))
-            .unwrap_or_else(|| "bbr".to_string());
-        ensure!(
-            congestion_control.trim().is_empty()
-                || congestion_control.eq_ignore_ascii_case("bbr")
-                || congestion_control.eq_ignore_ascii_case("reno"),
-            "xray Hysteria inbound {} uses congestion {}; Aerion Hysteria2 supports bbr or reno",
-            self.name(),
-            congestion_control
-        );
-        let password = self
-            .settings
-            .clients
-            .first()
-            .and_then(|user| user.auth.clone().or(user.password.clone()))
-            .or_else(|| hysteria.and_then(|settings| settings.auth.clone()))
-            .or(self.settings.auth.clone())
-            .or(self.settings.password.clone())
+        let owner = format!("xray Hysteria inbound {}", self.name());
+        let congestion_control = xray_hysteria_congestion(
+            &owner,
+            finalmask
+                .and_then(|finalmask| finalmask.quic_params.as_ref())
+                .and_then(|params| params.congestion.clone()),
+            hysteria.and_then(|settings| settings.congestion.clone()),
+        )?;
+        // Merge all four credential sources (clients,
+        // hysteriaSettings.auth, settings.auth,
+        // settings.password) instead of silently keeping one.
+        let mut credentials: Vec<String> = Vec::new();
+        for user in &self.settings.clients {
+            let credential = merge_optional_text(
+                &owner,
+                "auth/password",
+                user.auth.clone(),
+                user.password.clone(),
+            )?
+            .with_context(|| {
+                format!(
+                    "xray Hysteria inbound {} client is missing auth",
+                    self.name()
+                )
+            })?;
+            ensure!(
+                !credential.trim().is_empty(),
+                "xray Hysteria inbound {} has a client with empty auth",
+                self.name()
+            );
+            credentials.push(credential);
+        }
+        for credential in [
+            hysteria.and_then(|settings| settings.auth.clone()),
+            self.settings.auth.clone(),
+            self.settings.password.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            credentials.push(credential);
+        }
+        credentials.retain(|credential| !credential.trim().is_empty());
+        let mut seen = std::collections::HashSet::new();
+        credentials.retain(|credential| seen.insert(credential.clone()));
+        let mut credentials = credentials.into_iter();
+        let password = credentials
+            .next()
             .with_context(|| format!("xray Hysteria inbound {} is missing auth", self.name()))?;
-        let users = self
-            .settings
-            .clients
-            .iter()
-            .skip(1)
-            .map(|user| {
-                user.auth
-                    .clone()
-                    .or(user.password.clone())
-                    .with_context(|| {
-                        format!(
-                            "xray Hysteria inbound {} extra client is missing auth",
-                            self.name()
-                        )
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let cc_rx = finalmask
-            .and_then(|finalmask| finalmask.quic_params.as_ref())
-            .and_then(|params| params.brutal_down)
-            .or_else(|| hysteria.and_then(|settings| settings.down))
-            .map(|mbps| mbps.saturating_mul(125_000).to_string())
-            .unwrap_or_else(|| "0".to_string());
+        let users: Vec<String> = credentials.collect();
+        let cc_rx = xray_hysteria_bandwidth(
+            &owner,
+            "download bandwidth",
+            finalmask
+                .and_then(|finalmask| finalmask.quic_params.as_ref())
+                .and_then(|params| params.brutal_down),
+            hysteria.and_then(|settings| settings.down),
+        )?
+        .map(|mbps| mbps.saturating_mul(125_000).to_string())
+        .unwrap_or_else(|| "0".to_string());
         let (cert_path, key_path, certificates, key) =
             xray_tls_server_identity(certificate, "Hysteria", self.name())?;
-        let upload_bandwidth = finalmask
-            .and_then(|finalmask| finalmask.quic_params.as_ref())
-            .and_then(|params| params.brutal_up)
-            .or_else(|| hysteria.and_then(|settings| settings.up));
+        let upload_bandwidth = xray_hysteria_bandwidth(
+            &owner,
+            "upload bandwidth",
+            finalmask
+                .and_then(|finalmask| finalmask.quic_params.as_ref())
+                .and_then(|params| params.brutal_up),
+            hysteria.and_then(|settings| settings.up),
+        )?;
         Ok(Hysteria2ServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("xray", self.listen.as_deref().unwrap_or("0.0.0.0"))?,
                 self.port.with_context(|| {
@@ -464,7 +628,7 @@ impl XrayInbound {
             congestion_control,
             auth_timeout: crate::hysteria2::DEFAULT_AUTH_TIMEOUT,
             masquerade,
-            alpn_protocols: Vec::new(),
+            alpn_protocols: alpn_values(tls.and_then(|settings| settings.alpn.as_ref())),
             ech,
         })
     }
@@ -515,6 +679,14 @@ impl XrayInbound {
             .clients
             .first()
             .context("xray Trojan inbound is missing settings.clients")?;
+        ensure!(
+            self.settings.clients.iter().all(|user| user
+                .password
+                .as_deref()
+                .is_some_and(|password| !password.trim().is_empty())),
+            "xray Trojan inbound {} has a client with an empty password",
+            self.name()
+        );
         let (cert_path, key_path, certificates, key, ech, reality) = if reality_enabled {
             ensure!(
                 xray_tls_ech_server_keys(self.stream_settings.tls_settings.as_ref())?.is_none(),
@@ -551,19 +723,14 @@ impl XrayInbound {
             let ech = xray_tls_ech_server_keys(self.stream_settings.tls_settings.as_ref())?;
             (cert_path, key_path, certificates, key, ech, None)
         };
-        Ok(TrojanServerConfig {
-            listen: SocketAddr::new(
-                parse_listen_ip("xray", self.listen.as_deref().unwrap_or("0.0.0.0"))?,
-                self.port.with_context(|| {
-                    format!("xray Trojan inbound {} is missing port", self.name())
-                })?,
-            ),
-            password: primary
-                .password
-                .clone()
-                .context("xray Trojan inbound primary client is missing password")?,
-            users: self
-                .settings
+        let password = primary
+            .password
+            .clone()
+            .context("xray Trojan inbound primary client is missing password")?;
+        let users = dedupe_extra_credentials(
+            &format!("xray Trojan inbound {}", self.name()),
+            &password,
+            self.settings
                 .clients
                 .iter()
                 .skip(1)
@@ -573,6 +740,17 @@ impl XrayInbound {
                         .context("xray Trojan inbound extra client is missing password")
                 })
                 .collect::<Result<Vec<_>>>()?,
+        );
+        Ok(TrojanServerConfig {
+            allow_private_destinations: false,
+            listen: SocketAddr::new(
+                parse_listen_ip("xray", self.listen.as_deref().unwrap_or("0.0.0.0"))?,
+                self.port.with_context(|| {
+                    format!("xray Trojan inbound {} is missing port", self.name())
+                })?,
+            ),
+            password,
+            users,
             cert_path,
             key_path,
             certificates,
@@ -649,11 +827,24 @@ impl XrayInbound {
             .id
             .clone()
             .context("xray VLESS inbound primary client is missing id")?;
-        let flow = primary
-            .flow
-            .clone()
-            .or(self.settings.flow.clone())
-            .unwrap_or_default();
+        ensure!(
+            !user_id.trim().is_empty()
+                && self
+                    .settings
+                    .clients
+                    .iter()
+                    .skip(1)
+                    .all(|user| user.id.as_deref().is_some_and(|id| !id.trim().is_empty())),
+            "xray VLESS inbound {} has a client with an empty id",
+            self.name()
+        );
+        let flow = merge_optional_trimmed_text(
+            &format!("xray VLESS inbound {}", self.name()),
+            "flow",
+            primary.flow.clone(),
+            self.settings.flow.clone(),
+        )?
+        .unwrap_or_default();
         let users = self
             .settings
             .clients
@@ -664,11 +855,13 @@ impl XrayInbound {
                     .id
                     .clone()
                     .context("xray VLESS inbound extra client is missing id")?;
-                let user_flow = user
-                    .flow
-                    .clone()
-                    .or(self.settings.flow.clone())
-                    .unwrap_or_default();
+                let user_flow = merge_optional_trimmed_text(
+                    &format!("xray VLESS inbound {}", self.name()),
+                    "flow",
+                    user.flow.clone(),
+                    self.settings.flow.clone(),
+                )?
+                .unwrap_or_default();
                 ensure!(
                     user_flow == flow,
                     "xray VLESS inbound {} uses per-client flow; Aerion VLESS server expects one flow for the inbound",
@@ -677,6 +870,11 @@ impl XrayInbound {
                 Ok(id)
             })
             .collect::<Result<Vec<_>>>()?;
+        let users = dedupe_extra_credentials(
+            &format!("xray VLESS inbound {}", self.name()),
+            &user_id,
+            users,
+        );
         crate::vless::validate_vision_transport(
             &flow,
             &transport,
@@ -717,6 +915,7 @@ impl XrayInbound {
             None
         };
         Ok(VlessServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("xray", self.listen.as_deref().unwrap_or("0.0.0.0"))?,
                 self.port.with_context(|| {
@@ -785,6 +984,15 @@ impl XrayInbound {
             .clients
             .first()
             .context("xray VMess inbound is missing settings.clients")?;
+        if let (Some(client_alter), Some(settings_alter)) =
+            (primary.alter_id, self.settings.alter_id)
+        {
+            ensure!(
+                client_alter == settings_alter,
+                "xray VMess inbound {} sets alterId in two places with different values; keep one",
+                self.name()
+            );
+        }
         let alter_id = primary.alter_id.or(self.settings.alter_id).unwrap_or(0);
         ensure!(
             alter_id == 0,
@@ -796,6 +1004,17 @@ impl XrayInbound {
             .id
             .clone()
             .context("xray VMess inbound primary client is missing id")?;
+        ensure!(
+            !user_id.trim().is_empty()
+                && self
+                    .settings
+                    .clients
+                    .iter()
+                    .skip(1)
+                    .all(|user| user.id.as_deref().is_some_and(|id| !id.trim().is_empty())),
+            "xray VMess inbound {} has a client with an empty id",
+            self.name()
+        );
         let users = self
             .settings
             .clients
@@ -814,6 +1033,11 @@ impl XrayInbound {
                     .context("xray VMess inbound extra client is missing id")
             })
             .collect::<Result<Vec<_>>>()?;
+        let users = dedupe_extra_credentials(
+            &format!("xray VMess inbound {}", self.name()),
+            &user_id,
+            users,
+        );
         let (cert_path, key_path, certificates, key) = if tls_enabled {
             let certificate = xray_first_server_certificate(
                 self.stream_settings.tls_settings.as_ref(),
@@ -837,6 +1061,7 @@ impl XrayInbound {
             None
         };
         Ok(VmessServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("xray", self.listen.as_deref().unwrap_or("0.0.0.0"))?,
                 self.port.with_context(|| {

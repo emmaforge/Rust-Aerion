@@ -40,35 +40,147 @@ const AUTH_ID_REPLAY_TTL: Duration = Duration::from_secs(300);
 const SESSION_HISTORY_TTL: Duration = Duration::from_secs(300);
 const VERSION: u8 = 0x01;
 
+/// Per-user partitioned replay caches: one user flooding valid
+/// handshakes can only fill its own partition, not deny VMess to
+/// everyone else. The per-user cap shrinks as the user table
+/// grows so the aggregate stays near the 65,536-entry budget
+/// (floor of 16/user keeps small tables usable; at 10k users the
+/// worst case is 160k small entries, still a few MiB).
 struct VmessReplayFilter {
+    partitions: std::sync::Mutex<HashMap<[u8; 16], VmessReplayPartition>>,
+    per_user_capacity: usize,
+}
+
+struct VmessReplayPartition {
     auth_ids: ReplayCache<[u8; 16]>,
-    sessions: ReplayCache<([u8; 16], [u8; 16], [u8; 16])>,
+    sessions: ReplayCache<([u8; 16], [u8; 16])>,
 }
 
 impl VmessReplayFilter {
-    fn new() -> Self {
+    fn with_user_count(users: usize) -> Self {
+        let per_user_capacity = (65_536 / users.max(1)).clamp(16, 65_536);
         Self {
-            auth_ids: ReplayCache::new(AUTH_ID_REPLAY_TTL, 65_536),
-            sessions: ReplayCache::new(SESSION_HISTORY_TTL, 65_536),
+            partitions: std::sync::Mutex::new(HashMap::new()),
+            per_user_capacity,
         }
     }
 
+    fn partition(
+        &self,
+        _user: [u8; 16],
+    ) -> std::sync::MutexGuard<'_, HashMap<[u8; 16], VmessReplayPartition>> {
+        self.partitions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::with_user_count(1)
+    }
+
+    #[cfg(test)]
     fn check_auth_id(&self, auth_id: [u8; 16]) -> Result<()> {
-        match self.auth_ids.check_and_store(auth_id) {
+        // Test/legacy entry point without a user partition key.
+        self.check_auth_id_for([0u8; 16], auth_id)
+    }
+
+    #[cfg(test)]
+    fn check_auth_id_for(&self, user: [u8; 16], auth_id: [u8; 16]) -> Result<()> {
+        let capacity = self.per_user_capacity;
+        let mut partitions = self.partition(user);
+        let partition = partitions
+            .entry(user)
+            .or_insert_with(|| VmessReplayPartition {
+                auth_ids: ReplayCache::new(AUTH_ID_REPLAY_TTL, capacity),
+                sessions: ReplayCache::new(SESSION_HISTORY_TTL, capacity),
+            });
+        match partition.auth_ids.check_and_store(auth_id) {
             Ok(()) => Ok(()),
             Err(ReplayError::Replayed) => bail!("VMess AuthID replay detected"),
             Err(ReplayError::Full) => bail!("VMess AuthID replay cache is full"),
         }
     }
 
+    #[cfg(test)]
     fn check_session(&self, user: [u8; 16], body_key: [u8; 16], body_iv: [u8; 16]) -> Result<()> {
-        match self.sessions.check_and_store((user, body_key, body_iv)) {
+        let capacity = self.per_user_capacity;
+        let mut partitions = self.partition(user);
+        let partition = partitions
+            .entry(user)
+            .or_insert_with(|| VmessReplayPartition {
+                auth_ids: ReplayCache::new(AUTH_ID_REPLAY_TTL, capacity),
+                sessions: ReplayCache::new(SESSION_HISTORY_TTL, capacity),
+            });
+        match partition.sessions.check_and_store((body_key, body_iv)) {
             Ok(()) => Ok(()),
             Err(ReplayError::Replayed) => bail!("VMess session replay detected"),
             Err(ReplayError::Full) => bail!("VMess session replay cache is full"),
         }
     }
 }
+/// A parsed-but-unclaimed VMess handshake's replay entries.
+/// Claiming is deliberately separate from parsing: the caller
+/// first runs core authentication (quota / device-limit /
+/// expiry checks in `authenticate_from`) and only then claims,
+/// so a user refused for quota or device limit can retry the
+/// same handshake after topping up / freeing a device instead
+/// of being told their (never-served) AuthID is a replay.
+/// Anti-replay is not weakened for served connections: the
+/// claim still happens before any traffic is relayed, and two
+/// concurrent copies of one handshake race on the claim —
+/// exactly one wins, the other is rejected as a replay.
+struct VmessReplayClaim {
+    user: [u8; 16],
+    auth_id: [u8; 16],
+    body_key: [u8; 16],
+    body_iv: [u8; 16],
+}
+
+impl VmessReplayClaim {
+    fn claim(&self, replay: &VmessReplayFilter) -> Result<()> {
+        // Two-phase under the partitions lock: check both entries
+        // before storing either, so a replayed AuthID does not
+        // burn a session entry (and vice versa).
+        let capacity = replay.per_user_capacity;
+        let mut partitions = replay.partition(self.user);
+        // Reclaim idle partitions so the map does not grow forever
+        // as users come and go.
+        partitions.retain(|user, partition| {
+            *user == self.user
+                || !partition.auth_ids.is_empty_after_prune()
+                || !partition.sessions.is_empty_after_prune()
+        });
+        let partition = partitions
+            .entry(self.user)
+            .or_insert_with(|| VmessReplayPartition {
+                auth_ids: ReplayCache::new(AUTH_ID_REPLAY_TTL, capacity),
+                sessions: ReplayCache::new(SESSION_HISTORY_TTL, capacity),
+            });
+        ensure!(
+            !partition.auth_ids.contains_fresh(&self.auth_id),
+            "VMess AuthID replay detected"
+        );
+        ensure!(
+            !partition
+                .sessions
+                .contains_fresh(&(self.body_key, self.body_iv)),
+            "VMess session replay detected"
+        );
+        match partition.auth_ids.check_and_store(self.auth_id) {
+            Ok(()) => {}
+            Err(ReplayError::Replayed) => bail!("VMess AuthID replay detected"),
+            Err(ReplayError::Full) => bail!("VMess AuthID replay cache is full"),
+        }
+        match partition
+            .sessions
+            .check_and_store((self.body_key, self.body_iv))
+        {
+            Ok(()) => Ok(()),
+            Err(ReplayError::Replayed) => bail!("VMess session replay detected"),
+            Err(ReplayError::Full) => bail!("VMess session replay cache is full"),
+        }
+    }
+}
+
 const CMD_TCP: u8 = 0x01;
 const CMD_UDP: u8 = 0x02;
 const CMD_MUX: u8 = 0x03;
@@ -88,7 +200,7 @@ const AEAD_RESPONSE_HEADER_LENGTH_IV_SALT: &str = "AEAD Resp Header Len IV";
 const AEAD_RESPONSE_HEADER_PAYLOAD_KEY_SALT: &str = "AEAD Resp Header Key";
 const AEAD_RESPONSE_HEADER_PAYLOAD_IV_SALT: &str = "AEAD Resp Header IV";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VmessClientConfig {
     pub listen: SocketAddr,
     pub server_host: String,
@@ -110,9 +222,13 @@ pub struct VmessClientConfig {
     pub mux_pool: Option<Arc<crate::sing_mux::MuxClientPool>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VmessServerConfig {
     pub listen: SocketAddr,
+    /// Standalone servers block private/reserved destinations
+    /// (SSRF guard) unless this is set. Ignored when an embedder
+    /// installs its own router on the core (NodeRS path).
+    pub allow_private_destinations: bool,
     pub user_id: String,
     pub users: Vec<String>,
     pub tls: bool,
@@ -123,6 +239,29 @@ pub struct VmessServerConfig {
     pub transport: VlessTransportConfig,
     pub ech: Option<TlsEchServerKeys>,
     pub multiplex: crate::sing_mux::MultiplexServerOptions,
+}
+
+impl std::fmt::Debug for VmessClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessClientConfig")
+            .field("listen", &self.listen)
+            .field("server_host", &self.server_host)
+            .field("server_port", &self.server_port)
+            .field("user_id", &"<redacted>")
+            .field("security", &self.security)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for VmessServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessServerConfig")
+            .field("listen", &self.listen)
+            .field("user_id", &"<redacted>")
+            .field("users", &self.users.len())
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
 }
 
 type VmessTransport = vless_transport::BoxedTransportStream;
@@ -143,6 +282,12 @@ struct VmessClientKeys {
     request_body_iv: [u8; 16],
     options: RequestOptions,
     security: SecurityType,
+}
+impl std::fmt::Debug for VmessClientKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: body key/IV must never reach logs.
+        f.debug_struct("VmessClientKeys").finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,7 +361,7 @@ pub async fn run_vmess_client_listener_with_core(
                     crate::sing_mux::MUX_DESTINATION.to_string(),
                     crate::sing_mux::MUX_PORT,
                 );
-                let keys = write_vmess_request(
+                let keys = vmess_client_handshake(
                     &mut server,
                     &parse_uuid(&config.user_id)?,
                     CMD_TCP,
@@ -225,8 +370,7 @@ pub async fn run_vmess_client_listener_with_core(
                     options,
                 )
                 .await?;
-                read_vmess_response_header(&mut server, &keys).await?;
-                Ok(vmess_body_stream(server, keys)?)
+                vmess_body_stream(server, keys)
             })
         });
         config.mux_pool = Some(crate::sing_mux::MuxClientPool::new(
@@ -238,15 +382,23 @@ pub async fn run_vmess_client_listener_with_core(
         "VMess client listening on socks5://{}",
         listener.local_addr()?
     );
+    if let Ok(addr) = listener.local_addr() {
+        crate::listener::warn_if_non_loopback_client_listener("VMess", addr);
+    }
+    let admission = crate::listener::LocalClientAdmission::new();
     loop {
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept SOCKS client")?;
+        let Some(permit) = admission.try_admit() else {
+            continue;
+        };
         let config = config.clone();
         let core = core.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
+            let _permit = permit;
             if let Err(error) = handle_vmess_socks(stream, config, core, peer).await {
-                tracing::warn!("VMess SOCKS client {peer} failed: {error:?}");
+                crate::gated_warn!("VMess SOCKS client {peer} failed: {error:?}");
             }
         });
     }
@@ -254,10 +406,18 @@ pub async fn run_vmess_client_listener_with_core(
 
 pub async fn run_vmess_server(config: VmessServerConfig) -> Result<()> {
     let core = ProxyCore::from_credentials(&config.user_id, &config.users);
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     run_vmess_server_with_core(config, core).await
 }
 
 pub async fn run_vmess_server_with_core(config: VmessServerConfig, core: ProxyCore) -> Result<()> {
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind VMess server on {}", config.listen))?;
@@ -279,7 +439,7 @@ pub async fn run_vmess_server_with_core(config: VmessServerConfig, core: ProxyCo
     config.multiplex.validate()?;
     let transport = config.transport.clone();
     let multiplex = config.multiplex;
-    let replay = Arc::new(VmessReplayFilter::new());
+    let replay = Arc::new(VmessReplayFilter::with_user_count(users.len()));
     tracing::info!("VMess server listening on {}", listener.local_addr()?);
     loop {
         let (stream, peer) = crate::listener::accept_tcp(&listener)
@@ -293,7 +453,7 @@ pub async fn run_vmess_server_with_core(config: VmessServerConfig, core: ProxyCo
         let core = core.clone();
         let transport = transport.clone();
         let replay = replay.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             let _admission = admission;
             let result = async {
                 let stream = accept_vmess_transport(stream, acceptor).await?;
@@ -316,7 +476,7 @@ pub async fn run_vmess_server_with_core(config: VmessServerConfig, core: ProxyCo
             }
             .await;
             if let Err(error) = result {
-                tracing::warn!("VMess client {peer} failed: {error:?}");
+                crate::gated_warn!("VMess client {peer} failed: {error:?}");
             }
         });
     }
@@ -360,7 +520,7 @@ async fn handle_vmess_socks(
                 let mut server = connect_vmess_transport(&config).await?;
                 let security = SecurityType::from_name(&config.security)?;
                 let options = vmess_request_options(CMD_TCP, security);
-                let keys = write_vmess_request(
+                let keys = vmess_client_handshake(
                     &mut server,
                     &parse_uuid(&config.user_id)?,
                     CMD_TCP,
@@ -369,7 +529,6 @@ async fn handle_vmess_socks(
                     options,
                 )
                 .await?;
-                read_vmess_response_header(&mut server, &keys).await?;
                 Ok::<_, anyhow::Error>((server, keys))
             }
             .await
@@ -394,12 +553,23 @@ async fn handle_vmess_socks(
             if let Some(pool) = &config.mux_pool {
                 return crate::sing_mux::serve_socks_udp_associate(local, pool, session).await;
             }
-            handle_vmess_udp_associate(local, config).await
+            handle_vmess_udp_associate(local, config, session, peer.ip()).await
         }
     }
 }
 
 async fn connect_vmess_transport(config: &VmessClientConfig) -> Result<VmessTransport> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connect_vmess_transport_inner(config),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect_vmess_transport timed out"))?
+}
+
+async fn connect_vmess_transport_inner(config: &VmessClientConfig) -> Result<VmessTransport> {
     let stream = dial_vmess_raw(config).await?;
     let dialer_config = config.clone();
     let dialer: vless_transport::XhttpDialer = Arc::new(move || {
@@ -483,13 +653,19 @@ async fn handle_vmess_client(
     // Bounded like the VLESS request read: a client stalling
     // before/inside the VMess header must not pin the connection
     // (and its admission permit) indefinitely.
-    let (request, credential) = tokio::time::timeout(
+    let (request, credential, replay_claim) = tokio::time::timeout(
         crate::io_util::HANDSHAKE_TIMEOUT,
-        read_vmess_request(&mut stream, &users, Some(replay.as_ref())),
+        read_vmess_request(&mut stream, &users),
     )
     .await
     .map_err(|_| anyhow::anyhow!("read VMess request timed out"))??;
+    // Quota/device/expiry first, replay claim second: a
+    // handshake refused here has not consumed its AuthID and
+    // may be retried once the refusal clears (see
+    // VmessReplayClaim). If the claim then fails (replay), the
+    // just-opened session is dropped unserved.
     let session = core.authenticate_from(&credential, peer).await?;
+    replay_claim.claim(replay.as_ref())?;
     match request.command {
         CMD_TCP if crate::sing_mux::is_mux_destination(&request.target) => {
             ensure!(
@@ -545,8 +721,8 @@ fn vmess_body_stream(
     let (server_reader, server_writer) = tokio::io::split(server);
     let mut body_reader = BodyReader::new(server_reader, response_config);
     let mut body_writer = BodyWriter::new(server_writer, request_config);
-    tokio::spawn(async move {
-        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
+    crate::client_tasks::spawn_client_task(async move {
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(128 * 1024);
         loop {
             match session_reader.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,
@@ -559,8 +735,8 @@ fn vmess_body_stream(
         }
         let _ = body_writer.finish().await;
     });
-    tokio::spawn(async move {
-        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
+    crate::client_tasks::spawn_client_task(async move {
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(128 * 1024);
         loop {
             match body_reader.read_plain(&mut buffer).await {
                 Ok(0) | Err(_) => break,
@@ -600,50 +776,115 @@ async fn relay_vmess_client_tcp(
     let mut server_reader = BodyReader::new(server_reader, response_config);
     let mut server_writer = BodyWriter::new(server_writer, request_config);
 
-    let uplink = async {
-        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
+    // Independent directions: a half-close in one direction must
+    // not truncate the other (the old select ended both).
+    let uplink_session = session.clone();
+    let uplink = crate::client_tasks::spawn_client_task(async move {
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(128 * 1024);
         loop {
             let read = local_reader
                 .read(&mut buffer)
                 .await
                 .context("read VMess local uplink")?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
-            session.record_upload(read).await?;
-            server_writer
-                .write_all_plain(&buffer[..read])
-                .await
-                .context("write VMess client uplink")?;
+            uplink_session.record_upload(read).await?;
+            // Refund exactly the plaintext not fully handed to
+            // the writer, matching the server relay: a failed
+            // write must not bill undelivered bytes.
+            let (delivered, written) = server_writer.write_all_plain_counted(&buffer[..read]).await;
+            if written.is_err() {
+                uplink_session.unrecord_upload(read - delivered);
+            }
+            written.context("write VMess client uplink")?;
         }
-    };
-    let downlink = async {
-        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
+        server_writer.finish().await
+    });
+    let downlink_session = session.clone();
+    let downlink = crate::client_tasks::spawn_client_task(async move {
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(128 * 1024);
         loop {
             let read = server_reader
                 .read_plain(&mut buffer)
                 .await
                 .context("read VMess client downlink")?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
-            session.record_download(read).await?;
-            local_writer
-                .write_all(&buffer[..read])
-                .await
-                .context("write VMess local downlink")?;
+            downlink_session.record_download(read).await?;
+            // write_counted refunds the unwritten remainder on
+            // failure or task abort, like every other relay.
+            crate::relay::write_counted(
+                &mut local_writer,
+                &buffer[..read],
+                &downlink_session,
+                false,
+            )
+            .await
+            .context("write VMess local downlink")?;
         }
-    };
-    let result = tokio::select! {
-        _ = session.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
-        result = uplink => result,
-        result = downlink => result,
-    };
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let _ = tokio::join!(server_writer.finish(), local_writer.shutdown());
-    })
-    .await;
-    result
+        local_writer
+            .shutdown()
+            .await
+            .context("shutdown VMess local writer")
+    });
+    join_relay_tasks(uplink, downlink, &session).await
+}
+
+/// Join two relay direction tasks: first error aborts the other
+/// direction; a clean EOF lets the other direction run to its own
+/// EOF (half-close). Session cancellation aborts both.
+async fn join_relay_tasks(
+    mut uplink: tokio::task::JoinHandle<Result<()>>,
+    mut downlink: tokio::task::JoinHandle<Result<()>>,
+    session: &CoreSession,
+) -> Result<()> {
+    tokio::select! {
+        _ = session.cancelled() => {
+            uplink.abort();
+            downlink.abort();
+            Err(anyhow::anyhow!("core session cancelled"))
+        }
+        result = &mut uplink => {
+            match result {
+                Ok(Ok(())) => tokio::select! {
+                    _ = session.cancelled() => {
+                        downlink.abort();
+                        Err(anyhow::anyhow!("core session cancelled"))
+                    }
+                    result = &mut downlink => result.context("VMess downlink task")?,
+                },
+                Ok(Err(error)) => {
+                    downlink.abort();
+                    Err(error)
+                }
+                Err(error) => {
+                    downlink.abort();
+                    Err(error).context("VMess uplink task")
+                }
+            }
+        }
+        result = &mut downlink => {
+            match result {
+                Ok(Ok(())) => tokio::select! {
+                    _ = session.cancelled() => {
+                        uplink.abort();
+                        Err(anyhow::anyhow!("core session cancelled"))
+                    }
+                    result = &mut uplink => result.context("VMess uplink task")?,
+                },
+                Ok(Err(error)) => {
+                    uplink.abort();
+                    Err(error)
+                }
+                Err(error) => {
+                    uplink.abort();
+                    Err(error).context("VMess downlink task")
+                }
+            }
+        }
+    }
 }
 
 async fn relay_vmess_tcp(
@@ -660,53 +901,50 @@ async fn relay_vmess_tcp(
     let mut client_writer = BodyWriter::new(client_writer, response_config);
 
     let uplink_session = session.clone();
-    let uplink = async {
-        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
+    let uplink = crate::client_tasks::spawn_client_task(async move {
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(128 * 1024);
         loop {
             let read = client_reader
                 .read_plain(&mut buffer)
                 .await
                 .context("read VMess TCP uplink body")?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
             uplink_session.record_upload(read).await?;
             crate::relay::write_counted(&mut remote_writer, &buffer[..read], &uplink_session, true)
                 .await
                 .context("write VMess TCP uplink")?;
         }
-    };
-    let downlink = async {
-        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
+        remote_writer
+            .shutdown()
+            .await
+            .context("shutdown VMess remote writer")
+    });
+    let downlink_session = session.clone();
+    let downlink = crate::client_tasks::spawn_client_task(async move {
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(128 * 1024);
         loop {
             let read = remote_reader
                 .read(&mut buffer)
                 .await
                 .context("read VMess TCP downlink")?;
             if read == 0 {
-                return Ok::<(), anyhow::Error>(());
+                break;
             }
-            session.record_download(read).await?;
+            downlink_session.record_download(read).await?;
             // Refund exactly the plaintext not fully handed to
             // the writer (completed frames stay billed; a
             // part-written frame is undeliverable and refunded).
             let (delivered, written) = client_writer.write_all_plain_counted(&buffer[..read]).await;
             if written.is_err() {
-                session.unrecord_download(read - delivered);
+                downlink_session.unrecord_download(read - delivered);
             }
             written.context("write VMess TCP downlink body")?;
         }
-    };
-    let result = tokio::select! {
-        _ = session.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
-        result = uplink => result,
-        result = downlink => result,
-    };
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let _ = tokio::join!(remote_writer.shutdown(), client_writer.finish());
-    })
-    .await;
-    result
+        client_writer.finish().await
+    });
+    join_relay_tasks(uplink, downlink, &session).await
 }
 
 /// VMess body framing sits below the multiplex layer: pump the
@@ -726,7 +964,7 @@ async fn relay_vmess_mux(
     let (mux_side, plain_side) = tokio::io::duplex(64 * 1024);
     let (mut plain_reader, mut plain_writer) = tokio::io::split(plain_side);
     let uplink = async move {
-        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(128 * 1024);
         loop {
             let read = body_reader.read_plain(&mut buffer).await?;
             if read == 0 {
@@ -738,7 +976,7 @@ async fn relay_vmess_mux(
         Ok::<(), anyhow::Error>(())
     };
     let downlink = async move {
-        let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
+        let mut buffer = crate::relay::RelayBuffer::acquire_sized(128 * 1024);
         loop {
             let read = plain_reader.read(&mut buffer).await?;
             if read == 0 {
@@ -749,8 +987,8 @@ async fn relay_vmess_mux(
         body_writer.finish().await?;
         Ok::<(), anyhow::Error>(())
     };
-    let mut uplink_task = tokio::spawn(uplink);
-    let mut downlink_task = tokio::spawn(downlink);
+    let mut uplink_task = crate::client_tasks::spawn_client_task(uplink);
+    let mut downlink_task = crate::client_tasks::spawn_client_task(downlink);
     let serve = crate::sing_mux::serve(mux_side, session, multiplex);
     tokio::pin!(serve);
     // Surface body pump errors (decrypt failure, socket write failure)
@@ -778,11 +1016,10 @@ async fn relay_vmess_mux(
 async fn handle_vmess_udp_associate(
     mut control: TcpStream,
     config: VmessClientConfig,
+    session: CoreSession,
+    control_ip: std::net::IpAddr,
 ) -> Result<()> {
-    let bind_ip = match control.local_addr()?.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        ip => ip,
-    };
+    let bind_ip = crate::protocol::associate_bind_ip(control.local_addr()?.ip());
     let udp = Arc::new(
         UdpSocket::bind(SocketAddr::new(bind_ip, 0))
             .await
@@ -798,10 +1035,14 @@ async fn handle_vmess_udp_associate(
     let user = parse_uuid(&config.user_id)?;
     match vmess_packet_encoding(&config.packet_encoding)? {
         VmessPacketEncoding::PacketAddr => {
-            return handle_vmess_packetaddr_associate(control, config, udp, user).await;
+            return handle_vmess_packetaddr_associate(
+                control, config, udp, user, session, control_ip,
+            )
+            .await;
         }
         VmessPacketEncoding::Xudp => {
-            return handle_vmess_xudp_associate(control, config, udp, user).await;
+            return handle_vmess_xudp_associate(control, config, udp, user, session, control_ip)
+                .await;
         }
         VmessPacketEncoding::PerTarget => {}
     }
@@ -810,6 +1051,7 @@ async fn handle_vmess_udp_associate(
         let udp = udp.clone();
         let peer = peer.clone();
         let tunnels = tunnels.clone();
+        let session = session.clone();
         async move {
             let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
@@ -817,29 +1059,43 @@ async fn handle_vmess_udp_associate(
                     .recv_from(&mut buffer)
                     .await
                     .context("receive SOCKS UDP packet")?;
+                if !crate::protocol::udp_peer_allowed(Some(control_ip), next_peer.ip()) {
+                    continue;
+                }
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&buffer[..read]) else {
+                    continue;
+                };
+                // Move the reply peer only for a parsed packet.
                 *peer.lock().await = Some(next_peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
                 let key = target_name(&target);
                 let writer = if let Some(writer) = tunnels.lock().await.get(&key).cloned() {
                     writer
                 } else {
+                    if tunnels.lock().await.len() >= 256 {
+                        continue;
+                    }
                     let writer = open_vmess_udp_tunnel(
                         &config,
                         user,
                         target.clone(),
                         udp.clone(),
                         peer.clone(),
+                        session.clone(),
                     )
                     .await?;
                     tunnels.lock().await.insert(key, writer.clone());
                     writer
                 };
-                writer
+                session.record_upload(payload.len()).await?;
+                let (delivered, written) = writer
                     .lock()
                     .await
-                    .write_packet_plain(payload)
-                    .await
-                    .context("write VMess UDP packet")?;
+                    .write_packet_plain_counted(payload)
+                    .await;
+                if let Err(error) = written {
+                    session.unrecord_upload(payload.len() - delivered.min(payload.len()));
+                    return Err(error).context("write VMess UDP packet");
+                }
             }
         }
     };
@@ -867,11 +1123,13 @@ async fn handle_vmess_packetaddr_associate(
     config: VmessClientConfig,
     udp: Arc<UdpSocket>,
     user: [u8; 16],
+    session: CoreSession,
+    control_ip: std::net::IpAddr,
 ) -> Result<()> {
     let mut server = connect_vmess_transport(&config).await?;
     let security = SecurityType::from_name(&config.security)?;
     let options = vmess_request_options(CMD_UDP, security);
-    let keys = write_vmess_request(
+    let keys = vmess_client_handshake(
         &mut server,
         &user,
         CMD_UDP,
@@ -880,7 +1138,6 @@ async fn handle_vmess_packetaddr_associate(
         options,
     )
     .await?;
-    read_vmess_response_header(&mut server, &keys).await?;
     let request_config = BodyConfig::new_request(
         keys.security,
         keys.options,
@@ -901,6 +1158,7 @@ async fn handle_vmess_packetaddr_associate(
     let udp_to_vmess = {
         let udp = udp.clone();
         let peer = peer.clone();
+        let session = session.clone();
         async move {
             let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
@@ -908,31 +1166,62 @@ async fn handle_vmess_packetaddr_associate(
                     .recv_from(&mut buffer)
                     .await
                     .context("receive SOCKS UDP packet")?;
+                if !crate::protocol::udp_peer_allowed(Some(control_ip), next_peer.ip()) {
+                    continue;
+                }
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&buffer[..read]) else {
+                    continue;
+                };
+                // Move the reply peer only for a parsed packet.
                 *peer.lock().await = Some(next_peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
-                let packet = encode_vmess_packetaddr_packet(&target, payload)?;
-                writer
+                session.record_upload(payload.len()).await?;
+                let packet = match encode_vmess_packetaddr_packet(&target, payload) {
+                    Ok(packet) => packet,
+                    Err(error) => {
+                        session.unrecord_upload(payload.len());
+                        return Err(error);
+                    }
+                };
+                let (delivered, written) = writer
                     .lock()
                     .await
-                    .write_packet_plain(&packet)
-                    .await
-                    .context("write VMess packetaddr packet")?;
+                    .write_packet_plain_counted(&packet)
+                    .await;
+                if let Err(error) = written {
+                    let delivered_payload = delivered
+                        .saturating_sub(packet.len() - payload.len())
+                        .min(payload.len());
+                    session.unrecord_upload(payload.len() - delivered_payload);
+                    return Err(error).context("write VMess packetaddr packet");
+                }
             }
         }
     };
     let vmess_to_udp = {
         let udp = udp.clone();
+        let session = session.clone();
         async move {
             loop {
                 let Some(packet) = reader.read_packet().await? else {
                     return Ok::<(), anyhow::Error>(());
                 };
-                let (source, payload) = decode_vmess_packetaddr_packet(&packet)?;
-                let response = uot::encode_socks_udp_packet(&source, payload)?;
-                let peer = (*peer.lock().await).context("SOCKS UDP peer is not known yet")?;
-                udp.send_to(&response, peer)
-                    .await
-                    .with_context(|| format!("send VMess packetaddr response to {peer}"))?;
+                let Ok((source, payload)) = decode_vmess_packetaddr_packet(&packet) else {
+                    continue;
+                };
+                let Some(peer) = *peer.lock().await else {
+                    continue;
+                };
+                session.record_download(payload.len()).await?;
+                let response = match uot::encode_socks_udp_packet(&source, payload) {
+                    Ok(response) => response,
+                    Err(_) => {
+                        session.unrecord_download(payload.len());
+                        continue;
+                    }
+                };
+                if udp.send_to(&response, peer).await.is_err() {
+                    session.unrecord_download(payload.len());
+                }
             }
         }
     };
@@ -961,11 +1250,13 @@ async fn handle_vmess_xudp_associate(
     config: VmessClientConfig,
     udp: Arc<UdpSocket>,
     user: [u8; 16],
+    session: CoreSession,
+    control_ip: std::net::IpAddr,
 ) -> Result<()> {
     let mut server = connect_vmess_transport(&config).await?;
     let security = SecurityType::from_name(&config.security)?;
     let options = vmess_request_options(CMD_MUX, security);
-    let keys = write_vmess_request(
+    let keys = vmess_client_handshake(
         &mut server,
         &user,
         CMD_MUX,
@@ -974,7 +1265,6 @@ async fn handle_vmess_xudp_associate(
         options,
     )
     .await?;
-    read_vmess_response_header(&mut server, &keys).await?;
     let request_config = BodyConfig::new_request(
         keys.security,
         keys.options,
@@ -995,6 +1285,7 @@ async fn handle_vmess_xudp_associate(
     let udp_to_vmess = {
         let udp = udp.clone();
         let peer = peer.clone();
+        let session = session.clone();
         async move {
             let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             let mut is_new = true;
@@ -1005,20 +1296,38 @@ async fn handle_vmess_xudp_associate(
                     .recv_from(&mut buffer)
                     .await
                     .context("receive SOCKS UDP packet")?;
+                if !crate::protocol::udp_peer_allowed(Some(control_ip), next_peer.ip()) {
+                    continue;
+                }
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&buffer[..read]) else {
+                    continue;
+                };
+                // Move the reply peer only for a parsed packet.
                 *peer.lock().await = Some(next_peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                session.record_upload(payload.len()).await?;
                 let packet =
-                    vless_xudp::encode_client_packet(&target, payload, is_new, &global_id)?;
+                    match vless_xudp::encode_client_packet(&target, payload, is_new, &global_id) {
+                        Ok(packet) => packet,
+                        Err(error) => {
+                            session.unrecord_upload(payload.len());
+                            return Err(error);
+                        }
+                    };
                 is_new = false;
-                writer
-                    .write_packet_plain(&packet)
-                    .await
-                    .context("write VMess XUDP packet")?;
+                let (delivered, written) = writer.write_packet_plain_counted(&packet).await;
+                if let Err(error) = written {
+                    let delivered_payload = delivered
+                        .saturating_sub(packet.len() - payload.len())
+                        .min(payload.len());
+                    session.unrecord_upload(payload.len() - delivered_payload);
+                    return Err(error).context("write VMess XUDP packet");
+                }
             }
         }
     };
     let vmess_to_udp = {
         let udp = udp.clone();
+        let session = session.clone();
         async move {
             let mut current_source = None;
             loop {
@@ -1030,11 +1339,20 @@ async fn handle_vmess_xudp_associate(
                 else {
                     return Ok::<(), anyhow::Error>(());
                 };
-                let response = uot::encode_socks_udp_packet(&source, &payload)?;
-                let peer = (*peer.lock().await).context("SOCKS UDP peer is not known yet")?;
-                udp.send_to(&response, peer)
-                    .await
-                    .with_context(|| format!("send VMess XUDP response to {peer}"))?;
+                let Some(peer) = *peer.lock().await else {
+                    continue;
+                };
+                session.record_download(payload.len()).await?;
+                let response = match uot::encode_socks_udp_packet(&source, &payload) {
+                    Ok(response) => response,
+                    Err(_) => {
+                        session.unrecord_download(payload.len());
+                        continue;
+                    }
+                };
+                if udp.send_to(&response, peer).await.is_err() {
+                    session.unrecord_download(payload.len());
+                }
             }
         }
     };
@@ -1064,12 +1382,13 @@ async fn open_vmess_udp_tunnel(
     target: ProxyTarget,
     udp: Arc<UdpSocket>,
     peer: Arc<Mutex<Option<SocketAddr>>>,
+    session: CoreSession,
 ) -> Result<Arc<Mutex<BodyWriter<WriteHalf<VmessTransport>>>>> {
     let mut server = connect_vmess_transport(config).await?;
     let security = SecurityType::from_name(&config.security)?;
     let options = vmess_request_options(CMD_UDP, security);
-    let keys = write_vmess_request(&mut server, &user, CMD_UDP, &target, security, options).await?;
-    read_vmess_response_header(&mut server, &keys).await?;
+    let keys =
+        vmess_client_handshake(&mut server, &user, CMD_UDP, &target, security, options).await?;
     let request_config = BodyConfig::new_request(
         keys.security,
         keys.options,
@@ -1085,18 +1404,27 @@ async fn open_vmess_udp_tunnel(
     let (reader, writer) = tokio::io::split(server);
     let writer = Arc::new(Mutex::new(BodyWriter::new(writer, request_config)));
     let source = target.clone();
-    tokio::spawn(async move {
+    crate::client_tasks::spawn_client_task(async move {
         let mut reader = BodyReader::new(reader, response_config);
         loop {
             let result = async {
                 let Some(payload) = reader.read_packet().await? else {
                     return Ok::<(), anyhow::Error>(());
                 };
-                let peer = (*peer.lock().await).context("SOCKS UDP peer is not known yet")?;
-                let response = uot::encode_socks_udp_packet(&source, &payload)?;
-                udp.send_to(&response, peer)
-                    .await
-                    .with_context(|| format!("send VMess UDP response to {peer}"))?;
+                let Some(peer) = *peer.lock().await else {
+                    return Ok::<(), anyhow::Error>(());
+                };
+                session.record_download(payload.len()).await?;
+                let response = match uot::encode_socks_udp_packet(&source, &payload) {
+                    Ok(response) => response,
+                    Err(_) => {
+                        session.unrecord_download(payload.len());
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                };
+                if udp.send_to(&response, peer).await.is_err() {
+                    session.unrecord_download(payload.len());
+                }
                 Ok(())
             }
             .await;
@@ -1110,6 +1438,71 @@ async fn open_vmess_udp_tunnel(
         }
     });
     Ok(writer)
+}
+
+/// Idle cap for VMess UDP associations (fixed-target, XUDP and
+/// packetaddr alike), aligned with the VLESS UDP association
+/// (60s): these are stream-carried associations like VLESS's,
+/// so the same reaping bound applies. Without it an idle
+/// association pinned its admission/session indefinitely.
+const VMESS_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Last-packet tracker for UDP idle reaping, shared by the
+/// uplink/downlink halves of one association.
+#[derive(Clone)]
+struct UdpActivity(Arc<std::sync::Mutex<tokio::time::Instant>>);
+
+impl UdpActivity {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())))
+    }
+
+    fn touch(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = tokio::time::Instant::now();
+    }
+
+    async fn idle_expired(&self, timeout: Duration) {
+        let tick = (timeout / 4).max(Duration::from_millis(1));
+        loop {
+            tokio::time::sleep(tick).await;
+            let idle_for = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .elapsed();
+            if idle_for >= timeout {
+                tracing::debug!("VMess UDP association idle; closing");
+                return;
+            }
+        }
+    }
+}
+
+/// Send one VMess UDP packet; a single packet's DNS/send
+/// failure drops that packet (logged) instead of killing the
+/// whole association. A routing Block is already Ok(false)
+/// inside `send_routed_counted` and likewise just drops the
+/// packet. Session cancellation still propagates.
+async fn send_vmess_udp_packet(
+    socket: &crate::server_routing::RoutedUdpSocket,
+    session: &CoreSession,
+    target: &ProxyTarget,
+    payload: &[u8],
+) -> Result<()> {
+    if let Err(error) = socket.send_routed_counted(session, target, payload).await {
+        if session.is_cancelled() {
+            return Err(error);
+        }
+        tracing::debug!(
+            ?error,
+            target = %target_name(target),
+            "send VMess UDP payload failed; dropping packet"
+        );
+    }
+    Ok(())
 }
 
 async fn relay_vmess_udp(
@@ -1142,37 +1535,42 @@ async fn relay_vmess_udp(
             .context("bind VMess UDP socket")?,
     );
 
+    let activity = UdpActivity::new();
     let uplink_socket = socket.clone();
     let uplink_session = session.clone();
     let uplink_target = target.clone();
+    let uplink_activity = activity.clone();
     let uplink = async move {
         while let Some(packet) = client_reader.read_packet().await? {
-            uplink_socket
-                .send_routed_counted(&uplink_session, &uplink_target, &packet)
-                .await
-                .context("send VMess UDP payload")?;
+            uplink_activity.touch();
+            send_vmess_udp_packet(&uplink_socket, &uplink_session, &uplink_target, &packet).await?;
+            uplink_activity.touch();
         }
         Ok::<(), anyhow::Error>(())
     };
     let cancellation = session.clone();
+    let downlink_activity = activity.clone();
     let downlink = async move {
         loop {
             let (_source, payload) = socket
-                .recv_from_expected(&target)
+                .recv_from_expected(&target, &session)
                 .await
                 .context("receive VMess UDP payload")?;
+            downlink_activity.touch();
             session.record_download(payload.len()).await?;
-            let written = client_writer.write_packet_plain(&payload).await;
+            let (delivered, written) = client_writer.write_packet_plain_counted(&payload).await;
             if written.is_err() {
-                session.unrecord_download(payload.len());
+                session.unrecord_download(payload.len() - delivered.min(payload.len()));
             }
             written.context("write VMess UDP response packet")?;
+            downlink_activity.touch();
         }
     };
     tokio::select! {
         _ = cancellation.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
         result = uplink => result,
         result = downlink => result,
+        _ = activity.idle_expired(VMESS_UDP_IDLE_TIMEOUT) => Ok(()),
     }
 }
 
@@ -1190,45 +1588,53 @@ where
             .await
             .context("bind VMess XUDP UDP socket")?,
     );
+    let activity = UdpActivity::new();
     let uplink_socket = socket.clone();
     let uplink_session = session.clone();
+    let uplink_activity = activity.clone();
     let uplink = async move {
         let mut current_destination = None;
         while let Some(packet) = client_reader.read_packet().await? {
+            uplink_activity.touch();
             let Some((target, payload)) =
                 vless_xudp::decode_packet_chunk(&packet, &mut current_destination)?
             else {
                 return Ok::<(), anyhow::Error>(());
             };
-            uplink_socket
-                .send_routed_counted(&uplink_session, &target, &payload)
-                .await
-                .context("send VMess XUDP payload")?;
+            send_vmess_udp_packet(&uplink_socket, &uplink_session, &target, &payload).await?;
+            uplink_activity.touch();
         }
         Ok::<(), anyhow::Error>(())
     };
     let cancellation = session.clone();
+    let downlink_activity = activity.clone();
     let downlink = async move {
         loop {
             let (source, payload) = socket
                 .recv()
                 .await
                 .context("receive VMess XUDP UDP response")?;
+            downlink_activity.touch();
             // Encode before charging: an encode failure must
             // not bill an undelivered packet.
             let packet = vless_xudp::encode_response_packet(&source, &payload)?;
             session.record_download(payload.len()).await?;
-            let written = client_writer.write_packet_plain(&packet).await;
+            let (delivered, written) = client_writer.write_packet_plain_counted(&packet).await;
             if written.is_err() {
-                session.unrecord_download(payload.len());
+                let delivered_payload = delivered
+                    .saturating_sub(packet.len() - payload.len())
+                    .min(payload.len());
+                session.unrecord_download(payload.len() - delivered_payload);
             }
             written.context("write VMess XUDP response packet")?;
+            downlink_activity.touch();
         }
     };
     tokio::select! {
         _ = cancellation.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
         result = uplink => result,
         result = downlink => result,
+        _ = activity.idle_expired(VMESS_UDP_IDLE_TIMEOUT) => Ok(()),
     }
 }
 
@@ -1246,39 +1652,96 @@ where
             .await
             .context("bind VMess packetaddr UDP socket")?,
     );
+    let activity = UdpActivity::new();
     let uplink_socket = socket.clone();
     let uplink_session = session.clone();
+    let uplink_activity = activity.clone();
     let uplink = async move {
         while let Some(packet) = client_reader.read_packet().await? {
+            uplink_activity.touch();
             let (target, payload) = decode_vmess_packetaddr_packet(&packet)?;
-            uplink_socket
-                .send_routed_counted(&uplink_session, &target, payload)
-                .await
-                .context("send VMess packetaddr payload")?;
+            send_vmess_udp_packet(&uplink_socket, &uplink_session, &target, payload).await?;
+            uplink_activity.touch();
         }
         Ok::<(), anyhow::Error>(())
     };
     let cancellation = session.clone();
+    let downlink_activity = activity.clone();
     let downlink = async move {
         loop {
             let (source, payload) = socket
                 .recv()
                 .await
                 .context("receive VMess packetaddr UDP response")?;
+            downlink_activity.touch();
             let packet = encode_vmess_packetaddr_packet(&source, &payload)?;
             session.record_download(payload.len()).await?;
-            let written = client_writer.write_packet_plain(&packet).await;
+            let (delivered, written) = client_writer.write_packet_plain_counted(&packet).await;
             if written.is_err() {
-                session.unrecord_download(payload.len());
+                let delivered_payload = delivered
+                    .saturating_sub(packet.len() - payload.len())
+                    .min(payload.len());
+                session.unrecord_download(payload.len() - delivered_payload);
             }
             written.context("write VMess packetaddr response packet")?;
+            downlink_activity.touch();
         }
     };
     tokio::select! {
         _ = cancellation.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
         result = uplink => result,
         result = downlink => result,
+        _ = activity.idle_expired(VMESS_UDP_IDLE_TIMEOUT) => Ok(()),
     }
+}
+
+/// Client handshake after the transport connects: write the
+/// request header and read the response header under one
+/// deadline. `connect_vmess_transport` bounds the dial, but a
+/// server that accepts and then stalls either half otherwise
+/// pins the local client task (and its admission slot) forever.
+async fn vmess_client_handshake<S>(
+    server: &mut S,
+    user: &[u8; 16],
+    command: u8,
+    target: &ProxyTarget,
+    security: SecurityType,
+    options: RequestOptions,
+) -> Result<VmessClientKeys>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    vmess_client_handshake_with_timeout(
+        server,
+        user,
+        command,
+        target,
+        security,
+        options,
+        crate::io_util::HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+async fn vmess_client_handshake_with_timeout<S>(
+    server: &mut S,
+    user: &[u8; 16],
+    command: u8,
+    target: &ProxyTarget,
+    security: SecurityType,
+    options: RequestOptions,
+    timeout: std::time::Duration,
+) -> Result<VmessClientKeys>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        let keys = write_vmess_request(server, user, command, target, security, options).await?;
+        read_vmess_response_header(server, &keys).await?;
+        Ok::<_, anyhow::Error>(keys)
+    })
+    .await
+    .context("VMess client handshake timed out")?
 }
 
 async fn write_vmess_request<W>(
@@ -1368,11 +1831,13 @@ where
     })
 }
 
+/// Parse and authenticate a VMess request header. Returns the
+/// replay claim unclaimed: the caller claims it only after
+/// core authentication succeeds (see `VmessReplayClaim`).
 async fn read_vmess_request<R>(
     reader: &mut R,
     users: &[VmessUser],
-    replay: Option<&VmessReplayFilter>,
-) -> Result<(VmessRequest, String)>
+) -> Result<(VmessRequest, String, VmessReplayClaim)>
 where
     R: AsyncRead + Unpin,
 {
@@ -1382,30 +1847,41 @@ where
         .await
         .context("read VMess auth id")?;
     let now = unix_time();
+    // Scan the whole table without early exit so response timing
+    // does not reveal the matching user's position. cmd_key and
+    // the auth-id KDF key are precomputed per user at server
+    // start; this is one AES block decrypt per candidate user.
+    let mut matched: Option<&VmessUser> = None;
     for user in users {
-        // cmd_key (MD5) and the auth-id KDF key are precomputed
-        // per user at server start; per connection this loop is
-        // one AES block decrypt per candidate user.
         if decode_auth_id_with_key(&user.auth_key, &auth_id)
-            .map(|timestamp| (timestamp - now).abs() <= AUTH_TIMESTAMP_WINDOW_SECS)
+            .map(|timestamp| {
+                timestamp
+                    .checked_sub(now)
+                    .is_some_and(|diff| diff.unsigned_abs() <= AUTH_TIMESTAMP_WINDOW_SECS as u64)
+            })
             .unwrap_or(false)
+            && matched.is_none()
         {
-            if let Some(replay) = replay {
-                replay.check_auth_id(auth_id)?;
-            }
-            let header = open_vmess_aead_header(reader, &user.cmd_key, &auth_id).await?;
-            let request = parse_vmess_header(&header)?;
-            if let Some(replay) = replay {
-                replay.check_session(
-                    user.uuid,
-                    request.request_body_key,
-                    request.request_body_iv,
-                )?;
-            }
-            return Ok((request, user.credential.to_string()));
+            matched = Some(user);
         }
     }
-    bail!("VMess authentication failed")
+    let Some(user) = matched else {
+        bail!("VMess authentication failed");
+    };
+    // Build the replay claim only after the AEAD header fully
+    // decrypts and parses: claiming on AuthID alone let anyone
+    // who captured an AuthID burn it with a garbage header and
+    // deny the legitimate connection as a replay. The claim
+    // itself is taken by the caller after core authentication.
+    let header = open_vmess_aead_header(reader, &user.cmd_key, &auth_id).await?;
+    let request = parse_vmess_header(&header)?;
+    let claim = VmessReplayClaim {
+        user: user.uuid,
+        auth_id,
+        body_key: request.request_body_key,
+        body_iv: request.request_body_iv,
+    };
+    Ok((request, user.credential.to_string(), claim))
 }
 
 async fn open_vmess_aead_header<R>(
@@ -1443,11 +1919,17 @@ where
         "invalid VMess header length payload"
     );
     let header_length = u16::from_be_bytes([length_plain[0], length_plain[1]]) as usize;
-    let mut encrypted_payload = vec![0u8; header_length + AEAD_TAG_LEN];
-    reader
-        .read_exact(&mut encrypted_payload)
-        .await
-        .context("read VMess AEAD header payload")?;
+    // Real headers are <= ~316 bytes (38 + max address +
+    // padding + fnv); cap well above that instead of allocating
+    // a peer-declared 64KiB pre-auth.
+    ensure!(
+        header_length <= 1024,
+        "VMess header length {header_length} exceeds 1024"
+    );
+    let encrypted_payload =
+        crate::io_util::read_exact_incremental(reader, header_length + AEAD_TAG_LEN)
+            .await
+            .context("read VMess AEAD header payload")?;
     let payload_key = kdf16(
         cmd_key,
         VMESS_HEADER_PAYLOAD_KEY_SALT,
@@ -1544,10 +2026,13 @@ where
         options: request.options,
         security: request.security,
     };
-    writer
-        .write_all(&encode_vmess_response_header(&keys)?)
-        .await
-        .context("write VMess response header")
+    tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        writer.write_all(&encode_vmess_response_header(&keys)?),
+    )
+    .await
+    .context("write VMess response header timed out")?
+    .context("write VMess response header")
 }
 
 async fn read_vmess_response_header<R>(reader: &mut R, keys: &VmessClientKeys) -> Result<()>
@@ -1571,9 +2056,11 @@ where
         "invalid VMess response header length"
     );
     let length = u16::from_be_bytes([length_plain[0], length_plain[1]]) as usize;
-    let mut encrypted_payload = vec![0u8; length + AEAD_TAG_LEN];
-    reader
-        .read_exact(&mut encrypted_payload)
+    ensure!(
+        length <= 1024,
+        "VMess response header length {length} exceeds 1024"
+    );
+    let encrypted_payload = crate::io_util::read_exact_incremental(reader, length + AEAD_TAG_LEN)
         .await
         .context("read VMess response header payload")?;
     let payload = decrypt_aes_gcm(&payload_key, &payload_nonce[..12], &encrypted_payload, &[])?;
@@ -1609,6 +2096,9 @@ fn encode_vmess_response_header(keys: &VmessClientKeys) -> Result<Vec<u8>> {
 }
 
 fn write_vmess_address_sync(out: &mut Vec<u8>, target: &ProxyTarget) -> Result<()> {
+    if !is_vmess_packetaddr_target(target) {
+        target.validate()?;
+    }
     match target {
         ProxyTarget::Ip(addr) => {
             out.extend_from_slice(&addr.port().to_be_bytes());
@@ -1637,6 +2127,10 @@ fn write_vmess_address_sync(out: &mut Vec<u8>, target: &ProxyTarget) -> Result<(
 fn read_vmess_address_sync(data: &[u8]) -> Result<(ProxyTarget, usize)> {
     ensure!(data.len() >= 3, "short VMess address");
     let port = u16::from_be_bytes([data[0], data[1]]);
+    // Port 0 is only meaningful for the packetaddr magic domain.
+    if port == 0 && data[2] != ATYP_DOMAIN {
+        bail!("VMess address port must not be 0");
+    }
     match data[2] {
         ATYP_IPV4 => {
             ensure!(data.len() >= 7, "short VMess IPv4 address");
@@ -1661,14 +2155,16 @@ fn read_vmess_address_sync(data: &[u8]) -> Result<(ProxyTarget, usize)> {
             ensure!(data.len() >= 4, "short VMess domain address");
             let length = data[3] as usize;
             ensure!(data.len() >= 4 + length, "short VMess domain address");
-            Ok((
-                ProxyTarget::Domain(
-                    String::from_utf8(data[4..4 + length].to_vec())
-                        .context("decode VMess domain")?,
-                    port,
-                ),
-                4 + length,
-            ))
+            let host =
+                String::from_utf8(data[4..4 + length].to_vec()).context("decode VMess domain")?;
+            let target = ProxyTarget::Domain(host, port);
+            // packetaddr magic carries port 0 by design.
+            if is_vmess_packetaddr_target(&target) {
+                target.validate_host()?;
+            } else {
+                target.validate()?;
+            }
+            Ok((target.canonicalized(), 4 + length))
         }
         other => bail!("unsupported VMess address type {other:#x}"),
     }
@@ -1753,6 +2249,9 @@ fn vmess_users(user_id: &str, users: &[String]) -> Result<Arc<[VmessUser]>> {
         }
         let uuid = parse_uuid(credential)?;
         if table.iter().any(|user| user.uuid == uuid) {
+            tracing::warn!(
+                "VMess user table lists the same UUID more than once; first credential wins for billing attribution"
+            );
             continue;
         }
         let cmd_key = vmess_cmd_key(&uuid);
@@ -1944,10 +2443,10 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 }
 
 fn unix_time() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time before UNIX_EPOCH")
-        .as_secs() as i64
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs() as i64,
+        Err(error) => -(error.duration().as_secs() as i64),
+    }
 }
 
 fn vmess_request_options(command: u8, security: SecurityType) -> RequestOptions {

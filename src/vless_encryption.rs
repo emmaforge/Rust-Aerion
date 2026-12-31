@@ -64,13 +64,26 @@ const HASH32_LEN: usize = 32;
 const AEAD_TAG_LEN: usize = 16;
 const LENGTH_SEALED_LEN: usize = 2 + AEAD_TAG_LEN;
 const CLIENT_PFS_LEN: usize = MLKEM_EK_LEN + X25519_LEN;
+/// Sealed client PFS segment: exactly the PFS plaintext plus
+/// one AEAD tag (1216 + 16 = 1232). audit31 M31-X1 root fix:
+/// the server accept path checks equality, not a lower bound,
+/// so an over-long sealed segment cannot be padded out to
+/// fill pre-auth accounting thresholds (the 0-RTT ticket
+/// length, 32, is handled before this check).
+const CLIENT_PFS_SEALED_LEN: usize = CLIENT_PFS_LEN + AEAD_TAG_LEN;
 const SERVER_PFS_LEN: usize = MLKEM_CT_LEN + X25519_LEN;
 const MAX_RECORD_PLAINTEXT: usize = 8192;
 const MAX_RECORD_CIPHERTEXT: usize = 16640;
 const MAX_KEYS: usize = 8;
 const MAX_PADDING_SEGMENTS: usize = 33;
-const MAX_SESSIONS: usize = 4096;
-const MAX_RESUMPTIONS_PER_SESSION: usize = 1024;
+// Resumption table bounds: sessions are stored pre-user-auth
+// (anyone with the server public key can fill them), so the
+// worst case must stay small on a 1 GiB node. 1024 sessions x
+// 64 replay keys x 32 B = 2 MiB of key material; the old
+// 4096 x 1024 allowed >128 MiB. A full table only costs the
+// new client its 0-RTT ticket (full-handshake fallback).
+const MAX_SESSIONS: usize = 1024;
+const MAX_RESUMPTIONS_PER_SESSION: usize = 64;
 /// Client-side handshake bound (protects the local dialer).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Server-side handshake bound, aligned with every other server
@@ -115,6 +128,9 @@ struct PaddingSegment {
 struct PaddingConfig {
     lens: Vec<PaddingSegment>,
     gaps: Vec<PaddingSegment>,
+    /// Sum of per-segment maximum gaps (ms), for handshake
+    /// timeout sizing.
+    total_max_gap_ms: i64,
 }
 
 impl PaddingConfig {
@@ -181,7 +197,18 @@ impl PaddingConfig {
             total_max_gap <= 60_000,
             "total VLESS encryption padding gap too large"
         );
+        config.total_max_gap_ms = total_max_gap;
         Ok(config)
+    }
+
+    /// Handshake timeout covering this side's padding gaps plus
+    /// a peer configured the same way (the usual panel setup
+    /// mirrors padding on both ends). Without this, a config
+    /// with total gaps over the base timeout parsed fine but
+    /// every handshake timed out.
+    fn handshake_timeout(&self, base: Duration) -> Duration {
+        let gap = Duration::from_millis(self.total_max_gap_ms.max(0) as u64);
+        base + gap * 2
     }
 
     /// Mirrors Xray `CreatPadding`, including its probability draw
@@ -877,6 +904,13 @@ struct CachedSession {
     expires: Instant,
 }
 
+impl Drop for CachedSession {
+    fn drop(&mut self) {
+        self.pfs_key.fill(0);
+        std::hint::black_box(&self.pfs_key);
+    }
+}
+
 impl<S> std::fmt::Debug for VlessEncryptionStream<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VlessEncryptionStream")
@@ -1356,6 +1390,13 @@ struct ServerSession {
     expires: Instant,
 }
 
+impl Drop for ServerSession {
+    fn drop(&mut self) {
+        self.pfs_key.fill(0);
+        std::hint::black_box(&self.pfs_key);
+    }
+}
+
 /// Server side of VLESS Encryption, parsed from a `decryption` string.
 /// Holds 0-RTT session tickets; share one instance across connections.
 pub struct VlessEncryptionServer {
@@ -1441,7 +1482,7 @@ impl VlessEncryptionServer {
         let now = Instant::now();
         // Only scan for expired entries when the table is full:
         // the retain was O(table) on every handshake, so a filled
-        // table made each new handshake pay a 4096-entry scan.
+        // table made each new handshake pay a full-table scan.
         // Expired entries below the cap are reaped on resumption
         // lookup or when the table next fills.
         if sessions.len() >= MAX_SESSIONS {
@@ -1484,9 +1525,16 @@ impl VlessEncryptionServer {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        tokio::time::timeout(SERVER_HANDSHAKE_TIMEOUT, self.accept_inner(stream, vision))
+        let timeout = self.padding.handshake_timeout(SERVER_HANDSHAKE_TIMEOUT);
+        tokio::time::timeout(timeout, self.accept_inner(stream, vision))
             .await
-            .map_err(|_| anyhow::anyhow!("VLESS encryption handshake timed out"))?
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "VLESS encryption handshake timed out after {timeout:?} \
+                     (padding gaps up to {}ms are included)",
+                    self.padding.total_max_gap_ms
+                )
+            })?
     }
 
     async fn accept_inner<S>(
@@ -1555,8 +1603,8 @@ impl VlessEncryptionServer {
                 .await;
         }
         ensure!(
-            length >= CLIENT_PFS_LEN + AEAD_TAG_LEN,
-            "VLESS encryption client PFS material too short"
+            length == CLIENT_PFS_SEALED_LEN,
+            "invalid VLESS encryption client PFS material length {length}"
         );
         let mut encrypted_pfs = vec![0u8; length];
         stream
@@ -1565,8 +1613,9 @@ impl VlessEncryptionServer {
             .context("read VLESS encryption client PFS material")?;
         let client_pfs = nfs_aead.open(&encrypted_pfs, &[])?;
         ensure!(
-            client_pfs.len() >= CLIENT_PFS_LEN,
-            "VLESS encryption client PFS material too short"
+            client_pfs.len() == CLIENT_PFS_LEN,
+            "invalid VLESS encryption client PFS material length {}",
+            client_pfs.len()
         );
         let client_ek = mlkem_encapsulation_key(&client_pfs[..MLKEM_EK_LEN])?;
         let (mlkem_shared, mlkem_ciphertext) = mlkem_encapsulate(&client_ek)?;
@@ -1884,7 +1933,8 @@ impl VlessEncryptionClient {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, self.connect_inner(stream, vision))
+        let timeout = self.padding.handshake_timeout(HANDSHAKE_TIMEOUT);
+        tokio::time::timeout(timeout, self.connect_inner(stream, vision))
             .await
             .map_err(|_| anyhow::anyhow!("VLESS encryption handshake timed out"))?
     }
@@ -2018,7 +2068,7 @@ impl VlessEncryptionClient {
         );
         client_hello.extend_from_slice(&iv);
         client_hello.extend_from_slice(&relays);
-        client_hello.extend_from_slice(&seal_length(&mut nfs_aead, CLIENT_PFS_LEN + AEAD_TAG_LEN));
+        client_hello.extend_from_slice(&seal_length(&mut nfs_aead, CLIENT_PFS_SEALED_LEN));
         client_hello.extend_from_slice(&nfs_aead.seal(&client_pfs, &[]));
         client_hello.extend_from_slice(&seal_length(&mut nfs_aead, padding_total - 18));
         let padding_plain = vec![0u8; padding_total - 18 - AEAD_TAG_LEN];

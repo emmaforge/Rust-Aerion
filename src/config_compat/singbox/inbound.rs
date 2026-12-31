@@ -105,6 +105,20 @@ impl SingBoxInbound {
     }
 }
 
+/// Reject unknown fields inside `users[]` entries (the user
+/// structs capture them in `extra`; previously serde silently
+/// dropped e.g. a misspelled per-user limit).
+fn ensure_user_fields<'a>(
+    protocol: &str,
+    name: &str,
+    extras: impl IntoIterator<Item = &'a Map<String, Value>>,
+) -> Result<()> {
+    for extra in extras {
+        ensure_no_extra_fields(&format!("sing-box {protocol} inbound {name} user"), extra)?;
+    }
+    Ok(())
+}
+
 impl SingBoxNaiveInbound {
     pub fn to_server_config(
         &self,
@@ -117,8 +131,13 @@ impl SingBoxNaiveInbound {
             self.tls.enabled,
             "sing-box Naive inbound {name} disables TLS; Naive requires HTTPS/TLS"
         );
-        ensure_disabled_utls(name, &self.tls)?;
-        ensure_disabled_reality(name, &self.tls)?;
+        // Same unsupported-field rejection as every other TLS
+        // inbound: mTLS (client_authentication), TLS version /
+        // cipher policy, ACME, pinning etc. must error instead
+        // of being silently dropped.
+        self.tls
+            .ensure_supported_server_options("Naive", name, false)?;
+        ensure_user_fields("Naive", name, self.users.iter().map(|user| &user.extra))?;
         let (tcp, quic) = naive_inbound_network(name, self.network.as_deref())?;
         ensure_naive_inbound_alpn(name, self.tls.alpn.as_ref(), tcp, quic)?;
         ensure!(
@@ -126,9 +145,14 @@ impl SingBoxNaiveInbound {
             "sing-box Naive inbound {name} sets ECH; Aerion Naive server does not expose ECH"
         );
         let (username, password, users) = self.credentials();
+        ensure!(
+            !username.is_empty() && !password.is_empty(),
+            "sing-box Naive inbound {name} is missing username/password"
+        );
         let (cert_path, key_path, certificates, key) =
             singbox_tls_server_identity(&self.tls, "Naive", name)?;
         Ok(NaiveServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -153,20 +177,65 @@ impl SingBoxNaiveInbound {
     }
 
     fn credentials(&self) -> (String, String, Vec<String>) {
-        if let Some(primary) = self.users.first() {
+        // Top-level username/password and users[] are merged,
+        // not silently prioritised: a panel that emits both
+        // expects both to authenticate.
+        // audit18 L10: empty username/password entries never
+        // become credentials (":x" / "user:").
+        // audit19 L09: whitespace-only credentials are empty,
+        // and a username containing ':' would mis-split the
+        // downstream user:pass form.
+        let usable = |username: &str, password: &str| {
+            !username.trim().is_empty() && !password.trim().is_empty() && !username.contains(':')
+        };
+        let mut all: Vec<(String, String)> = self
+            .users
+            .iter()
+            .filter(|user| usable(&user.username, &user.password))
+            .map(|user| (user.username.clone(), user.password.clone()))
+            .collect();
+        if self.users.len() != all.len() {
+            tracing::warn!(
+                "sing-box Naive inbound has users with empty/whitespace username/password or ':' in username; ignoring them"
+            );
+        }
+        let top_pair = match (&self.username, &self.password) {
+            (Some(username), Some(password)) if usable(username, password) => {
+                Some((username.clone(), password.clone()))
+            }
+            _ => None,
+        };
+        if (self.username.is_some() != self.password.is_some()
+            || (self.username.is_some() && top_pair.is_none()))
+            && !all.is_empty()
+        {
+            // audit17 L17: half a top-level credential pair
+            // beside users[] was silently dropped.
+            tracing::warn!(
+                "sing-box Naive inbound sets only one of username/password beside users; ignoring the half pair"
+            );
+        }
+        if let Some(pair) = top_pair
+            && !all.contains(&pair)
+        {
+            all.push(pair);
+        }
+        if let Some((username, password)) = all.first() {
             return (
-                primary.username.clone(),
-                primary.password.clone(),
-                self.users
-                    .iter()
+                username.clone(),
+                password.clone(),
+                all.iter()
                     .skip(1)
-                    .map(|user| format!("{}:{}", user.username, user.password))
+                    .map(|(username, password)| format!("{username}:{password}"))
                     .collect(),
             );
         }
         (
             self.username.clone().unwrap_or_default(),
-            self.password.clone().unwrap_or_default(),
+            crate::config_compat::common::warn_if_empty_credential(
+                "password",
+                self.password.clone().unwrap_or_default(),
+            ),
             Vec::new(),
         )
     }
@@ -180,6 +249,13 @@ impl SingBoxVlessInbound {
         listen_port: Option<u16>,
     ) -> Result<VlessServerConfig> {
         ensure_no_extra_fields(&format!("sing-box VLESS inbound {name}"), &self.extra)?;
+        ensure_user_fields("VLESS", name, self.users.iter().map(|user| &user.extra))?;
+        for user in &self.users {
+            ensure!(
+                !user.uuid.trim().is_empty(),
+                "sing-box VLESS inbound {name} has a user with empty uuid"
+            );
+        }
         let multiplex = match &self.multiplex {
             Some(m) => m.to_server_options("sing-box VLESS inbound", name)?,
             None => Default::default(),
@@ -189,6 +265,7 @@ impl SingBoxVlessInbound {
             name,
             self.network.as_deref(),
             self.transport.as_ref(),
+            false,
         )?;
         let tls = self.tls.as_ref();
         let tls_enabled = tls.map(|tls| tls.enabled).unwrap_or(false);
@@ -210,8 +287,7 @@ impl SingBoxVlessInbound {
                 tls.and_then(|tls| tls.alpn.as_ref()),
             )?;
         } else if let Some(tls) = tls {
-            ensure_disabled_utls(name, tls)?;
-            ensure_disabled_reality(name, tls)?;
+            tls.ensure_supported_server_options("VLESS", name, true)?;
             ensure_no_alpn("sing-box", name, tls.alpn.as_ref())?;
         }
         let primary = self
@@ -272,6 +348,7 @@ impl SingBoxVlessInbound {
             None
         };
         Ok(VlessServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -303,12 +380,26 @@ impl SingBoxAnyTlsInbound {
         listen_port: Option<u16>,
     ) -> Result<ServerConfig> {
         ensure_no_extra_fields(&format!("sing-box AnyTLS inbound {name}"), &self.extra)?;
+        if !network_allows_udp("sing-box AnyTLS inbound", name, self.network.as_deref())? {
+            tracing::warn!(
+                inbound = name,
+                "sing-box AnyTLS inbound sets network tcp; Aerion AnyTLS server has no UDP toggle, UDP-over-TCP stays available"
+            );
+        }
         ensure!(
             self.tls.enabled,
             "sing-box AnyTLS inbound {name} disables TLS; AnyTLS requires TLS"
         );
         self.tls
             .ensure_supported_server_options("AnyTLS", name, false)?;
+        ensure_anytls_alpn("sing-box", name, self.tls.alpn.as_ref())?;
+        ensure_user_fields("AnyTLS", name, self.users.iter().map(|user| &user.extra))?;
+        for user in &self.users {
+            ensure!(
+                !user.password.is_empty(),
+                "sing-box AnyTLS inbound {name} has a user with empty password"
+            );
+        }
         let primary = self
             .users
             .first()
@@ -323,6 +414,7 @@ impl SingBoxAnyTlsInbound {
             .transpose()?
             .flatten();
         Ok(ServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -347,6 +439,10 @@ impl SingBoxAnyTlsInbound {
             },
             heartbeat_interval_secs: 30,
             ech,
+            multiplex: match &self.multiplex {
+                Some(multiplex) => multiplex.to_anytls_server_options("sing-box", name)?,
+                None => Default::default(),
+            },
         })
     }
 }
@@ -359,6 +455,19 @@ impl SingBoxMieruInbound {
         listen_port: Option<u16>,
     ) -> Result<MieruServerConfig> {
         ensure_no_extra_fields(&format!("sing-box Mieru inbound {name}"), &self.extra)?;
+        if !mieru_network_udp(name, self.network.as_deref(), &self.transport)? {
+            tracing::warn!(
+                inbound = name,
+                "sing-box Mieru inbound sets network tcp; Aerion Mieru server has no UDP toggle"
+            );
+        }
+        ensure_user_fields("Mieru", name, self.users.iter().map(|user| &user.extra))?;
+        for user in &self.users {
+            ensure!(
+                !user.password.is_empty(),
+                "sing-box Mieru inbound {name} has a user with empty password"
+            );
+        }
         let primary = self
             .users
             .first()
@@ -378,6 +487,7 @@ impl SingBoxMieruInbound {
             })
             .collect();
         Ok(MieruServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -436,21 +546,28 @@ impl SingBoxHysteria2Inbound {
             !self.brutal_debug,
             "sing-box Hysteria2 inbound {name} enables brutal_debug; Aerion Hysteria2 server does not expose brutal debug"
         );
-        let password = self
+        ensure_user_fields("Hysteria2", name, self.users.iter().map(|user| &user.extra))?;
+        // Merge top-level password with users[] instead of
+        // silently dropping one source.
+        let mut all_passwords: Vec<String> = self
             .users
-            .first()
+            .iter()
             .map(|user| user.password.clone())
-            .or_else(|| self.password.clone())
+            .collect();
+        if let Some(password) = &self.password
+            && !all_passwords.contains(password)
+        {
+            all_passwords.push(password.clone());
+        }
+        ensure!(
+            all_passwords.iter().all(|password| !password.is_empty()),
+            "sing-box Hysteria2 inbound {name} has a user with empty password"
+        );
+        let mut all_passwords = all_passwords.into_iter();
+        let password = all_passwords
+            .next()
             .with_context(|| format!("sing-box Hysteria2 inbound {name} is missing password"))?;
-        let users = if self.users.is_empty() {
-            Vec::new()
-        } else {
-            self.users
-                .iter()
-                .skip(1)
-                .map(|user| user.password.clone())
-                .collect()
-        };
+        let users: Vec<String> = all_passwords.collect();
         let obfs = match &self.obfs {
             Some(obfs) => {
                 ensure_no_extra_fields(
@@ -469,6 +586,7 @@ impl SingBoxHysteria2Inbound {
         let (cert_path, key_path, certificates, key) =
             singbox_tls_server_identity(&self.tls, "Hysteria2", name)?;
         Ok(Hysteria2ServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -484,16 +602,26 @@ impl SingBoxHysteria2Inbound {
             obfs: obfs.0,
             obfs_password: obfs.1,
             upload_bandwidth: self.up_mbps,
-            udp: network_allows_udp(self.network.as_deref()),
-            cc_rx: self
-                .down_mbps
-                .or(self.down)
-                .map(|mbps| mbps.saturating_mul(125_000).to_string())
-                .unwrap_or_else(|| "0".to_string()),
+            udp: network_udp_native("sing-box", name, self.network.as_deref())?,
+            cc_rx: {
+                // audit17 L17 + audit18 L09: conflicting
+                // double-write bails; 0 is the placeholder.
+                if let (Some(a), Some(b)) = (self.down_mbps, self.down) {
+                    ensure!(
+                        a == 0 || b == 0 || a == b,
+                        "sing-box Hysteria2 inbound {name} down_mbps and down conflict"
+                    );
+                }
+                self.down_mbps
+                    .filter(|mbps| *mbps > 0)
+                    .or_else(|| self.down.filter(|mbps| *mbps > 0))
+            }
+            .map(|mbps| mbps.saturating_mul(125_000).to_string())
+            .unwrap_or_else(|| "0".to_string()),
             congestion_control: "bbr".to_string(),
             auth_timeout: crate::hysteria2::DEFAULT_AUTH_TIMEOUT,
             masquerade,
-            alpn_protocols: Vec::new(),
+            alpn_protocols: alpn_values(self.tls.alpn.as_ref()),
             ech: self
                 .tls
                 .ech
@@ -526,11 +654,19 @@ impl SingBoxTuicInbound {
             "sing-box TUIC inbound {name} enables zero_rtt_handshake; Aerion TUIC server does not expose 0-RTT handshakes"
         );
         if let Some(mode) = self.udp_relay_mode.as_deref().map(str::trim) {
+            // The server config has no relay-mode knob; `quic`
+            // was validated then silently run as native. Reject
+            // it explicitly instead.
             ensure!(
-                mode.is_empty()
-                    || mode.eq_ignore_ascii_case("native")
-                    || mode.eq_ignore_ascii_case("quic"),
-                "sing-box TUIC inbound {name} sets udp_relay_mode {mode}; Aerion supports native and quic TUIC UDP relay commands"
+                mode.is_empty() || mode.eq_ignore_ascii_case("native"),
+                "sing-box TUIC inbound {name} sets udp_relay_mode {mode}; Aerion TUIC server implements native UDP relay only"
+            );
+        }
+        ensure_user_fields("TUIC", name, self.users.iter().map(|user| &user.extra))?;
+        for user in &self.users {
+            ensure!(
+                !user.uuid.trim().is_empty() && !user.password.is_empty(),
+                "sing-box TUIC inbound {name} has a user with empty uuid/password"
             );
         }
         let primary = self
@@ -540,6 +676,7 @@ impl SingBoxTuicInbound {
         let (cert_path, key_path, certificates, key) =
             singbox_tls_server_identity(&self.tls, "TUIC", name)?;
         Ok(TuicServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -558,7 +695,7 @@ impl SingBoxTuicInbound {
             key_path,
             certificates,
             key,
-            udp: network_allows_udp(self.network.as_deref()),
+            udp: network_udp_native("sing-box", name, self.network.as_deref())?,
             congestion_control: self
                 .congestion_control
                 .clone()
@@ -589,6 +726,21 @@ impl SingBoxShadowsocksInbound {
         listen_port: Option<u16>,
     ) -> Result<ShadowsocksServerConfig> {
         ensure_no_extra_fields(&format!("sing-box Shadowsocks inbound {name}"), &self.extra)?;
+        ensure_user_fields(
+            "Shadowsocks",
+            name,
+            self.users.iter().map(|user| &user.extra),
+        )?;
+        ensure!(
+            !self.method.trim().is_empty() && !self.password.is_empty(),
+            "sing-box Shadowsocks inbound {name} is missing method/password"
+        );
+        for user in &self.users {
+            ensure!(
+                !user.password.is_empty(),
+                "sing-box Shadowsocks inbound {name} has a user with empty password"
+            );
+        }
         ensure!(
             !self.managed,
             "sing-box Shadowsocks inbound {name} enables managed users; Aerion does not implement the SSM API"
@@ -604,6 +756,7 @@ impl SingBoxShadowsocksInbound {
             self.network.as_deref(),
         )?;
         Ok(ShadowsocksServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -632,6 +785,13 @@ impl SingBoxTrojanInbound {
         listen_port: Option<u16>,
     ) -> Result<TrojanServerConfig> {
         ensure_no_extra_fields(&format!("sing-box Trojan inbound {name}"), &self.extra)?;
+        ensure_user_fields("Trojan", name, self.users.iter().map(|user| &user.extra))?;
+        for user in &self.users {
+            ensure!(
+                !user.password.is_empty(),
+                "sing-box Trojan inbound {name} has a user with empty password"
+            );
+        }
         let multiplex = match &self.multiplex {
             Some(m) => m.to_server_options("sing-box Trojan inbound", name)?,
             None => Default::default(),
@@ -652,6 +812,7 @@ impl SingBoxTrojanInbound {
             name,
             self.network.as_deref(),
             self.transport.as_ref(),
+            false,
         )?;
         ensure_vless_alpn("sing-box", name, &transport, self.tls.alpn.as_ref())?;
         let reality = singbox_reality_server_config("Trojan", name, &self.tls, &transport)?;
@@ -659,6 +820,15 @@ impl SingBoxTrojanInbound {
             .users
             .first()
             .with_context(|| format!("sing-box Trojan inbound {name} is missing users"))?;
+        ensure!(
+            reality.is_some()
+                || self
+                    .tls
+                    .server_name
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty()),
+            "sing-box Trojan inbound {name} sets tls.server_name without REALITY"
+        );
         let (cert_path, key_path, certificates, key, ech) = if reality.is_some() {
             ensure!(
                 !json_value_non_empty_option(self.tls.ech.as_ref()),
@@ -685,6 +855,7 @@ impl SingBoxTrojanInbound {
             (cert_path, key_path, certificates, key, ech)
         };
         Ok(TrojanServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -719,6 +890,7 @@ impl SingBoxVmessInbound {
         listen_port: Option<u16>,
     ) -> Result<VmessServerConfig> {
         ensure_no_extra_fields(&format!("sing-box VMess inbound {name}"), &self.extra)?;
+        ensure_user_fields("VMess", name, self.users.iter().map(|user| &user.extra))?;
         let multiplex = match &self.multiplex {
             Some(m) => m.to_server_options("sing-box VMess inbound", name)?,
             None => Default::default(),
@@ -728,6 +900,7 @@ impl SingBoxVmessInbound {
             name,
             self.network.as_deref(),
             self.transport.as_ref(),
+            false,
         )?;
         let primary = self
             .users
@@ -773,6 +946,7 @@ impl SingBoxVmessInbound {
                 .transpose()?
                 .flatten();
             Ok(VmessServerConfig {
+                allow_private_destinations: false,
                 listen: SocketAddr::new(
                     parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                     listen_port.with_context(|| {
@@ -794,8 +968,13 @@ impl SingBoxVmessInbound {
             if let Some(tls) = &self.tls {
                 tls.ensure_supported_server_options("VMess", name, true)?;
                 ensure_no_alpn("sing-box", name, tls.alpn.as_ref())?;
+                ensure!(
+                    !json_value_non_empty_option(tls.ech.as_ref()),
+                    "sing-box VMess inbound {name} sets tls.ech while TLS is disabled"
+                );
             }
             Ok(VmessServerConfig {
+                allow_private_destinations: false,
                 listen: SocketAddr::new(
                     parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                     listen_port.with_context(|| {
@@ -823,10 +1002,19 @@ impl SingBoxVmessInbound {
 fn proxy_user_credentials(
     format: &str,
     name: &str,
-    users: &[SingBoxProxyUser],
+    users: Option<&Vec<SingBoxProxyUser>>,
 ) -> Result<(Vec<(String, String)>, bool)> {
+    // audit23 M5: explicit users: [] is not absent users (J1).
+    if let Some(users) = users {
+        ensure!(
+            !users.is_empty(),
+            "{format} inbound {name} sets explicit empty users placeholder container; remove users or list a user"
+        );
+    }
+    let users: &[SingBoxProxyUser] = users.map(Vec::as_slice).unwrap_or(&[]);
     let mut pairs = Vec::with_capacity(users.len());
     for user in users {
+        ensure_no_extra_fields(&format!("{format} inbound {name} user"), &user.extra)?;
         ensure!(
             !user.username.is_empty() && !user.password.is_empty(),
             "{format} inbound {name} user {:?} must have non-empty username and password",
@@ -848,8 +1036,16 @@ impl SingBoxSocksInbound {
         ensure_no_extra_fields(&format!("sing-box SOCKS inbound {name}"), &self.extra)?;
         ensure_supported_network("sing-box SOCKS", name, self.network.as_deref())?;
         let (user_pairs, allow_no_auth) =
-            proxy_user_credentials("sing-box SOCKS", name, &self.users)?;
+            proxy_user_credentials("sing-box SOCKS", name, self.users.as_ref())?;
+        if allow_no_auth {
+            tracing::warn!(
+                inbound = name,
+                listen = listen.unwrap_or("0.0.0.0"),
+                "sing-box SOCKS inbound has no users; it will accept unauthenticated proxy requests"
+            );
+        }
         Ok(crate::proxy_inbound::SocksServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -859,12 +1055,8 @@ impl SingBoxSocksInbound {
             password: String::new(),
             users: Vec::new(),
             user_pairs,
-            tcp: !self
-                .network
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|value| value.eq_ignore_ascii_case("udp")),
-            udp: network_allows_udp(self.network.as_deref()),
+            tcp: tcp_udp_network("sing-box SOCKS inbound", name, self.network.as_deref())?.0,
+            udp: tcp_udp_network("sing-box SOCKS inbound", name, self.network.as_deref())?.1,
             allow_no_auth,
         })
     }
@@ -892,16 +1084,33 @@ impl SingBoxHttpInbound {
             self.network
         );
         let (user_pairs, allow_no_auth) =
-            proxy_user_credentials("sing-box HTTP", name, &self.users)?;
+            proxy_user_credentials("sing-box HTTP", name, self.users.as_ref())?;
+        if allow_no_auth {
+            tracing::warn!(
+                inbound = name,
+                listen = listen.unwrap_or("0.0.0.0"),
+                "sing-box HTTP inbound has no users; it will accept unauthenticated proxy requests"
+            );
+        }
         let tls_enabled = self.tls.as_ref().is_some_and(|tls| tls.enabled);
         let (cert_path, key_path, certificates, key) = if tls_enabled {
             let tls = self.tls.as_ref().expect("tls checked");
             tls.ensure_supported_server_options("HTTP", name, false)?;
+            ensure_http_alpn("sing-box", name, tls.alpn.as_ref())?;
             singbox_tls_server_identity(tls, "HTTP", name)?
         } else {
+            if let Some(tls) = &self.tls {
+                tls.ensure_supported_server_options("HTTP", name, true)?;
+                ensure_no_alpn("sing-box", name, tls.alpn.as_ref())?;
+                ensure!(
+                    !json_value_non_empty_option(tls.ech.as_ref()),
+                    "sing-box HTTP inbound {name} sets tls.ech while TLS is disabled"
+                );
+            }
             (PathBuf::new(), PathBuf::new(), Vec::new(), None)
         };
         Ok(crate::proxy_inbound::HttpServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -935,6 +1144,7 @@ impl SingBoxHysteriaInbound {
         );
         self.tls
             .ensure_supported_server_options("Hysteria", name, false)?;
+        ensure_hysteria1_alpn("sing-box", name, self.tls.alpn.as_ref())?;
         ensure_supported_network("sing-box Hysteria", name, self.network.as_deref())?;
         ensure!(
             self.recv_window_conn.is_none()
@@ -943,11 +1153,32 @@ impl SingBoxHysteriaInbound {
                 && !self.disable_mtu_discovery,
             "sing-box Hysteria inbound {name} sets recv_window/max_conn_client/disable_mtu_discovery; Aerion Hysteria v1 does not implement those knobs"
         );
+        ensure_user_fields("Hysteria", name, self.users.iter().map(|user| &user.extra))?;
         let mut credentials = Vec::with_capacity(self.users.len());
         for user in &self.users {
+            // audit17 L17 + audit18 L09: auth_str + auth both
+            // set must agree; null/empty auth is a placeholder.
+            let auth_present = user
+                .auth
+                .as_ref()
+                .is_some_and(|a| !a.is_null() && a.as_str().is_none_or(|v| !v.is_empty()));
+            if !user.auth_str.is_empty() && auth_present {
+                let encoded = user.auth.as_ref().and_then(|a| a.as_str()).unwrap_or("");
+                use base64::Engine as _;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                ensure!(
+                    decoded.as_deref() == Some(user.auth_str.as_str()),
+                    "sing-box Hysteria inbound {name} user {:?} auth_str and auth conflict",
+                    user.name
+                );
+            }
             let credential = if !user.auth_str.is_empty() {
                 user.auth_str.clone()
-            } else if let Some(auth) = &user.auth {
+            } else if auth_present {
+                let auth = user.auth.as_ref().expect("auth present");
                 // sing-box: base64-encoded auth bytes when auth_str
                 // is absent; the decoded bytes are the credential.
                 let encoded = auth.as_str().with_context(|| {
@@ -982,6 +1213,7 @@ impl SingBoxHysteriaInbound {
         let (cert_path, key_path, certificates, key) =
             singbox_tls_server_identity(&self.tls, "Hysteria", name)?;
         Ok(crate::hysteria::HysteriaServerConfig {
+            allow_private_destinations: false,
             listen: SocketAddr::new(
                 parse_listen_ip("sing-box", listen.unwrap_or("0.0.0.0"))?,
                 listen_port.with_context(|| {
@@ -997,7 +1229,7 @@ impl SingBoxHysteriaInbound {
             obfs_password: self.obfs.clone(),
             upload_bandwidth: self.up_mbps,
             download_bandwidth: self.down_mbps,
-            udp: network_allows_udp(self.network.as_deref()),
+            udp: network_udp_native("sing-box", name, self.network.as_deref())?,
             auth_timeout: crate::hysteria::DEFAULT_AUTH_TIMEOUT,
         })
     }

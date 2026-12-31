@@ -149,3 +149,18 @@ fn xhttp_extra_ignores_unknown_and_rejects_misplaced_fields() {
             .any(|(k, v)| k == "X-Custom" && v == "abc")
     );
 }
+
+#[tokio::test]
+async fn into_tcp_stream_unwraps_nested_plain_tcp_and_rejects_wrapped() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let (client, _accepted) = tokio::try_join!(
+        tokio::net::TcpStream::connect(listener.local_addr()?),
+        listener.accept()
+    )?;
+    // The plain transport path boxes an already-boxed stream.
+    let nested: BoxedTransportStream = Box::new(Box::new(client) as BoxedTransportStream);
+    assert!(into_tcp_stream(nested).is_ok());
+    let wrapped: BoxedTransportStream = Box::new(tokio::io::duplex(64).0);
+    assert!(into_tcp_stream(wrapped).is_err());
+    Ok(())
+}

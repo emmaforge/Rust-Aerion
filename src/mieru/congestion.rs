@@ -25,7 +25,7 @@ impl Cubic {
         // underlay. CUBIC's faster recovery must not enlarge startup bursts.
         let limit = limit.min(MAX_WINDOW) as f64;
         Self {
-            window: 32.0,
+            window: 32.0f64.min(limit.max(MIN_WINDOW)),
             limit,
             threshold: limit.min(INITIAL_THRESHOLD),
             last_max: 0.0,
@@ -36,15 +36,16 @@ impl Cubic {
     }
 
     pub(super) fn window(&self) -> usize {
-        self.window.floor() as usize
+        // Never advertise above the configured limit.
+        self.window.min(self.limit.max(MIN_WINDOW)).floor() as usize
     }
 
     pub(super) fn sent(&mut self, now: Instant, in_flight: usize, rtt: Duration) {
-        if in_flight == 0 {
-            if let (Some(last), Some((start, _, _))) = (self.last_sent, &mut self.epoch) {
-                let idle = now.duration_since(last).saturating_sub(rtt);
-                *start += idle;
-            }
+        if in_flight == 0
+            && let (Some(last), Some((start, _, _))) = (self.last_sent, &mut self.epoch)
+        {
+            let idle = now.saturating_duration_since(last).saturating_sub(rtt);
+            *start += idle;
         }
         self.last_sent = Some(now);
     }
@@ -71,7 +72,7 @@ impl Cubic {
                 (now, self.window, 0.0)
             }
         });
-        let time = now.duration_since(start).as_secs_f64() + rtt.as_secs_f64();
+        let time = now.saturating_duration_since(start).as_secs_f64() + rtt.as_secs_f64();
         let target = (origin + C * (time - k).powi(3))
             .max(self.window)
             .min(self.window * 1.5)

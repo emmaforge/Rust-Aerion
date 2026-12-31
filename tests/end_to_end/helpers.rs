@@ -59,7 +59,7 @@ pub(crate) fn socks_udp_packet(target: SocketAddr, payload: &[u8]) -> Result<Vec
 pub(crate) fn socks_udp_payload(packet: &[u8]) -> Result<&[u8]> {
     anyhow::ensure!(packet.len() >= 10, "SOCKS UDP response is too short");
     anyhow::ensure!(
-        &packet[..4] == [0, 0, 0, 0x01],
+        packet[..4] == [0, 0, 0, 0x01],
         "unexpected SOCKS UDP header"
     );
     Ok(&packet[10..])

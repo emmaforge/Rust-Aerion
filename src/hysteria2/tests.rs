@@ -20,6 +20,7 @@ async fn dropping_last_client_closes_quic_and_background_tasks() -> Result<()> {
     let server = tokio::spawn(run_hysteria2_server_socket_with_core(
         socket,
         Hysteria2ServerConfig {
+            allow_private_destinations: true,
             listen: addr,
             password: "secret".into(),
             users: vec![],
@@ -180,6 +181,7 @@ async fn masquerade_get(masquerade: Option<MasqueradeConfig>, path: &str) -> Res
     let server = tokio::spawn(run_hysteria2_server_socket_with_core(
         socket,
         Hysteria2ServerConfig {
+            allow_private_destinations: true,
             listen: addr,
             password: "secret".into(),
             users: vec![],
@@ -404,6 +406,7 @@ async fn wrong_auth_password_gets_masquerade_then_correct_user_authenticates() -
     let server = tokio::spawn(run_hysteria2_server_socket_with_core(
         socket,
         Hysteria2ServerConfig {
+            allow_private_destinations: true,
             listen: addr,
             password: "alice-secret".into(),
             users: vec!["bob-secret".into()],

@@ -30,6 +30,152 @@ fn make_test_tls_material() -> Result<(ServerTlsMaterial, String)> {
 }
 
 #[test]
+fn audit31_flux_merge_kebab_camel_and_disabled_spellings() -> Result<()> {
+    // Merge-key channel (enabled via anchor), kebab server
+    // fields ignored on the wire surface, camel client
+    // fields, Enabled/enable/disabled spellings, and a
+    // merged-disabled channel carrying garbage.
+    let yaml = r#"
+proxies:
+  - name: FluxMerge
+    type: flux
+    server: edge.example.com
+    port: 443
+    key: user-secret-token
+    servername: edge.example.com
+    channels:
+      - &base
+        id: base
+        transport: tcp
+        ports: "443"
+        listen-ip: 0.0.0.0
+        listen-ports: "8443"
+        cert-mode: file
+        cert-path: /tmp/cert.pem
+        key-path: /tmp/key.pem
+        private-key: ignored-on-wire
+        clientFingerprint: chrome
+        allowInsecure: true
+        resolvedV4: ["203.0.113.10"]
+        resolvedV6: ["2001:db8::10"]
+      - <<: *base
+        id: merged
+      - id: off
+        <<: {enabled: false}
+        weight: "garbage"
+        bogus-field: [1, 2]
+      - id: also-off
+        disabled: true
+        weight: "garbage"
+      - id: on
+        Enabled: true
+        transport: tcp
+        ports: "443"
+      - id: placeholder
+        enabled: ""
+        transport: tcp
+        ports: "443"
+"#;
+    let value = crate::config::parse_yaml_budgeted(yaml)?;
+    let cfg: MihomoConfig = serde_yaml::from_value(value)?;
+    let listen: SocketAddr = "127.0.0.1:1080".parse()?;
+    let MihomoClientConfig::Flux(cfg) = cfg.resolved_proxy_config("FluxMerge", listen)? else {
+        panic!("expected Flux client config");
+    };
+    let ids: Vec<&str> = cfg.channels.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["base", "merged", "on", "placeholder"]);
+    assert_eq!(
+        cfg.channels[0].resolved_v4,
+        vec![Ipv4Addr::new(203, 0, 113, 10)]
+    );
+    assert!(cfg.channels[0].insecure);
+    // Conflicting enabled/disabled fails loud. Known-type
+    // decode errors are deferred until the proxy is
+    // selected (one broken entry must not block the rest
+    // of the file), so the loud failure surfaces at
+    // resolved_proxy_config, not at MihomoConfig parse.
+    let bad = yaml.replace("Enabled: true", "enabled: true\n        disabled: true");
+    let value = crate::config::parse_yaml_budgeted(&bad)?;
+    let bad_cfg: MihomoConfig = serde_yaml::from_value(value)?;
+    let error = bad_cfg
+        .resolved_proxy_config("FluxMerge", listen)
+        .expect_err("conflicting enabled/disabled must fail loud");
+    assert!(
+        format!("{error:#}").contains("conflicting enabled/disabled"),
+        "unexpected error: {error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit32_flux_merge_alias_disabled_garbage_and_camel() -> Result<()> {
+    // M7: explicit alias spelling wins over merged base
+    // spelling; base disabled:true + explicit enabled:true
+    // overrides symmetrically; disabled channel with a
+    // garbage merge value does not reject the whole file
+    // on the mihomo path. L3: proxy/options camel fields.
+    // L5: numeric bool spellings at the typed layer.
+    let yaml = r#"
+proxies:
+  - name: Flux32
+    type: flux
+    server: edge.example.com
+    port: 443
+    key: user-secret-token
+    servername: edge.example.com
+    allowInsecure: true
+    clientFingerprint: chrome
+    resolvedV4: ["203.0.113.10"]
+    ipStrategy: dual
+    standbyChannels: 3
+    rotationIntervalSec: 120
+    rotationBytesMb: 64
+    channels:
+      - &base
+        server: base.example.com
+        ports: "443"
+        transport: tcp
+      - <<: *base
+        id: aliaswin
+        connect-host: explicit.example.com
+      - <<: {disabled: true, server: base2.example.com, ports: "443", transport: tcp}
+        id: reenabled
+        enabled: true
+      - id: offgarbage
+        enabled: false
+        <<: 5
+      - id: offgarbage2
+        disabled: true
+        <<: [5]
+      - id: boolnum
+        enabled: 2
+        tls_binding: 2
+        server: bool.example.com
+        ports: "443"
+        transport: tcp
+"#;
+    let value = crate::config::parse_yaml_budgeted(yaml)?;
+    let cfg: MihomoConfig = serde_yaml::from_value(value)?;
+    let listen: SocketAddr = "127.0.0.1:1080".parse()?;
+    let MihomoClientConfig::Flux(cfg) = cfg.resolved_proxy_config("Flux32", listen)? else {
+        panic!("expected Flux client config");
+    };
+    let ids: Vec<&str> = cfg.channels.iter().map(|c| c.id.as_str()).collect();
+    // The anchor entry itself is a channel too (audit31
+    // base-channel semantics): it keeps auto id ch-1 and
+    // its own server; aliaswin overrides via connect-host.
+    assert_eq!(ids, ["ch-1", "aliaswin", "reenabled", "boolnum"]);
+    assert_eq!(cfg.channels[0].server_host, "base.example.com");
+    assert_eq!(cfg.channels[1].server_host, "explicit.example.com");
+    assert_eq!(cfg.channels[2].server_host, "base2.example.com");
+    assert!(cfg.channels[3].tls_binding);
+    assert_eq!(cfg.options.standby_channels, 3);
+    assert_eq!(cfg.options.rotation_interval_sec, 120);
+    assert_eq!(cfg.options.rotation_bytes_mb, 64);
+    Ok(())
+}
+
+#[test]
 fn flux_mihomo_yaml_parses_default_and_manual_channels() -> Result<()> {
     let (_, pub_tcp) = generate_flux_x25519_keypair()?;
     let (_, pub_quic) = generate_flux_x25519_keypair()?;
@@ -163,10 +309,7 @@ async fn flux_multi_channel_shares_single_core_session_and_relays_tcp_udp() -> R
         while let Ok((mut s, _)) = tcp_echo.accept().await {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16384];
-                loop {
-                    let Ok(n) = s.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = s.read(&mut buf).await {
                     if n == 0 {
                         let _ = s.shutdown().await;
                         break;
@@ -202,6 +345,7 @@ async fn flux_multi_channel_shares_single_core_session_and_relays_tcp_udp() -> R
     let core = ProxyCore::new(vec![user])?;
 
     let server_cfg = FluxServerConfig {
+        allow_private_destinations: true,
         key: String::new(),
         users: Vec::new(),
         udp: true,
@@ -411,10 +555,7 @@ async fn flux_hot_stream_migration_survives_mid_transfer_channel_cut() -> Result
             target_conn_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16384];
-                loop {
-                    let Ok(n) = stream.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = stream.read(&mut buf).await {
                     if n == 0 {
                         let _ = stream.shutdown().await;
                         break;
@@ -430,6 +571,7 @@ async fn flux_hot_stream_migration_survives_mid_transfer_channel_cut() -> Result
     let core = ProxyCore::new(vec![CoreUser::password("u1", "secret-migrate")])?;
 
     let server_cfg = FluxServerConfig {
+        allow_private_destinations: true,
         key: String::new(),
         users: Vec::new(),
         udp: true,
@@ -662,6 +804,7 @@ proxies:
     let core = ProxyCore::new(vec![CoreUser::password("u1", "user-secret-token")])?;
     let running = start_flux_server_with_core(
         FluxServerConfig {
+            allow_private_destinations: true,
             key: String::new(),
             users: Vec::new(),
             udp: true,
@@ -752,6 +895,7 @@ async fn flux_obfs_rejects_wrong_server_key_and_udp_tamper() -> Result<()> {
     let core = ProxyCore::new(vec![CoreUser::password("u1", "secret-user")])?;
     let srv = start_flux_server_with_core(
         FluxServerConfig {
+            allow_private_destinations: true,
             key: String::new(),
             users: Vec::new(),
             udp: true,
@@ -913,10 +1057,7 @@ async fn flux_muxes_under_speed_budget_and_scales_out_parallel_channels_on_overf
         while let Ok((mut s, _)) = echo_listener.accept().await {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 32 * 1024];
-                loop {
-                    let Ok(n) = s.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = s.read(&mut buf).await {
                     if n == 0 {
                         let _ = s.shutdown().await;
                         break;
@@ -935,6 +1076,7 @@ async fn flux_muxes_under_speed_budget_and_scales_out_parallel_channels_on_overf
     ])?;
     let srv = start_flux_server_with_core(
         FluxServerConfig {
+            allow_private_destinations: true,
             key: String::new(),
             users: Vec::new(),
             udp: false,
@@ -1126,9 +1268,15 @@ async fn flux_muxes_under_speed_budget_and_scales_out_parallel_channels_on_overf
 
 #[tokio::test]
 async fn flux_origin_plain_http_works_with_tls_binding_disabled() -> Result<()> {
+    // OriginPlain (CDN terminates TLS) must still mask the
+    // credential with a DH secret: server private_key here,
+    // client public_key in real deployments. Without it the
+    // mask key was derivable from the plaintext hello.
+    let (origin_private, _origin_public) = generate_flux_x25519_keypair()?;
     let core = ProxyCore::new(vec![CoreUser::password("u1", "origin-secret")])?;
     let srv = start_flux_server_with_core(
         FluxServerConfig {
+            allow_private_destinations: true,
             key: String::new(),
             users: Vec::new(),
             udp: false,
@@ -1144,7 +1292,7 @@ async fn flux_origin_plain_http_works_with_tls_binding_disabled() -> Result<()> 
                 security: FluxSecurityMode::Tls,
                 cert_mode: FluxCertMode::OriginPlain,
                 tls_material: None,
-                private_key: None,
+                private_key: Some(origin_private.clone()),
             }],
         },
         core,
@@ -1174,8 +1322,13 @@ async fn flux_origin_plain_http_works_with_tls_binding_disabled() -> Result<()> 
     let (mut reader, mut writer, _) = transport::split_boxed_stream_with_binding(boxed, None);
     let cred_hash = crate::protocol::password_hash("origin-secret");
     let session_id = [4u8; 16];
-    let ephemeral = [5u8; 32];
-    let blind_key = auth::derive_blind_key(&[0; 32], &session_id, &ephemeral)?;
+    let ephemeral_secret = x25519_dalek::StaticSecret::from([5u8; 32]);
+    let ephemeral = x25519_dalek::PublicKey::from(&ephemeral_secret).to_bytes();
+    let server_public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(
+        parse_flux_x25519_key(&origin_private)?,
+    ));
+    let secret = *ephemeral_secret.diffie_hellman(&server_public).as_bytes();
+    let blind_key = auth::derive_blind_key(&secret, &session_id, &ephemeral)?;
     let auth_key = auth::handshake_key(&blind_key, &cred_hash, &[0; 32])?;
     let mut hello = frame::FluxFrame::SessionHello {
         session_id,
@@ -1249,4 +1402,323 @@ fn prio_queue_is_bounded_and_only_pong_ack_drop() {
     // Closed queue fails even droppable frames.
     drop(rx);
     assert!(!try_send_prio(&tx, pong()));
+}
+
+#[test]
+fn origin_plain_without_private_key_is_rejected() {
+    let config = FluxServerConfig {
+        allow_private_destinations: true,
+        key: "k".into(),
+        users: Vec::new(),
+        udp: false,
+        listeners: vec![FluxChannelServerConfig {
+            id: "origin".into(),
+            listen_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ports: vec![0],
+            transport: FluxTransportKind::Tcp,
+            http_mode: FluxHttpMode::Ws,
+            http_host: None,
+            http_path: "/ws".into(),
+            http_headers: BTreeMap::new(),
+            security: FluxSecurityMode::Tls,
+            cert_mode: FluxCertMode::OriginPlain,
+            tls_material: None,
+            private_key: None,
+        }],
+    };
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn recv_assembler_rejects_data_past_fin_and_moved_fin() -> Result<()> {
+    use crate::flux::frame::RecvOffsetAssembler;
+    // FIN ahead of data records the final offset but is not
+    // complete until the bytes arrive (accept_fin returns
+    // is_complete). Data filling exactly to the FIN is fine;
+    // past it is not.
+    let mut recv2 = RecvOffsetAssembler::default();
+    assert!(!recv2.accept_fin(0, 4));
+    assert!(!recv2.is_complete());
+    assert!(
+        recv2
+            .accept_data(0, 0, bytes::Bytes::from_static(b"abcd"))?
+            .is_some()
+    );
+    assert!(recv2.is_complete());
+    assert!(
+        recv2
+            .accept_data(0, 4, bytes::Bytes::from_static(b"e"))
+            .is_err(),
+        "data past FIN must be rejected"
+    );
+    // A second FIN with a larger offset must not resurrect it.
+    assert!(!recv2.accept_fin(0, 8));
+    assert!(recv2.is_complete());
+    Ok(())
+}
+
+#[test]
+fn dual_stack_wildcard_listeners_validate_but_same_family_conflicts() -> Result<()> {
+    // audit9 M-01: [::]:443 + 0.0.0.0:443 (and specific-v4 +
+    // [::]) is the supported dual-stack shape; validate must
+    // not reject it. Same-family wildcard+specific still is.
+    let (private_key, _) = generate_flux_x25519_keypair()?;
+    let listener = |id: &str, ip: IpAddr| FluxChannelServerConfig {
+        id: id.into(),
+        listen_ip: ip,
+        ports: vec![443],
+        transport: FluxTransportKind::Tcp,
+        http_mode: FluxHttpMode::Ws,
+        http_host: None,
+        http_path: "/ws".into(),
+        http_headers: BTreeMap::new(),
+        security: FluxSecurityMode::Obfs,
+        cert_mode: FluxCertMode::Inherit,
+        tls_material: None,
+        private_key: Some(private_key.clone()),
+    };
+    let config = |listeners| FluxServerConfig {
+        allow_private_destinations: true,
+        key: "k".into(),
+        users: Vec::new(),
+        udp: false,
+        listeners,
+    };
+    let v6_any = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    let v4_any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    config(vec![listener("v6", v6_any), listener("v4", v4_any)])
+        .validate()
+        .expect("dual-stack wildcards");
+    config(vec![
+        listener("v6", v6_any),
+        listener("v4", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    ])
+    .validate()
+    .expect("v6 wildcard + specific v4");
+    config(vec![
+        listener("v4", v4_any),
+        listener("v6", IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ])
+    .validate()
+    .expect("v4 wildcard + specific v6");
+    assert!(
+        config(vec![
+            listener("v4", v4_any),
+            listener("v4b", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ])
+        .validate()
+        .is_err(),
+        "same-family wildcard+specific must stay rejected"
+    );
+    assert!(
+        config(vec![
+            listener("v6", v6_any),
+            listener("v6b", IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        ])
+        .validate()
+        .is_err(),
+        "same-family v6 wildcard+specific must stay rejected"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn truncated_frame_length_prefix_is_not_clean_eof() {
+    // 0 bytes: clean EOF. 1-3 prefix bytes then EOF: truncation
+    // error, not a graceful close.
+    let empty: &[u8] = &[];
+    let mut reader = empty;
+    assert!(
+        crate::flux::frame::read_length_prefixed_frame(&mut reader)
+            .await
+            .expect("clean eof")
+            .is_none()
+    );
+    for partial in [&[0u8][..], &[0, 0][..], &[0, 0, 0][..]] {
+        let mut reader = partial;
+        assert!(
+            crate::flux::frame::read_length_prefixed_frame(&mut reader)
+                .await
+                .is_err(),
+            "partial prefix {partial:?} must be a truncation error"
+        );
+    }
+}
+
+#[test]
+fn recv_assembler_huge_epoch_does_not_poison() -> Result<()> {
+    use crate::flux::frame::RecvOffsetAssembler;
+    let mut recv = RecvOffsetAssembler::default();
+    // A data frame with a far-future epoch is rejected and
+    // must not advance the active epoch (audit11 M-12).
+    assert!(!recv.epoch_acceptable(1_000_000));
+    assert!(
+        recv.accept_data(1_000_000, 0, bytes::Bytes::from_static(b"evil"))?
+            .is_none()
+    );
+    assert_eq!(recv.active_epoch(), 0);
+    assert!(!recv.accept_migrate(1_000_000));
+    assert_eq!(recv.active_epoch(), 0);
+    // Legitimate epoch-0 data still flows afterwards.
+    assert!(
+        recv.accept_data(0, 0, bytes::Bytes::from_static(b"ok"))?
+            .is_some()
+    );
+    // Gap data errors (caller turns it into StreamRst).
+    assert!(
+        recv.accept_data(0, 100, bytes::Bytes::from_static(b"gap"))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn audit29_disabled_channel_garbage_does_not_reject_config() -> Result<()> {
+    // Disabled channel carries values that would fail typed
+    // deserialization; the enabled channel must still parse.
+    let yaml = r#"
+proxies:
+  - name: FluxDisabled
+    type: flux
+    server: edge.example.com
+    port: 443
+    key: user-secret-token
+    channels:
+      - id: main
+        transport: tcp
+        ports: "443"
+        security: tls
+      - id: off
+        enabled: false
+        transport: [not, a, string]
+        http-headers: {X: {nested: 1}}
+        alpn: [123]
+        http-mode: bogus-mode
+        security: bogus-security
+        role: bogus-role
+        weight: "abc"
+        unknown-key: whatever
+"#;
+    let cfg: MihomoConfig = serde_yaml::from_str(yaml)?;
+    let listen: SocketAddr = "127.0.0.1:1080".parse()?;
+    let MihomoClientConfig::Flux(flux_cfg) = cfg.resolved_proxy_config("FluxDisabled", listen)?
+    else {
+        panic!("expected Flux client config");
+    };
+    assert_eq!(flux_cfg.channels.len(), 1);
+    assert_eq!(flux_cfg.channels[0].id, "main");
+
+    // All-disabled stays loud with an accurate message.
+    let yaml_all_off = yaml.replace("id: main", "id: main\n        enabled: false");
+    let cfg: MihomoConfig = serde_yaml::from_str(&yaml_all_off)?;
+    let error = cfg
+        .resolved_proxy_config("FluxDisabled", listen)
+        .expect_err("all-disabled must be loud");
+    assert!(
+        error.to_string().contains("no enabled channels"),
+        "unexpected error: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit33_flux_merged_disabled_placeholder_and_camel_double_spelling() -> Result<()> {
+    // M6: merged-disabled alias garbage does not reject
+    // the file; sequence merge first-wins; explicit
+    // placeholder enabled beats merged disabled; explicit
+    // placeholder server beside connect-host reads the
+    // data spelling; proxy/options camel+kebab double
+    // spellings coalesce instead of duplicate-field.
+    let yaml = r#"
+proxies:
+  - name: Flux33
+    type: flux
+    server: edge.example.com
+    port: 443
+    key: user-secret-token
+    servername: edge.example.com
+    skip-cert-verify: true
+    allowInsecure: true
+    client-fingerprint: chrome
+    clientFingerprint: chrome
+    resolved-v4: ["203.0.113.10"]
+    resolvedV4: ["203.0.113.10"]
+    ip-strategy: dual
+    ipStrategy: dual
+    standby-channels: 3
+    standbyChannels: 3
+    channel-max-mbps: 35
+    channelMaxMbps: 35
+    rotation-interval-sec: 120
+    rotationIntervalSec: 120
+    rotation-bytes-mb: 64
+    rotationBytesMb: 64
+    channels:
+      - id: off-explicit-conflict
+        <<: {disabled: true, server: base.example.com, ports: "443", transport: tcp}
+        server: a.example.com
+        connect-host: b.example.com
+      - id: off-merged-conflict
+        <<: {disabled: true, server: a.example.com, connect-host: b.example.com, ports: "443", transport: tcp}
+      - id: seq-first-wins
+        <<: [{server: first.example.com, ports: "443", transport: tcp}, {connect-host: second.example.com}]
+      - id: placeholder-on
+        <<: {disabled: true, ports: "443", transport: tcp}
+        enabled: ""
+        server: placeholder.example.com
+      - id: placeholder-server
+        server: ""
+        connect-host: explicit.example.com
+        ports: "443"
+        transport: tcp
+"#;
+    let value = crate::config::parse_yaml_budgeted(yaml)?;
+    let cfg: MihomoConfig = serde_yaml::from_value(value)?;
+    let listen: SocketAddr = "127.0.0.1:1080".parse()?;
+    let MihomoClientConfig::Flux(cfg) = cfg.resolved_proxy_config("Flux33", listen)? else {
+        panic!("expected Flux client config");
+    };
+    let ids: Vec<&str> = cfg.channels.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["seq-first-wins", "placeholder-on", "placeholder-server"]
+    );
+    assert_eq!(cfg.channels[0].server_host, "first.example.com");
+    assert_eq!(cfg.channels[1].server_host, "placeholder.example.com");
+    assert_eq!(cfg.channels[2].server_host, "explicit.example.com");
+    assert_eq!(cfg.options.standby_channels, 3);
+    assert_eq!(cfg.options.channel_max_mbps, 35);
+    assert_eq!(cfg.options.rotation_interval_sec, 120);
+    assert_eq!(cfg.options.rotation_bytes_mb, 64);
+
+    // Wire entry (no budgeted pre-expansion): sequence
+    // merge first-wins and a tagged merge source unwrap
+    // instead of apply_merge/coalesce conflict or bail.
+    let wire_yaml = r#"
+proxies:
+  - name: Flux33Wire
+    type: flux
+    server: edge.example.com
+    port: 443
+    key: user-secret-token
+    servername: edge.example.com
+    channels:
+      - id: wire-seq
+        <<: [{server: first.example.com, ports: "443", transport: tcp}, {connect-host: second.example.com}]
+      - id: wire-tagged
+        <<: !tag {server: tagged.example.com, ports: "443", transport: tcp}
+      - id: wire-off
+        <<: {disabled: true, server: base.example.com, ports: "443", transport: tcp}
+        server: a.example.com
+        connect-host: b.example.com
+"#;
+    let cfg: MihomoConfig = serde_yaml::from_str(wire_yaml)?;
+    let MihomoClientConfig::Flux(cfg) = cfg.resolved_proxy_config("Flux33Wire", listen)? else {
+        panic!("expected Flux client config");
+    };
+    let ids: Vec<&str> = cfg.channels.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["wire-seq", "wire-tagged"]);
+    assert_eq!(cfg.channels[0].server_host, "first.example.com");
+    assert_eq!(cfg.channels[1].server_host, "tagged.example.com");
+    Ok(())
 }

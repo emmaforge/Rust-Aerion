@@ -29,19 +29,26 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config_compat::common::{
-    alpn_values, deserialize_optional_u16, ensure_no_extra_fields, parse_listen_ip, value_has_data,
+    alpn_explicit_empty, alpn_values, deserialize_bool_default, deserialize_optional_u16,
+    ensure_no_extra_fields, parse_listen_ip, value_has_data,
 };
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxConfig {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_null_default"
+    )]
     pub inbounds: Vec<SingBoxInbound>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_null_default"
+    )]
     pub outbounds: Vec<SingBoxOutbound>,
     #[serde(default)]
     pub route: Option<SingBoxRouteConfig>,
@@ -50,12 +57,26 @@ pub struct SingBoxConfig {
     #[serde(skip)]
     pub source_dir: Option<PathBuf>,
 }
+impl std::fmt::Debug for SingBoxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxConfig").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxRouteConfig {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_null_default"
+    )]
     pub rules: Vec<SingBoxRouteRule>,
-    #[serde(default, rename = "rule_set")]
+    #[serde(
+        default,
+        rename = "rule_set",
+        deserialize_with = "crate::config_compat::common::deserialize_null_default"
+    )]
     pub rule_sets: Vec<SingBoxRuleSet>,
     #[serde(default, rename = "final")]
     pub final_outbound: Option<String>,
@@ -96,8 +117,15 @@ pub struct SingBoxRouteConfig {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxRouteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxRouteConfig").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxRouteRule {
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
@@ -107,9 +135,15 @@ pub struct SingBoxRouteRule {
     pub action: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_strict_default"
+    )]
     pub invert: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_null_default"
+    )]
     pub rules: Vec<SingBoxRouteRule>,
     #[serde(default)]
     pub network: Option<Value>,
@@ -137,8 +171,12 @@ pub struct SingBoxRouteRule {
     pub ip_cidr: Option<Value>,
     #[serde(default)]
     pub geoip: Option<Value>,
-    #[serde(default, rename = "ip_is_private")]
-    pub ip_is_private: bool,
+    #[serde(
+        default,
+        rename = "ip_is_private",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_condition"
+    )]
+    pub ip_is_private: Option<bool>,
     #[serde(default, rename = "source_geoip")]
     pub source_geoip: Option<Value>,
     #[serde(default, rename = "source_ip_cidr")]
@@ -196,19 +234,29 @@ pub struct SingBoxRouteRule {
     #[serde(
         default,
         rename = "rule_set_ip_cidr_match_source",
-        alias = "rule_set_ipcidr_match_source"
+        alias = "rule_set_ipcidr_match_source",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_condition"
     )]
-    pub rule_set_ip_cidr_match_source: bool,
+    pub rule_set_ip_cidr_match_source: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxRouteRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxRouteRule").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxRuleSet {
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
     pub tag: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_null_default"
+    )]
     pub rules: Vec<SingBoxRouteRule>,
     #[serde(default)]
     pub format: Option<Value>,
@@ -225,16 +273,31 @@ pub struct SingBoxRuleSet {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxRuleSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxRuleSet").finish_non_exhaustive()
+    }
+}
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct SingBoxSourceRuleSet {
     pub version: u64,
     pub rules: Vec<SingBoxRouteRule>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxSourceRuleSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxSourceRuleSet")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxInbound {
     #[serde(rename = "type")]
     pub kind: String,
@@ -251,8 +314,15 @@ pub struct SingBoxInbound {
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxInbound").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxTunInbound {
     #[serde(default, rename = "interface_name")]
     pub interface_name: Option<String>,
@@ -269,8 +339,15 @@ pub struct SingBoxTunInbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxTunInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxTunInbound").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxNaiveInbound {
     #[serde(default)]
     pub network: Option<String>,
@@ -278,7 +355,10 @@ pub struct SingBoxNaiveInbound {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxNaiveUser>,
     pub tls: SingBoxTlsOptions,
     #[serde(default, rename = "quic_congestion_control")]
@@ -286,16 +366,36 @@ pub struct SingBoxNaiveInbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SingBoxNaiveUser {
-    pub username: String,
-    pub password: String,
+impl std::fmt::Debug for SingBoxNaiveInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxNaiveInbound")
+            .finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SingBoxVlessInbound {
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct SingBoxNaiveUser {
     #[serde(default)]
+    pub name: Option<String>,
+    pub username: String,
+    pub password: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxNaiveUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxNaiveUser").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct SingBoxVlessInbound {
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxVlessUser>,
     #[serde(default)]
     pub network: Option<String>,
@@ -308,23 +408,43 @@ pub struct SingBoxVlessInbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxVlessInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxVlessInbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxVlessUser {
+    #[serde(default)]
+    pub name: Option<String>,
     pub uuid: String,
     #[serde(default)]
     pub flow: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxVlessUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxVlessUser").finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxShadowsocksInbound {
     #[serde(default)]
     pub network: Option<String>,
     pub method: String,
     pub password: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxShadowsocksUser>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub managed: bool,
     #[serde(default)]
     pub multiplex: Option<SingBoxMultiplexOptions>,
@@ -333,16 +453,35 @@ pub struct SingBoxShadowsocksInbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxShadowsocksInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxShadowsocksInbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxShadowsocksUser {
     pub name: String,
     pub password: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxShadowsocksUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxShadowsocksUser")
+            .finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxVmessInbound {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxVmessUser>,
     #[serde(default)]
     pub network: Option<String>,
@@ -355,18 +494,43 @@ pub struct SingBoxVmessInbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub struct SingBoxVmessUser {
-    #[serde(default)]
-    pub uuid: Option<String>,
-    #[serde(default, rename = "alterId", alias = "alter_id")]
-    pub alter_id: u16,
+impl std::fmt::Debug for SingBoxVmessInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxVmessInbound")
+            .finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SingBoxTrojanInbound {
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SingBoxVmessUser {
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(
+        default,
+        rename = "alterId",
+        alias = "alter_id",
+        deserialize_with = "crate::config_compat::common::deserialize_u16_default"
+    )]
+    pub alter_id: u16,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxVmessUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxVmessUser").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct SingBoxTrojanInbound {
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxTrojanUser>,
     #[serde(default)]
     pub network: Option<String>,
@@ -382,37 +546,93 @@ pub struct SingBoxTrojanInbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SingBoxTrojanUser {
-    pub password: String,
+impl std::fmt::Debug for SingBoxTrojanInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxTrojanInbound")
+            .finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct SingBoxTrojanUser {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub password: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxTrojanUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxTrojanUser").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxAnyTlsInbound {
     #[serde(default)]
+    pub network: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxAnyTlsUser>,
     pub tls: SingBoxTlsOptions,
     #[serde(default)]
     pub padding_scheme: Vec<String>,
+    /// Panel multiplex switch carried into the inbound:
+    /// AnyTLS frames multiplex natively, so this maps to the
+    /// native per-connection stream cap instead of sing-mux.
+    #[serde(default)]
+    pub multiplex: Option<SingBoxMultiplexOptions>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SingBoxAnyTlsUser {
-    pub password: String,
+impl std::fmt::Debug for SingBoxAnyTlsInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxAnyTlsInbound")
+            .finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct SingBoxAnyTlsUser {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub password: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxAnyTlsUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxAnyTlsUser").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxMieruInbound {
     #[serde(default)]
+    pub network: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxMieruUser>,
     #[serde(default = "default_tcp")]
     pub transport: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_usize_default"
+    )]
     pub mtu: usize,
-    #[serde(default, rename = "user_hint_mandatory")]
+    #[serde(
+        default,
+        rename = "user_hint_mandatory",
+        deserialize_with = "deserialize_bool_default"
+    )]
     pub user_hint_mandatory: bool,
     #[serde(default, rename = "traffic_pattern")]
     pub traffic_pattern: Option<String>,
@@ -421,19 +641,39 @@ pub struct SingBoxMieruInbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxMieruInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxMieruInbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxMieruUser {
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub username: Option<String>,
     pub password: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxMieruUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxMieruUser").finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxHysteria2Inbound {
     #[serde(default)]
     pub password: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxHysteria2User>,
     pub tls: SingBoxTlsOptions,
     #[serde(default)]
@@ -450,52 +690,107 @@ pub struct SingBoxHysteria2Inbound {
     pub masquerade: Option<Value>,
     #[serde(default, rename = "bbr_profile")]
     pub bbr_profile: Option<String>,
-    #[serde(default, rename = "brutal_debug")]
+    #[serde(
+        default,
+        rename = "brutal_debug",
+        deserialize_with = "deserialize_bool_default"
+    )]
     pub brutal_debug: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SingBoxHysteria2User {
-    pub password: String,
+impl std::fmt::Debug for SingBoxHysteria2Inbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxHysteria2Inbound")
+            .finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub struct SingBoxSocksInbound {
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct SingBoxHysteria2User {
     #[serde(default)]
-    pub users: Vec<SingBoxProxyUser>,
+    pub name: Option<String>,
+    pub password: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxHysteria2User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxHysteria2User")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SingBoxSocksInbound {
+    // audit23 M5: Option distinguishes absent users (J1
+    // open-proxy semantics, retained) from explicit
+    // users: [] / [{}] placeholder containers (loud).
+    #[serde(default)]
+    pub users: Option<Vec<SingBoxProxyUser>>,
     #[serde(default)]
     pub network: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxSocksInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxSocksInbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxHttpInbound {
     #[serde(default)]
-    pub users: Vec<SingBoxProxyUser>,
+    pub users: Option<Vec<SingBoxProxyUser>>,
     #[serde(default)]
     pub network: Option<String>,
     #[serde(default)]
     pub tls: Option<SingBoxTlsOptions>,
-    #[serde(default, rename = "set_system_proxy")]
+    #[serde(
+        default,
+        rename = "set_system_proxy",
+        deserialize_with = "deserialize_bool_default"
+    )]
     pub set_system_proxy: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxHttpInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxHttpInbound").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxProxyUser {
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub password: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxProxyUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxProxyUser").finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxHysteriaInbound {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxHysteriaUser>,
     pub tls: SingBoxTlsOptions,
     /// xplus obfuscation password (plain string in sing-box v1).
@@ -513,13 +808,24 @@ pub struct SingBoxHysteriaInbound {
     pub recv_window_client: Option<u64>,
     #[serde(default, rename = "max_conn_client")]
     pub max_conn_client: Option<u64>,
-    #[serde(default, rename = "disable_mtu_discovery")]
+    #[serde(
+        default,
+        rename = "disable_mtu_discovery",
+        deserialize_with = "deserialize_bool_default"
+    )]
     pub disable_mtu_discovery: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxHysteriaInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxHysteriaInbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxHysteriaUser {
     #[serde(default)]
     pub name: String,
@@ -527,18 +833,34 @@ pub struct SingBoxHysteriaUser {
     pub auth_str: String,
     #[serde(default)]
     pub auth: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxHysteriaUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxHysteriaUser")
+            .finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxTuicInbound {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_explicit_users"
+    )]
     pub users: Vec<SingBoxTuicUser>,
     pub tls: SingBoxTlsOptions,
     #[serde(default)]
     pub network: Option<String>,
     #[serde(default, rename = "congestion_control")]
     pub congestion_control: Option<String>,
-    #[serde(default, rename = "zero_rtt_handshake")]
+    #[serde(
+        default,
+        rename = "zero_rtt_handshake",
+        deserialize_with = "deserialize_bool_default"
+    )]
     pub zero_rtt_handshake: bool,
     #[serde(default)]
     pub heartbeat: Option<String>,
@@ -547,14 +869,30 @@ pub struct SingBoxTuicInbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SingBoxTuicUser {
-    pub uuid: String,
-    pub password: String,
+impl std::fmt::Debug for SingBoxTuicInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxTuicInbound").finish_non_exhaustive()
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct SingBoxTuicUser {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub uuid: String,
+    pub password: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxTuicUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxTuicUser").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxOutbound {
     #[serde(rename = "type")]
     pub kind: String,
@@ -563,8 +901,15 @@ pub struct SingBoxOutbound {
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxOutbound").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxVlessOutbound {
     pub server: String,
     #[serde(rename = "server_port")]
@@ -577,7 +922,7 @@ pub struct SingBoxVlessOutbound {
     pub encryption: Option<String>,
     /// Xray mux.cool client (panel/xray shape carried through
     /// RsNode conversion); distinct from sing-mux `multiplex`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub mux: bool,
     #[serde(default)]
     pub network: Option<String>,
@@ -592,8 +937,15 @@ pub struct SingBoxVlessOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxVlessOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxVlessOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxVmessOutbound {
     pub server: String,
     #[serde(rename = "server_port")]
@@ -601,7 +953,11 @@ pub struct SingBoxVmessOutbound {
     pub uuid: String,
     #[serde(default = "default_vmess_security")]
     pub security: String,
-    #[serde(default, rename = "alter_id")]
+    #[serde(
+        default,
+        rename = "alter_id",
+        deserialize_with = "crate::config_compat::common::deserialize_u16_default"
+    )]
     pub alter_id: u16,
     #[serde(default)]
     pub network: Option<String>,
@@ -616,8 +972,15 @@ pub struct SingBoxVmessOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxVmessOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxVmessOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxTrojanOutbound {
     pub server: String,
     #[serde(rename = "server_port")]
@@ -634,8 +997,15 @@ pub struct SingBoxTrojanOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxTrojanOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxTrojanOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxShadowsocksOutbound {
     pub server: String,
     #[serde(rename = "server_port")]
@@ -655,8 +1025,15 @@ pub struct SingBoxShadowsocksOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxShadowsocksOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxShadowsocksOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxSocksOutbound {
     pub server: String,
     #[serde(rename = "server_port")]
@@ -670,8 +1047,15 @@ pub struct SingBoxSocksOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxSocksOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxSocksOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxHttpOutbound {
     pub server: String,
     #[serde(rename = "server_port")]
@@ -687,8 +1071,15 @@ pub struct SingBoxHttpOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxHttpOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxHttpOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxHysteria2Outbound {
     #[serde(default)]
     pub server: Option<String>,
@@ -717,26 +1108,52 @@ pub struct SingBoxHysteria2Outbound {
     pub hop_interval_max: Option<String>,
     #[serde(default, rename = "bbr_profile")]
     pub bbr_profile: Option<String>,
-    #[serde(default, rename = "brutal_debug")]
+    #[serde(
+        default,
+        rename = "brutal_debug",
+        deserialize_with = "deserialize_bool_default"
+    )]
     pub brutal_debug: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxHysteria2Outbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxHysteria2Outbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxAnyTlsOutbound {
+    #[serde(default)]
+    pub network: Option<String>,
     pub server: String,
     #[serde(rename = "server_port")]
     pub server_port: u16,
     pub password: String,
     #[serde(default)]
     pub tls: Option<SingBoxTlsOptions>,
+    /// Panel multiplex switch: pack concurrent sessions onto
+    /// shared AnyTLS TLS connections (native frame mux).
+    #[serde(default)]
+    pub multiplex: Option<SingBoxMultiplexOptions>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxAnyTlsOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxAnyTlsOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxMieruOutbound {
+    #[serde(default)]
+    pub network: Option<String>,
     pub server: String,
     #[serde(rename = "server_port")]
     pub server_port: u16,
@@ -745,7 +1162,10 @@ pub struct SingBoxMieruOutbound {
     pub password: String,
     #[serde(default = "default_tcp")]
     pub transport: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_usize_default"
+    )]
     pub mtu: usize,
     #[serde(default, rename = "traffic_pattern")]
     pub traffic_pattern: Option<String>,
@@ -754,8 +1174,15 @@ pub struct SingBoxMieruOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxMieruOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxMieruOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxNaiveOutbound {
     pub server: String,
     #[serde(rename = "server_port")]
@@ -772,7 +1199,7 @@ pub struct SingBoxNaiveOutbound {
     pub extra_headers: BTreeMap<String, String>,
     #[serde(default, rename = "udp_over_tcp")]
     pub udp_over_tcp: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub quic: bool,
     #[serde(default, rename = "insecure_concurrency")]
     pub insecure_concurrency: Option<u16>,
@@ -781,8 +1208,15 @@ pub struct SingBoxNaiveOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxNaiveOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxNaiveOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxTuicOutbound {
     pub server: String,
     #[serde(rename = "server_port")]
@@ -799,15 +1233,26 @@ pub struct SingBoxTuicOutbound {
     pub udp_relay_mode: Option<String>,
     #[serde(default)]
     pub heartbeat: Option<String>,
-    #[serde(default, rename = "zero_rtt_handshake")]
+    #[serde(
+        default,
+        rename = "zero_rtt_handshake",
+        deserialize_with = "deserialize_bool_default"
+    )]
     pub zero_rtt_handshake: bool,
     #[serde(default, rename = "udp_over_stream")]
     pub udp_over_stream: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxTuicOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxTuicOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxSelectorOutbound {
     #[serde(default)]
     pub outbounds: Vec<String>,
@@ -818,8 +1263,16 @@ pub struct SingBoxSelectorOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxSelectorOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxSelectorOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxUrlTestOutbound {
     #[serde(default)]
     pub outbounds: Vec<String>,
@@ -836,10 +1289,18 @@ pub struct SingBoxUrlTestOutbound {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxUrlTestOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxUrlTestOutbound")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxTlsOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub enabled: bool,
     #[serde(default)]
     pub engine: Option<Value>,
@@ -847,9 +1308,13 @@ pub struct SingBoxTlsOptions {
     pub server_name: Option<String>,
     #[serde(default, rename = "disable_sni")]
     pub disable_sni: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub insecure: bool,
-    #[serde(default, rename = "disable_system_root")]
+    #[serde(
+        default,
+        rename = "disable_system_root",
+        deserialize_with = "deserialize_bool_default"
+    )]
     pub disable_system_root: bool,
     #[serde(default, rename = "min_version")]
     pub min_version: Option<Value>,
@@ -912,10 +1377,16 @@ pub struct SingBoxTlsOptions {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxTlsOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxTlsOptions").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxUtlsOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub enabled: bool,
     #[serde(
         default,
@@ -926,10 +1397,17 @@ pub struct SingBoxUtlsOptions {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxUtlsOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxUtlsOptions").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxRealityOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub enabled: bool,
     #[serde(default, rename = "public_key")]
     pub public_key: Option<String>,
@@ -946,8 +1424,15 @@ pub struct SingBoxRealityOptions {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxRealityOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxRealityOptions")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxRealityHandshake {
     pub server: String,
     #[serde(rename = "server_port")]
@@ -955,10 +1440,18 @@ pub struct SingBoxRealityHandshake {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxRealityHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxRealityHandshake")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxMultiplexOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub enabled: bool,
     #[serde(default)]
     pub protocol: Option<String>,
@@ -968,17 +1461,25 @@ pub struct SingBoxMultiplexOptions {
     pub min_streams: Option<i64>,
     #[serde(default)]
     pub max_streams: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub padding: bool,
     #[serde(default)]
     pub brutal: Option<SingBoxBrutalOptions>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxMultiplexOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxMultiplexOptions")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxBrutalOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
     pub enabled: bool,
     #[serde(default)]
     pub up_mbps: Option<i64>,
@@ -986,6 +1487,14 @@ pub struct SingBoxBrutalOptions {
     pub down_mbps: Option<i64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+impl std::fmt::Debug for SingBoxBrutalOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxBrutalOptions")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SingBoxMultiplexOptions {
@@ -1036,9 +1545,20 @@ impl SingBoxMultiplexOptions {
                     );
                 }
             }
+            ensure!(
+                brutal.enabled || (brutal.up_mbps.is_none() && brutal.down_mbps.is_none()),
+                "{format} profile {name} sets multiplex brutal rates while brutal is disabled"
+            );
             options.brutal_enabled = brutal.enabled;
-            options.brutal_up_mbps = brutal.up_mbps.unwrap_or(0) as u32;
-            options.brutal_down_mbps = brutal.down_mbps.unwrap_or(0) as u32;
+            options.brutal_up_mbps = u32::try_from(brutal.up_mbps.unwrap_or(0)).map_err(|_| {
+                anyhow::anyhow!("{format} profile {name} multiplex brutal up_mbps is out of range")
+            })?;
+            options.brutal_down_mbps =
+                u32::try_from(brutal.down_mbps.unwrap_or(0)).map_err(|_| {
+                    anyhow::anyhow!(
+                        "{format} profile {name} multiplex brutal down_mbps is out of range"
+                    )
+                })?;
         }
         if options.enabled {
             options
@@ -1046,7 +1566,12 @@ impl SingBoxMultiplexOptions {
                 .with_context(|| format!("{format} profile {name} multiplex"))?;
         } else {
             ensure!(
-                !options.padding && !options.brutal_enabled,
+                !options.padding
+                    && !options.brutal_enabled
+                    && self.protocol.as_deref().is_none_or(|p| p.trim().is_empty())
+                    && self.max_connections.is_none_or(|v| v == 0)
+                    && self.min_streams.is_none_or(|v| v == 0)
+                    && self.max_streams.is_none_or(|v| v == 0),
                 "{format} profile {name} sets multiplex options while multiplex is disabled"
             );
         }
@@ -1079,11 +1604,9 @@ impl SingBoxMultiplexOptions {
             ("max_streams", self.max_streams, &mut options.max_streams),
         ] {
             if let Some(value) = value {
-                ensure!(
-                    value >= 0,
-                    "{format} outbound {name} multiplex {field} must not be negative"
-                );
-                *slot = value as u32;
+                *slot = u32::try_from(value).map_err(|_| {
+                    anyhow::anyhow!("{format} outbound {name} multiplex {field} is out of range")
+                })?;
             }
         }
         if let Some(brutal) = &self.brutal {
@@ -1091,6 +1614,13 @@ impl SingBoxMultiplexOptions {
                 &format!("{format} outbound {name} multiplex brutal"),
                 &brutal.extra,
             )?;
+            ensure!(
+                brutal.enabled || (brutal.up_mbps.is_none() && brutal.down_mbps.is_none()),
+                "{format} outbound {name} sets multiplex brutal rates while brutal is disabled"
+            );
+            // Client options carry no rate fields; rates with
+            // brutal enabled are rejected by validate() below
+            // via brutal_enabled, so nothing is silently lost.
             options.brutal_enabled = brutal.enabled;
         }
         if options.enabled {
@@ -1101,14 +1631,76 @@ impl SingBoxMultiplexOptions {
             ensure!(
                 !options.padding
                     && !options.brutal_enabled
-                    && self.protocol.is_none()
-                    && self.max_connections.is_none()
-                    && self.min_streams.is_none()
-                    && self.max_streams.is_none(),
+                    && self.protocol.as_deref().is_none_or(|p| p.trim().is_empty())
+                    && self.max_connections.is_none_or(|v| v == 0)
+                    && self.min_streams.is_none_or(|v| v == 0)
+                    && self.max_streams.is_none_or(|v| v == 0),
                 "{format} outbound {name} sets multiplex options while multiplex is disabled"
             );
         }
         Ok(options)
+    }
+}
+
+impl SingBoxMultiplexOptions {
+    /// Map panel multiplex options onto AnyTLS native frame
+    /// multiplexing. `protocol`/`padding`/`min_streams` are
+    /// sing-mux tuning with no AnyTLS counterpart (AnyTLS has
+    /// its own padding scheme and always packs onto the
+    /// least-loaded connection); they are validated by the
+    /// sing-mux conversion and then named in a warning rather
+    /// than silently dropped. Brutal still fails validation.
+    pub fn to_anytls_client_options(
+        &self,
+        format: &str,
+        name: &str,
+    ) -> Result<crate::client::AnyTlsMultiplexOptions> {
+        let options = self.to_client_options(format, name)?;
+        if options.enabled
+            && (self.protocol.is_some() || options.padding || options.min_streams > 0)
+        {
+            tracing::warn!(
+                "{format} AnyTLS outbound {name}: multiplex protocol/padding/min_streams are sing-mux tuning and do not apply to AnyTLS native multiplexing; enabled/max_connections/max_streams honoured"
+            );
+        }
+        // Panel values are sing-mux sized; clamp to the
+        // AnyTLS pool caps instead of refusing the profile.
+        let anytls = crate::client::AnyTlsMultiplexOptions {
+            enabled: options.enabled,
+            max_connections: options.max_connections.min(16),
+            max_streams: options.max_streams.min(1024),
+        };
+        anytls.validate()?;
+        Ok(anytls)
+    }
+
+    pub fn to_anytls_server_options(
+        &self,
+        format: &str,
+        name: &str,
+    ) -> Result<crate::client::AnyTlsMultiplexOptions> {
+        let options = self.to_server_options(format, name)?;
+        if options.enabled
+            && (self.protocol.is_some()
+                || options.padding
+                || self.max_connections.is_some()
+                || self.min_streams.is_some())
+        {
+            tracing::warn!(
+                "{format} AnyTLS inbound {name}: multiplex protocol/padding/max_connections/min_streams are sing-mux tuning and do not apply to AnyTLS native multiplexing; enabled/max_streams honoured"
+            );
+        }
+        let anytls = crate::client::AnyTlsMultiplexOptions {
+            enabled: options.enabled,
+            max_connections: 0,
+            max_streams: u32::try_from(self.max_streams.unwrap_or(0)).map_err(|_| {
+                anyhow::anyhow!(
+                    "{format} AnyTLS inbound {name} multiplex max_streams is out of range"
+                )
+            })?,
+        };
+        anytls.validate()?;
+        Ok(anytls)
     }
 }
 
@@ -1124,7 +1716,7 @@ pub fn multiplex_client_options(
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct SingBoxTransportOptions {
     #[serde(default, rename = "type")]
     pub kind: String,
@@ -1145,8 +1737,15 @@ pub struct SingBoxTransportOptions {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxTransportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxTransportOptions")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SingBoxHysteria2Obfs {
     #[serde(rename = "type")]
     pub kind: String,
@@ -1154,8 +1753,15 @@ pub struct SingBoxHysteria2Obfs {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl std::fmt::Debug for SingBoxHysteria2Obfs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SingBoxHysteria2Obfs")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum SingBoxClientConfig {
     Route(RouteClientConfig),
     Shadowsocks(ShadowsocksClientConfig),
@@ -1170,8 +1776,15 @@ pub enum SingBoxClientConfig {
     Naive(NaiveClientConfig),
     Tuic(TuicClientConfig),
 }
+impl std::fmt::Debug for SingBoxClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxClientConfig")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Debug)]
 pub enum SingBoxServerConfig {
     AnyTls(ServerConfig),
     Hysteria(crate::hysteria::HysteriaServerConfig),
@@ -1186,13 +1799,43 @@ pub enum SingBoxServerConfig {
     Vless(VlessServerConfig),
     Vmess(VmessServerConfig),
 }
+impl std::fmt::Debug for SingBoxServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("SingBoxServerConfig")
+            .finish_non_exhaustive()
+    }
+}
 
 impl SingBoxConfig {
     pub fn reject_unsupported_top_level_fields(&self) -> Result<()> {
+        // audit19 L11: only tagged entries are addressed by
+        // name; tagless same-type outbounds are not duplicates.
+        crate::config_compat::common::warn_all_duplicate_names(
+            "sing-box outbound",
+            self.outbounds
+                .iter()
+                .filter_map(|outbound| outbound.tag.as_deref()),
+        );
+        crate::config_compat::common::warn_all_duplicate_names(
+            "sing-box inbound",
+            self.inbounds
+                .iter()
+                .filter_map(|inbound| inbound.tag.as_deref()),
+        );
         ensure_no_extra_fields("sing-box config", &self.extra)
     }
 
     pub fn outbound(&self, tag: &str) -> Option<&SingBoxOutbound> {
+        crate::config_compat::common::warn_if_duplicate_name(
+            "sing-box outbound",
+            tag,
+            self.outbounds
+                .iter()
+                .filter(|outbound| outbound.tag.as_deref() == Some(tag))
+                .count(),
+        );
         self.outbounds
             .iter()
             .find(|outbound| outbound.tag.as_deref() == Some(tag))
@@ -1206,6 +1849,14 @@ impl SingBoxConfig {
     }
 
     pub fn resolved_outbound_profile(&self, profile: &str) -> Result<&SingBoxOutbound> {
+        crate::config_compat::common::warn_if_duplicate_name(
+            "sing-box outbound",
+            profile,
+            self.outbounds
+                .iter()
+                .filter(|outbound| outbound.name() == profile)
+                .count(),
+        );
         let outbound = self
             .outbounds
             .iter()
@@ -1246,11 +1897,28 @@ impl SingBoxConfig {
                 inbound.kind
             );
         }
-        let Some(inbound) = self.inbounds.iter().find(|inbound| {
-            inbound.kind.eq_ignore_ascii_case("socks") || inbound.kind.eq_ignore_ascii_case("mixed")
-        }) else {
+        let local_inbounds: Vec<_> = self
+            .inbounds
+            .iter()
+            .filter(|inbound| {
+                inbound.kind.eq_ignore_ascii_case("socks")
+                    || inbound.kind.eq_ignore_ascii_case("mixed")
+            })
+            .collect();
+        ensure!(
+            local_inbounds.len() <= 1,
+            "sing-box config has {} local socks/mixed inbounds; only one local SOCKS listener is supported",
+            local_inbounds.len()
+        );
+        let Some(inbound) = local_inbounds.first() else {
             return Ok(None);
         };
+        if inbound.kind.eq_ignore_ascii_case("mixed") {
+            tracing::warn!(
+                "sing-box mixed inbound {}: Aerion exposes the SOCKS half only; HTTP proxy requests on this port will fail",
+                inbound.name()
+            );
+        }
         ensure_no_extra_fields(
             &format!("sing-box local SOCKS inbound {}", inbound.name()),
             &inbound.fields,
@@ -1258,7 +1926,9 @@ impl SingBoxConfig {
         let port = inbound.listen_port.with_context(|| {
             format!("sing-box inbound {} is missing listen_port", inbound.name())
         })?;
-        let host = inbound.listen.as_deref().unwrap_or("0.0.0.0");
+        // R1: local SOCKS/mixed without listen defaults to
+        // loopback, not all interfaces; explicit listen unchanged.
+        let host = inbound.listen.as_deref().unwrap_or("127.0.0.1");
         Ok(Some(SocketAddr::new(
             parse_listen_ip("sing-box", host)?,
             port,
@@ -1280,22 +1950,29 @@ impl SingBoxConfig {
     }
 
     pub fn tun_config(&self, proxy_listen: SocketAddr) -> Result<Option<TunConfig>> {
-        let Some(inbound) = self
+        self.reject_unsupported_top_level_fields()?;
+        let tun_inbounds: Vec<_> = self
             .inbounds
             .iter()
-            .find(|inbound| inbound.kind.eq_ignore_ascii_case("tun"))
-        else {
+            .filter(|inbound| inbound.kind.eq_ignore_ascii_case("tun"))
+            .collect();
+        ensure!(
+            tun_inbounds.len() <= 1,
+            "sing-box config has {} TUN inbounds; Aerion runs one TUN",
+            tun_inbounds.len()
+        );
+        let Some(inbound) = tun_inbounds.first().copied() else {
             return Ok(None);
         };
         let tun = inbound.decode::<SingBoxTunInbound>()?;
+        ensure_no_extra_fields(
+            &format!("sing-box TUN inbound {}", inbound.name()),
+            &tun.extra,
+        )?;
         ensure!(
-            tun.extra.is_empty(),
-            "sing-box TUN inbound {} has unsupported fields {:?}",
-            inbound.name(),
-            tun.extra.keys().collect::<Vec<_>>()
-        );
-        ensure!(
-            tun.route_exclude_address_set.is_none(),
+            tun.route_exclude_address_set
+                .as_ref()
+                .is_none_or(|value| !crate::config_compat::common::value_has_data(value)),
             "sing-box TUN inbound {} route_exclude_address_set requires rule-set data",
             inbound.name()
         );
@@ -1311,10 +1988,31 @@ impl SingBoxConfig {
             config.mtu = mtu;
         }
         config.bypass = route_value_strings(tun.route_exclude_address.as_ref())?;
-        for value in route_value_strings(tun.address.as_ref())? {
+        for value in &config.bypass {
+            validate_cidr(value).with_context(|| {
+                format!(
+                    "sing-box TUN inbound {} route_exclude_address",
+                    inbound.name()
+                )
+            })?;
+        }
+        let addresses = route_value_strings(tun.address.as_ref())?;
+        for value in &addresses {
+            validate_cidr(value)
+                .with_context(|| format!("sing-box TUN inbound {} address", inbound.name()))?;
             if value.contains(':') {
                 config.ipv6 = true;
             }
+        }
+        if !addresses.is_empty() {
+            // tun2proxy assigns the interface address itself and
+            // exposes no address knob; say so instead of silently
+            // pretending the configured address was applied.
+            tracing::warn!(
+                "sing-box TUN inbound {} address {:?} cannot be applied (tun2proxy assigns the TUN address); only IPv6 enablement was honoured",
+                inbound.name(),
+                addresses
+            );
         }
         Ok(Some(config))
     }
@@ -1357,14 +2055,33 @@ fn ensure_disabled_reality(name: &str, tls: &SingBoxTlsOptions) -> Result<()> {
 }
 
 fn ensure_supported_network(format: &str, name: &str, network: Option<&str>) -> Result<()> {
-    let network = network.unwrap_or_default().trim();
-    ensure!(
-        network.is_empty()
-            || network.eq_ignore_ascii_case("tcp")
-            || network.eq_ignore_ascii_case("udp"),
-        "{format} profile {name} uses network {network}; Aerion supports sing-box tcp or udp network selection"
-    );
+    // Same spelling set as tcp_udp_network (audit14 L-14):
+    // both/tcp+udp/tcp,udp/tcp_and_udp are accepted everywhere
+    // or nowhere, never protocol-dependent.
+    tcp_udp_network(format, name, network)?;
     Ok(())
+}
+
+/// Mieru network vs transport consistency (audit14 L-15).
+/// `network` selects relayed traffic, `transport` is the
+/// underlay. Returns the UDP-relay toggle for outbound use.
+/// network:"udp" + transport:"udp" is a legal UDP-only
+/// service; network:"tcp" + transport:"udp" contradicts
+/// itself and fails loudly instead of silently widening.
+fn mieru_network_udp(name: &str, network: Option<&str>, transport: &str) -> Result<bool> {
+    let underlay_udp = crate::mieru::MieruTransport::parse(transport)
+        .map(|t| t == crate::mieru::MieruTransport::Udp)
+        .unwrap_or(false);
+    let (tcp, udp) = tcp_udp_network("sing-box Mieru", name, network)?;
+    ensure!(
+        udp || !underlay_udp,
+        "sing-box Mieru {name} sets network tcp with transport udp; the UDP underlay contradicts tcp-only network selection"
+    );
+    ensure!(
+        tcp || underlay_udp,
+        "sing-box Mieru {name} sets network udp (UDP-only) with transport tcp; Aerion cannot disable TCP relay for this protocol, remove network or set transport udp"
+    );
+    Ok(udp)
 }
 
 fn tcp_udp_network(format: &str, name: &str, network: Option<&str>) -> Result<(bool, bool)> {
@@ -1382,11 +2099,26 @@ fn tcp_udp_network(format: &str, name: &str, network: Option<&str>) -> Result<(b
     }
 }
 
-fn network_allows_udp(network: Option<&str>) -> bool {
-    !network
-        .unwrap_or_default()
-        .trim()
-        .eq_ignore_ascii_case("tcp")
+/// sing-box `network` is a tcp/udp selection, never a
+/// transport kind (audit13 M-F). Protocols whose Aerion config
+/// has only a `udp` toggle cannot honour udp-only (TCP off):
+/// reject it loudly instead of silently serving both, and
+/// reject illegal values instead of treating them as dual.
+fn network_allows_udp(format: &str, name: &str, network: Option<&str>) -> Result<bool> {
+    let (tcp, udp) = tcp_udp_network(format, name, network)?;
+    ensure!(
+        tcp,
+        "{format} {name} sets network udp (UDP-only); Aerion cannot disable TCP for this protocol, remove network or set it to tcp"
+    );
+    Ok(udp)
+}
+
+/// QUIC-native protocols (Hysteria/Hysteria2/TUIC): the
+/// transport is UDP-only by construction, so network:"udp"
+/// is honoured as-is and network:"tcp" disables UDP relay.
+fn network_udp_native(format: &str, name: &str, network: Option<&str>) -> Result<bool> {
+    let (_tcp, udp) = tcp_udp_network(format, name, network)?;
+    Ok(udp)
 }
 
 fn naive_inbound_network(name: &str, network: Option<&str>) -> Result<(bool, bool)> {
@@ -1410,30 +2142,100 @@ fn vless_transport_config(
     name: &str,
     network: Option<&str>,
     transport: Option<&Value>,
+    // Whether the caller's config has a real UDP toggle that
+    // honours network:"tcp" (clients do, servers do not).
+    udp_toggle: bool,
 ) -> Result<VlessTransportConfig> {
-    let network = network.unwrap_or_default();
+    // `network` selects tcp/udp only (audit13 M-F): it must
+    // never be fed to the transport-kind parser, where
+    // network:"udp" failed the whole config and
+    // network:"ws" silently widened UDP. Transport kind
+    // comes from transport.type alone.
+    if !network_allows_udp(format, name, network)? && !udp_toggle {
+        tracing::warn!(
+            profile = name,
+            "{format} profile sets network tcp; this server has no UDP toggle, UDP relay stays available"
+        );
+    }
     if let Some(Value::Object(map)) = transport {
         if map.is_empty() {
-            return VlessTransportConfig::from_network(network, None, None, Vec::new());
+            return VlessTransportConfig::from_network("tcp", None, None, Vec::new());
         }
         let options: SingBoxTransportOptions =
             serde_json::from_value(Value::Object(map.clone()))
                 .with_context(|| format!("parse {format} VLESS {name} transport"))?;
         ensure_no_extra_fields(&format!("{format} VLESS {name} transport"), &options.extra)?;
         let kind = if options.kind.trim().is_empty() {
-            network
+            "tcp"
         } else {
             options.kind.as_str()
         };
-        let host = options.host.or_else(|| {
-            options
-                .headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case("host"))
-                .map(|(_, value)| value.clone())
-        });
+        // Fields that belong to a different transport kind must
+        // not be silently dropped (a ws path written under
+        // service_name, headers on a tcp transport, ...).
+        let kind_lower = kind.trim().to_ascii_lowercase();
+        let non_empty = |value: &Option<String>| {
+            value
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        match kind_lower.as_str() {
+            "" | "tcp" | "raw" => ensure!(
+                !non_empty(&options.path)
+                    && !non_empty(&options.service_name)
+                    && !non_empty(&options.host)
+                    && !non_empty(&options.mode)
+                    && options.headers.is_empty(),
+                "{format} VLESS {name} transport sets path/service_name/host/mode/headers on a tcp transport"
+            ),
+            "grpc" => {
+                ensure!(
+                    !non_empty(&options.mode),
+                    "{format} VLESS {name} transport sets mode on a grpc transport"
+                );
+                ensure!(
+                    !(non_empty(&options.service_name)
+                        && non_empty(&options.path)
+                        && options.service_name != options.path),
+                    "{format} VLESS {name} transport sets both service_name and a different path"
+                );
+            }
+            "xhttp" | "splithttp" => ensure!(
+                !non_empty(&options.service_name),
+                "{format} VLESS {name} transport sets service_name on an xhttp transport"
+            ),
+            "ws" | "websocket" | "httpupgrade" | "h2" | "http" | "http2" => ensure!(
+                !non_empty(&options.service_name) && !non_empty(&options.mode),
+                "{format} VLESS {name} transport sets service_name/mode on a {kind_lower} transport"
+            ),
+            _ => {}
+        }
+        // audit17 L16: empty host/service_name are placeholders
+        // (fall back), and a headers Host conflicting with
+        // transport.host must not be sent alongside it.
+        let mut headers = options.headers;
+        let header_host = headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("host"))
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.trim().is_empty());
+        let host = options
+            .host
+            .filter(|value| !value.trim().is_empty())
+            .or(header_host.clone());
+        if let (Some(host), Some(header_host)) = (&host, &header_host)
+            && !host.eq_ignore_ascii_case(header_host)
+        {
+            tracing::warn!(
+                "{format} VLESS {name} transport host {host:?} conflicts with headers Host {header_host:?}; using transport host"
+            );
+            headers.retain(|key, _| !key.eq_ignore_ascii_case("host"));
+        }
         let path = if kind.eq_ignore_ascii_case("grpc") {
-            options.service_name.or(options.path)
+            options
+                .service_name
+                .filter(|value| !value.trim().is_empty())
+                .or(options.path)
         } else {
             options.path
         };
@@ -1441,7 +2243,7 @@ fn vless_transport_config(
             return VlessTransportConfig::xhttp_with_extra(
                 path,
                 host,
-                options.headers.into_iter().collect(),
+                headers.into_iter().collect(),
                 options.mode,
                 options.xhttp_extra.as_ref(),
             );
@@ -1450,16 +2252,11 @@ fn vless_transport_config(
             options.xhttp_extra.is_none(),
             "{format} VLESS {name} transport sets XHTTP extra on a non-XHTTP transport"
         );
-        return VlessTransportConfig::from_network(
-            kind,
-            path,
-            host,
-            options.headers.into_iter().collect(),
-        );
+        return VlessTransportConfig::from_network(kind, path, host, headers.into_iter().collect());
     } else if transport.is_some() {
         bail!("{format} VLESS {name} transport must be an object");
     }
-    VlessTransportConfig::from_network(network, None, None, Vec::new())
+    VlessTransportConfig::from_network("tcp", None, None, Vec::new())
 }
 
 fn ensure_multiplex_disabled(
@@ -1478,9 +2275,9 @@ fn ensure_multiplex_disabled(
                     .protocol
                     .as_deref()
                     .is_none_or(|protocol| protocol.trim().is_empty())
-                && multiplex.max_connections.is_none()
-                && multiplex.min_streams.is_none()
-                && multiplex.max_streams.is_none()
+                && multiplex.max_connections.is_none_or(|v| v == 0)
+                && multiplex.min_streams.is_none_or(|v| v == 0)
+                && multiplex.max_streams.is_none_or(|v| v == 0)
                 && !multiplex.padding
                 && multiplex.brutal.is_none(),
             "{format} profile {name} sets multiplex options that this inbound does not support"
@@ -1496,6 +2293,10 @@ fn ensure_multiplex_disabled(
 }
 
 fn ensure_no_alpn(format: &str, name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     let values = alpn_values(alpn);
     ensure!(
         values.is_empty(),
@@ -1511,6 +2312,10 @@ fn ensure_vless_alpn(
     transport: &VlessTransportConfig,
     alpn: Option<&OneOrManyStrings>,
 ) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     if matches!(
         transport.kind,
         VlessTransportKind::Http2 | VlessTransportKind::Grpc
@@ -1537,6 +2342,10 @@ fn ensure_vless_alpn(
 }
 
 fn ensure_hy2_alpn(format: &str, name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     let values = alpn_values(alpn);
     ensure!(
         values.is_empty() || (values.len() == 1 && values[0].eq_ignore_ascii_case("h3")),
@@ -1547,6 +2356,10 @@ fn ensure_hy2_alpn(format: &str, name: &str, alpn: Option<&OneOrManyStrings>) ->
 }
 
 fn ensure_tuic_alpn(format: &str, name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     let values = alpn_values(alpn);
     ensure!(
         values.is_empty() || values.iter().any(|value| value.eq_ignore_ascii_case("h3")),
@@ -1557,6 +2370,10 @@ fn ensure_tuic_alpn(format: &str, name: &str, alpn: Option<&OneOrManyStrings>) -
 }
 
 fn ensure_http_alpn(format: &str, name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     let values = alpn_values(alpn);
     ensure!(
         values.is_empty() || (values.len() == 1 && values[0].eq_ignore_ascii_case("http/1.1")),
@@ -1566,12 +2383,61 @@ fn ensure_http_alpn(format: &str, name: &str, alpn: Option<&OneOrManyStrings>) -
     Ok(())
 }
 
+fn ensure_anytls_alpn(format: &str, name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
+    let values = alpn_values(alpn);
+    ensure!(
+        values.iter().all(|v| v.eq_ignore_ascii_case("h2")),
+        "{format} AnyTLS {name} sets ALPN {values:?}; Aerion AnyTLS uses h2"
+    );
+    Ok(())
+}
+
+fn ensure_hysteria1_alpn(format: &str, name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
+    let values = alpn_values(alpn);
+    ensure!(
+        values.is_empty() || (values.len() == 1 && values[0].eq_ignore_ascii_case("h3")),
+        "{format} Hysteria {name} sets ALPN {values:?}; Aerion Hysteria uses h3"
+    );
+    Ok(())
+}
+
+fn ensure_naive_outbound_alpn(
+    name: &str,
+    alpn: Option<&OneOrManyStrings>,
+    quic: bool,
+) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
+    for value in alpn_values(alpn) {
+        let lower = value.to_ascii_lowercase();
+        ensure!(
+            (quic && lower == "h3") || (!quic && matches!(lower.as_str(), "h2" | "http/1.1")),
+            "sing-box Naive outbound {name} sets ALPN {value}; Aerion Naive client uses h2/http/1.1 on TCP and h3 on QUIC"
+        );
+    }
+    Ok(())
+}
+
 fn ensure_naive_inbound_alpn(
     name: &str,
     alpn: Option<&OneOrManyStrings>,
     tcp: bool,
     quic: bool,
 ) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     for value in alpn_values(alpn) {
         let lower = value.to_ascii_lowercase();
         ensure!(
@@ -1744,18 +2610,18 @@ fn singbox_uot_enabled(protocol: &str, name: &str, value: Option<&Value>) -> Res
     if !enabled {
         return Ok(false);
     }
-    if let Some(Value::Object(map)) = value {
-        if let Some(version) = map.get("version") {
-            let is_v2 = match version {
-                Value::Number(number) => number.as_u64() == Some(2),
-                Value::String(text) => text.trim() == "2",
-                _ => false,
-            };
-            ensure!(
-                is_v2,
-                "sing-box {protocol} outbound {name} sets udp_over_tcp version {version}; Aerion UDP-over-TCP uses version 2 framing"
-            );
-        }
+    if let Some(Value::Object(map)) = value
+        && let Some(version) = map.get("version")
+    {
+        let is_v2 = match version {
+            Value::Number(number) => number.as_u64() == Some(2),
+            Value::String(text) => text.trim() == "2",
+            _ => false,
+        };
+        ensure!(
+            is_v2,
+            "sing-box {protocol} outbound {name} sets udp_over_tcp version {version}; Aerion UDP-over-TCP uses version 2 framing"
+        );
     }
     Ok(true)
 }
@@ -1774,11 +2640,73 @@ fn json_value_non_empty_option(value: Option<&Value>) -> bool {
     value.map(json_value_non_empty).unwrap_or(false)
 }
 
-fn value_path(value: Option<&Value>) -> Option<PathBuf> {
+fn value_path(value: Option<&Value>) -> Result<Option<PathBuf>> {
     match value {
-        Some(Value::String(value)) if !value.trim().is_empty() => Some(PathBuf::from(value)),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(PathBuf::from(value))),
+        Some(Value::String(_)) => Ok(None),
         Some(Value::Array(values)) if values.len() == 1 => value_path(values.first()),
-        _ => None,
+        Some(Value::Array(values)) if values.is_empty() => Ok(None),
+        // More than one path where exactly one identity file is
+        // expected: previously this silently became None and a
+        // co-configured inline certificate took over.
+        Some(other) => bail!("sing-box TLS path must be a single string path, got {other}"),
+    }
+}
+
+fn validate_cidr(value: &str) -> Result<()> {
+    let (address, prefix) = match value.trim().split_once('/') {
+        Some((address, prefix)) => (
+            address
+                .trim()
+                .parse::<IpAddr>()
+                .with_context(|| format!("invalid CIDR address {value}"))?,
+            Some(
+                prefix
+                    .trim()
+                    .parse::<u8>()
+                    .with_context(|| format!("invalid CIDR prefix {value}"))?,
+            ),
+        ),
+        None => (
+            value
+                .trim()
+                .parse::<IpAddr>()
+                .with_context(|| format!("invalid CIDR address {value}"))?,
+            None,
+        ),
+    };
+    if let Some(prefix) = prefix {
+        let max = if address.is_ipv4() { 32 } else { 128 };
+        ensure!(
+            prefix <= max,
+            "CIDR prefix {prefix} exceeds /{max} in {value}"
+        );
+    }
+    Ok(())
+}
+
+/// Like `route_value_strings` but never comma-splits: domain
+/// regexes legitimately contain commas (`a{1,3}`).
+fn route_value_strings_no_split(value: Option<&Value>) -> Result<Vec<String>> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(value)) if !value.trim().is_empty() => {
+            Ok(vec![value.trim().to_string()])
+        }
+        Some(Value::String(_)) => Ok(Vec::new()),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .context("sing-box route array value must contain strings")
+            })
+            .collect(),
+        Some(_) => bail!("sing-box route value must be a string or array"),
     }
 }
 
@@ -1865,8 +2793,8 @@ fn singbox_tls_server_identity(
     protocol: &str,
     name: &str,
 ) -> Result<(PathBuf, PathBuf, Vec<String>, Option<String>)> {
-    let cert_path = value_path(tls.certificate_path.as_ref());
-    let key_path = value_path(tls.key_path.as_ref());
+    let cert_path = value_path(tls.certificate_path.as_ref())?;
+    let key_path = value_path(tls.key_path.as_ref())?;
     let certificates = value_strings(tls.certificate.as_ref())?;
     let key = value_strings(tls.key.as_ref())?.into_iter().next();
     ensure!(
@@ -1876,6 +2804,14 @@ fn singbox_tls_server_identity(
     ensure!(
         key_path.is_some() || key.is_some(),
         "sing-box {protocol} inbound {name} is missing key_path or key"
+    );
+    ensure!(
+        cert_path.is_none() || certificates.is_empty(),
+        "sing-box {protocol} inbound {name} sets both certificate_path and certificate"
+    );
+    ensure!(
+        key_path.is_none() || key.is_none(),
+        "sing-box {protocol} inbound {name} sets both key_path and key"
     );
     Ok((
         cert_path.unwrap_or_default(),

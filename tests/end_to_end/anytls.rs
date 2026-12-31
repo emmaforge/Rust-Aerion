@@ -21,6 +21,7 @@ async fn heartbeat_preserves_partial_frames_and_revocation_closes_idle_sessions(
     let server = tokio::spawn(aerion::run_server_listener_with_core(
         listener,
         ServerConfig {
+            allow_private_destinations: true,
             listen: addr,
             password: "secret".into(),
             users: Vec::new(),
@@ -31,6 +32,7 @@ async fn heartbeat_preserves_partial_frames_and_revocation_closes_idle_sessions(
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 1,
             ech: None,
+            multiplex: Default::default(),
         },
         core.clone(),
     ));
@@ -99,6 +101,7 @@ async fn fin_and_connection_close_interrupt_rate_limited_streams() -> Result<()>
     let server = tokio::spawn(aerion::run_server_listener_with_core(
         listener,
         ServerConfig {
+            allow_private_destinations: true,
             listen: addr,
             password: "secret".into(),
             users: Vec::new(),
@@ -109,6 +112,7 @@ async fn fin_and_connection_close_interrupt_rate_limited_streams() -> Result<()>
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
             ech: None,
+            multiplex: Default::default(),
         },
         core.clone(),
     ));
@@ -143,7 +147,7 @@ async fn fin_and_connection_close_interrupt_rate_limited_streams() -> Result<()>
                 read_frame(&mut stream).await?.cmd,
                 aerion::protocol::CMD_SYNACK
             );
-            let (mut target, _) = target_listener.accept().await?;
+            let (target, _) = target_listener.accept().await?;
             // The limiter admits a minimum 64 KiB burst instantly
             // (xbnode parity), so the payload must exceed the burst
             // for forwarding to actually queue in the limiter.
@@ -252,6 +256,7 @@ async fn socks_client_reaches_tcp_target_through_aerion_server() -> Result<()> {
     let server_task = tokio::spawn(run_server_listener(
         server_listener,
         ServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             password: "unused-password".to_string(),
             users: vec!["test-password".to_string()],
@@ -262,6 +267,7 @@ async fn socks_client_reaches_tcp_target_through_aerion_server() -> Result<()> {
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
             ech: None,
+            multiplex: Default::default(),
         },
     ));
 
@@ -270,6 +276,7 @@ async fn socks_client_reaches_tcp_target_through_aerion_server() -> Result<()> {
     let client_task = tokio::spawn(run_client_listener(
         client_listener,
         ClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".to_string(),
             server_port: server_addr.port(),
@@ -283,6 +290,7 @@ async fn socks_client_reaches_tcp_target_through_aerion_server() -> Result<()> {
             pinned_cert_sha256: vec![ca_cert_sha256],
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
+            multiplex: Default::default(),
         },
         None,
     ));
@@ -335,6 +343,7 @@ async fn anytls_server_rejects_tls_early_data() -> Result<()> {
     let server_task = tokio::spawn(run_server_listener(
         server_listener,
         ServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             password: "test-password".to_string(),
             users: Vec::new(),
@@ -345,6 +354,7 @@ async fn anytls_server_rejects_tls_early_data() -> Result<()> {
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
             ech: None,
+            multiplex: Default::default(),
         },
     ));
 
@@ -391,6 +401,7 @@ async fn anytls_server_finishes_when_tcp_target_fins() -> Result<()> {
     let server_task = tokio::spawn(run_server_listener(
         server_listener,
         ServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             password: "test-password".to_string(),
             users: Vec::new(),
@@ -401,6 +412,7 @@ async fn anytls_server_finishes_when_tcp_target_fins() -> Result<()> {
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
             ech: None,
+            multiplex: Default::default(),
         },
     ));
 
@@ -409,6 +421,7 @@ async fn anytls_server_finishes_when_tcp_target_fins() -> Result<()> {
     let client_task = tokio::spawn(run_client_listener(
         client_listener,
         ClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".to_string(),
             server_port: server_addr.port(),
@@ -422,6 +435,7 @@ async fn anytls_server_finishes_when_tcp_target_fins() -> Result<()> {
             pinned_cert_sha256: Vec::new(),
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
+            multiplex: Default::default(),
         },
         None,
     ));

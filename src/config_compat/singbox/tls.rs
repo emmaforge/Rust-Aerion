@@ -57,7 +57,22 @@ impl SingBoxTlsOptions {
         ensure_disabled_utls(name, self)?;
         if !allow_reality {
             ensure_disabled_reality(name, self)?;
+            // server_name is only meaningful as the REALITY
+            // server name on an inbound; elsewhere it was
+            // silently dropped.
+            ensure!(
+                self.server_name
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty()),
+                "sing-box {protocol} inbound {name} sets tls.server_name without REALITY"
+            );
         }
+        // Client-side verification switches have no server
+        // meaning and must not be silently ignored.
+        ensure!(
+            !self.insecure && !self.disable_system_root,
+            "sing-box {protocol} inbound {name} sets tls.insecure/disable_system_root, which are client-side options"
+        );
         if tls_disabled {
             ensure!(
                 !json_value_non_empty_option(self.certificate_path.as_ref())
@@ -76,11 +91,10 @@ impl SingBoxTlsOptions {
         name: &str,
         direction: &str,
     ) -> Result<()> {
-        ensure!(
-            self.extra.is_empty(),
-            "sing-box {protocol} {direction} {name} tls has unsupported fields {:?}",
-            self.extra.keys().collect::<Vec<_>>()
-        );
+        ensure_no_extra_fields(
+            &format!("sing-box {protocol} {direction} {name} tls has unsupported fields"),
+            &self.extra,
+        )?;
         for (field, value, reason) in [
             (
                 "engine",
@@ -247,11 +261,21 @@ impl SingBoxTlsOptions {
                 && reality.max_time_difference.is_none(),
             "sing-box outbound {name} sets REALITY server-only fields"
         );
-        let short_id = reality
+        let short_ids = reality
             .short_id
             .as_ref()
-            .and_then(|short_id| short_id.to_vec().into_iter().next())
+            .map(|short_id| short_id.to_vec())
             .unwrap_or_default();
+        if short_ids.len() > 1 {
+            // A client presents exactly one short_id; a list is
+            // server-side config. Warn instead of silently
+            // dropping the rest.
+            tracing::warn!(
+                "sing-box REALITY outbound {name} lists {} short_ids; client uses the first",
+                short_ids.len()
+            );
+        }
+        let short_id = short_ids.into_iter().next().unwrap_or_default();
         Ok(Some(RealityClientConfig::from_strings(
             reality.public_key.as_deref().with_context(|| {
                 format!("sing-box REALITY outbound {name} is missing public_key")
@@ -263,22 +287,14 @@ impl SingBoxTlsOptions {
 
 impl SingBoxUtlsOptions {
     pub(super) fn reject_unsupported_fields(&self, owner: &str) -> Result<()> {
-        ensure!(
-            self.extra.is_empty(),
-            "{owner} has unsupported fields {:?}",
-            self.extra.keys().collect::<Vec<_>>()
-        );
+        ensure_no_extra_fields(&format!("{owner} has unsupported fields"), &self.extra)?;
         Ok(())
     }
 }
 
 impl SingBoxRealityOptions {
     pub(super) fn reject_unsupported_fields(&self, owner: &str) -> Result<()> {
-        ensure!(
-            self.extra.is_empty(),
-            "{owner} has unsupported fields {:?}",
-            self.extra.keys().collect::<Vec<_>>()
-        );
+        ensure_no_extra_fields(&format!("{owner} has unsupported fields"), &self.extra)?;
         if let Some(handshake) = &self.handshake {
             handshake.reject_unsupported_fields(&format!("{owner}.handshake"))?;
         }
@@ -288,11 +304,7 @@ impl SingBoxRealityOptions {
 
 impl SingBoxRealityHandshake {
     pub(super) fn reject_unsupported_fields(&self, owner: &str) -> Result<()> {
-        ensure!(
-            self.extra.is_empty(),
-            "{owner} has unsupported fields {:?}",
-            self.extra.keys().collect::<Vec<_>>()
-        );
+        ensure_no_extra_fields(&format!("{owner} has unsupported fields"), &self.extra)?;
         Ok(())
     }
 }

@@ -115,3 +115,89 @@ fn lookup_trojan_credential_resolves_many_users_and_rotation() {
         Some("alice-rotated")
     );
 }
+
+/// M9: one packet's send failure (invalid target, rejected in
+/// the routing decision) drops that packet, not the
+/// association; the next packet still relays, and the
+/// association then closes on idle.
+#[tokio::test]
+async fn udp_single_packet_error_then_idle_close() -> Result<()> {
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // UDP echo target.
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let echo_addr = echo.local_addr()?;
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 2048];
+        while let Ok((read, from)) = echo.recv_from(&mut buffer).await {
+            let _ = echo.send_to(&buffer[..read], from).await;
+        }
+    });
+    let router = Arc::new(crate::server_routing::ServerRouter::new(
+        crate::routing::RouteTable::default(),
+        BTreeMap::new(),
+    ));
+    let core = ProxyCore::new(vec![crate::core::CoreUser::password("u", "p")])?;
+    core.set_server_router(Some(router));
+    let session = core.open_session("u").await?;
+
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let relay = tokio::spawn(relay_trojan_udp_with_idle_timeout(
+        server,
+        session,
+        std::time::Duration::from_millis(400),
+    ));
+
+    // Bad packet first: invalid domain, send fails, dropped.
+    // Hand-built: encode now refuses invalid domains, but a
+    // hostile peer can still put one on the wire.
+    let mut bad = vec![ATYP_DOMAIN, 12];
+    bad.extend_from_slice(b"bad..example");
+    bad.extend_from_slice(&53u16.to_be_bytes());
+    bad.extend_from_slice(&4u16.to_be_bytes());
+    bad.extend_from_slice(b"\r\nnope");
+    client.write_all(&bad).await?;
+    // Then a good packet to the echo: must still relay.
+    let good = encode_trojan_udp_packet(&ProxyTarget::Ip(echo_addr), b"ping")?;
+    client.write_all(&good).await?;
+    let packet = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_trojan_udp_packet(&mut client),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("echo reply timed out"))??
+    .expect("reply packet");
+    assert_eq!(packet.payload, b"ping");
+    assert_eq!(packet.target, ProxyTarget::Ip(echo_addr));
+
+    // Silence now: the association closes on idle (Ok), it does
+    // not pin forever.
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), relay)
+        .await
+        .map_err(|_| anyhow::anyhow!("idle association did not close"))?
+        .expect("relay task panicked");
+    result?;
+    // Client stream is closed by the relay ending.
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut byte))
+        .await
+        .map_err(|_| anyhow::anyhow!("client stream not closed after idle"))??;
+    assert_eq!(read, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn udp_associate_placeholder_and_connect_port_zero() -> Result<()> {
+    // Standard placeholder 0.0.0.0:0 must parse as associate.
+    let mut bytes = vec![CMD_UDP_ASSOCIATE, ATYP_IPV4, 0, 0, 0, 0, 0, 0];
+    bytes.extend_from_slice(b"\r\n");
+    assert!(matches!(
+        read_trojan_request(&mut bytes.as_slice()).await?,
+        TrojanRequest::UdpAssociate
+    ));
+    // CONNECT to port 0 stays rejected.
+    let mut bytes = vec![CMD_CONNECT, ATYP_IPV4, 127, 0, 0, 1, 0, 0];
+    bytes.extend_from_slice(b"\r\n");
+    assert!(read_trojan_request(&mut bytes.as_slice()).await.is_err());
+    Ok(())
+}

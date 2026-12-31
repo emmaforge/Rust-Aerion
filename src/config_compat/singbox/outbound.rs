@@ -25,27 +25,27 @@ impl SingBoxOutbound {
     pub fn to_client_config(&self, listen: SocketAddr) -> Result<SingBoxClientConfig> {
         match self.kind.trim().to_ascii_lowercase().as_str() {
             "direct" => {
-                ensure!(
-                    self.fields.is_empty(),
-                    "sing-box direct outbound {} has unsupported fields {:?}",
-                    self.name(),
-                    self.fields.keys().collect::<Vec<_>>()
-                );
+                // Placeholder-aware (audit15 L-20), matching
+                // ensure_no_extra_fields elsewhere.
+                ensure_no_extra_fields(
+                    &format!("sing-box direct outbound {}", self.name()),
+                    &self.fields,
+                )?;
                 Ok(SingBoxClientConfig::Route(RouteClientConfig {
                     listen,
                     default: RouteDecision::Direct,
+                    private_block: false,
                 }))
             }
             "block" => {
-                ensure!(
-                    self.fields.is_empty(),
-                    "sing-box block outbound {} has unsupported fields {:?}",
-                    self.name(),
-                    self.fields.keys().collect::<Vec<_>>()
-                );
+                ensure_no_extra_fields(
+                    &format!("sing-box block outbound {}", self.name()),
+                    &self.fields,
+                )?;
                 Ok(SingBoxClientConfig::Route(RouteClientConfig {
                     listen,
                     default: RouteDecision::Block,
+                    private_block: false,
                 }))
             }
             "shadowsocks" | "ss" => Ok(SingBoxClientConfig::Shadowsocks(
@@ -115,17 +115,20 @@ impl SingBoxOutbound {
 
 impl SingBoxSelectorOutbound {
     fn selected_target(&self, name: &str) -> Result<String> {
+        // audit18 L28: same trim/filter as urltest.
+        let outbounds = self
+            .outbounds
+            .iter()
+            .map(|outbound| outbound.trim())
+            .filter(|outbound| !outbound.is_empty())
+            .collect::<Vec<_>>();
         ensure!(
-            !self.outbounds.is_empty(),
+            !outbounds.is_empty(),
             "sing-box selector outbound {name} has no outbounds"
         );
+        ensure_no_extra_fields(&format!("sing-box selector outbound {name}"), &self.extra)?;
         ensure!(
-            self.extra.is_empty(),
-            "sing-box selector outbound {name} has unsupported fields {:?}",
-            self.extra.keys().collect::<Vec<_>>()
-        );
-        ensure!(
-            self.interrupt_exist_connections.is_none(),
+            self.interrupt_exist_connections != Some(true), // audit16 L12: explicit false is the default, only true needs runtime state
             "sing-box selector outbound {name} interrupt_exist_connections requires runtime selector state"
         );
         let target = self
@@ -133,9 +136,9 @@ impl SingBoxSelectorOutbound {
             .as_deref()
             .map(str::trim)
             .filter(|default| !default.is_empty())
-            .unwrap_or(&self.outbounds[0]);
+            .unwrap_or(outbounds[0]);
         ensure!(
-            self.outbounds.iter().any(|outbound| outbound == target),
+            outbounds.contains(&target),
             "sing-box selector outbound {name} default {target} is not listed in outbounds"
         );
         Ok(target.to_string())
@@ -144,11 +147,7 @@ impl SingBoxSelectorOutbound {
 
 impl SingBoxUrlTestOutbound {
     fn static_target(&self, name: &str) -> Result<String> {
-        ensure!(
-            self.extra.is_empty(),
-            "sing-box urltest outbound {name} has unsupported fields {:?}",
-            self.extra.keys().collect::<Vec<_>>()
-        );
+        ensure_no_extra_fields(&format!("sing-box urltest outbound {name}"), &self.extra)?;
         for (field, value) in [
             ("url", &self.url),
             ("interval", &self.interval),
@@ -161,7 +160,7 @@ impl SingBoxUrlTestOutbound {
             );
         }
         ensure!(
-            self.interrupt_exist_connections.is_none(),
+            self.interrupt_exist_connections != Some(true), // audit16 L12: explicit false is the default, only true needs runtime state
             "sing-box urltest outbound {name} interrupt_exist_connections requires runtime policy state"
         );
         let outbounds = self
@@ -191,18 +190,35 @@ impl SingBoxShadowsocksOutbound {
             &self.extra,
         )?;
         let multiplex = multiplex_client_options("sing-box", name, self.multiplex.as_ref())?;
+        // audit17 L17/L18: empty plugin placeholders are absent.
         ensure!(
-            self.plugin.is_none() && self.plugin_opts.is_none(),
+            self.plugin
+                .as_ref()
+                .is_none_or(|p| { p.is_null() || p.as_str().is_some_and(|p| p.trim().is_empty()) })
+                && self.plugin_opts.as_ref().is_none_or(|p| {
+                    p.is_null() || p.as_str().is_some_and(|p| p.trim().is_empty())
+                }),
             "sing-box Shadowsocks outbound {name} sets SIP003 plugin; Aerion Shadowsocks does not implement plugins"
         );
         let udp_over_tcp = singbox_uot_enabled("Shadowsocks", name, self.udp_over_tcp.as_ref())?;
+        if udp_over_tcp
+            && self
+                .network
+                .as_deref()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("tcp"))
+        {
+            tracing::warn!(
+                outbound = name,
+                "sing-box Shadowsocks outbound sets network tcp with udp_over_tcp; UDP relay stays enabled via UDP-over-TCP"
+            );
+        }
         Ok(ShadowsocksClientConfig {
             listen,
             server_host: self.server.clone(),
             server_port: self.server_port,
             method: self.method.clone(),
             password: self.password.clone(),
-            udp: network_allows_udp(self.network.as_deref()) || udp_over_tcp,
+            udp: network_allows_udp("sing-box", name, self.network.as_deref())? || udp_over_tcp,
             udp_over_tcp,
             multiplex,
             mux_pool: None,
@@ -227,7 +243,10 @@ impl SingBoxSocksOutbound {
             server_host: self.server.clone(),
             server_port: self.server_port,
             username: self.username.clone().unwrap_or_default(),
-            password: self.password.clone().unwrap_or_default(),
+            password: crate::config_compat::common::warn_if_empty_credential(
+                "password",
+                self.password.clone().unwrap_or_default(),
+            ),
             udp,
         })
     }
@@ -263,7 +282,10 @@ impl SingBoxHttpOutbound {
             server_host: self.server.clone(),
             server_port: self.server_port,
             username: self.username.clone().unwrap_or_default(),
-            password: self.password.clone().unwrap_or_default(),
+            password: crate::config_compat::common::warn_if_empty_credential(
+                "password",
+                self.password.clone().unwrap_or_default(),
+            ),
             tls: tls_enabled,
             sni: sni_or_server(
                 self.tls.as_ref().and_then(|tls| tls.server_name.as_deref()),
@@ -302,6 +324,7 @@ impl SingBoxVlessOutbound {
             name,
             self.network.as_deref(),
             self.transport.as_ref(),
+            true,
         )?;
         let tls_enabled = self.tls.as_ref().map(|tls| tls.enabled).unwrap_or(false);
         let reality = if tls_enabled {
@@ -321,6 +344,14 @@ impl SingBoxVlessOutbound {
         .with_context(|| format!("sing-box VLESS outbound {name}"))?;
         if let Some(tls) = &self.tls {
             tls.ensure_supported_client_options("VLESS", name, true)?;
+            ensure!(
+                reality.is_none()
+                    || (!tls.insecure
+                        && !tls.disable_system_root
+                        && !json_value_non_empty_option(tls.certificate.as_ref())
+                        && !json_value_non_empty_option(tls.certificate_path.as_ref())),
+                "sing-box VLESS outbound {name} sets tls.insecure/CA options with REALITY; REALITY authentication does not use them"
+            );
             if tls_enabled || reality.is_some() {
                 ensure_vless_alpn("sing-box", name, &transport, tls.alpn.as_ref())?;
             } else {
@@ -339,20 +370,27 @@ impl SingBoxVlessOutbound {
                 self.tls.as_ref().and_then(|tls| tls.server_name.as_deref()),
                 &self.server,
             ),
-            insecure: if tls_enabled {
+            insecure: if tls_enabled && reality.is_none() {
                 self.tls.as_ref().map(|tls| tls.insecure).unwrap_or(false)
             } else {
                 false
             },
-            ca_cert_paths: value_paths(
-                self.tls
-                    .as_ref()
-                    .and_then(|tls| tls.certificate_path.as_ref()),
-            )?,
-            ca_certificates: value_strings(
-                self.tls.as_ref().and_then(|tls| tls.certificate.as_ref()),
-            )?,
+            ca_cert_paths: if reality.is_some() {
+                Vec::new()
+            } else {
+                value_paths(
+                    self.tls
+                        .as_ref()
+                        .and_then(|tls| tls.certificate_path.as_ref()),
+                )?
+            },
+            ca_certificates: if reality.is_some() {
+                Vec::new()
+            } else {
+                value_strings(self.tls.as_ref().and_then(|tls| tls.certificate.as_ref()))?
+            },
             disable_system_roots: tls_enabled
+                && reality.is_none()
                 && self
                     .tls
                     .as_ref()
@@ -365,7 +403,7 @@ impl SingBoxVlessOutbound {
                 .clone()
                 .unwrap_or_else(|| "xudp".to_string()),
             mux: self.mux,
-            udp: network_allows_udp(self.network.as_deref()),
+            udp: network_allows_udp("sing-box", name, self.network.as_deref())?,
             client_fingerprint: self
                 .tls
                 .as_ref()
@@ -393,6 +431,7 @@ impl SingBoxVmessOutbound {
             name,
             self.network.as_deref(),
             self.transport.as_ref(),
+            true,
         )?;
         ensure!(
             self.alter_id == 0,
@@ -420,7 +459,7 @@ impl SingBoxVmessOutbound {
             user_id: self.uuid.clone(),
             security: self.security.clone(),
             packet_encoding,
-            udp: network_allows_udp(self.network.as_deref()),
+            udp: network_allows_udp("sing-box", name, self.network.as_deref())?,
             tls: tls_enabled,
             sni: sni_or_server(server_name, &self.server),
             insecure: if tls_enabled {
@@ -468,6 +507,7 @@ impl SingBoxTrojanOutbound {
             name,
             self.network.as_deref(),
             self.transport.as_ref(),
+            true,
         )?;
         let tls = self
             .tls
@@ -480,6 +520,14 @@ impl SingBoxTrojanOutbound {
         tls.ensure_supported_client_options("Trojan", name, true)?;
         ensure_vless_alpn("sing-box", name, &transport, tls.alpn.as_ref())?;
         let reality = tls.reality_client_config(name)?;
+        ensure!(
+            reality.is_none()
+                || (!tls.insecure
+                    && !tls.disable_system_root
+                    && !json_value_non_empty_option(tls.certificate.as_ref())
+                    && !json_value_non_empty_option(tls.certificate_path.as_ref())),
+            "sing-box Trojan outbound {name} sets tls.insecure/CA options with REALITY; REALITY authentication does not use them"
+        );
         Ok(TrojanClientConfig {
             listen,
             server_host: self.server.clone(),
@@ -499,7 +547,7 @@ impl SingBoxTrojanOutbound {
             },
             disable_system_roots: reality.is_none() && tls.disable_system_root,
             pinned_cert_sha256: Vec::new(),
-            udp: network_allows_udp(self.network.as_deref()),
+            udp: network_allows_udp("sing-box", name, self.network.as_deref())?,
             client_fingerprint: tls.utls_fingerprint(name)?,
             reality,
             transport,
@@ -591,8 +639,16 @@ impl SingBoxHysteria2Outbound {
             obfs,
             obfs_password,
             upload_bandwidth: self.up_mbps,
-            download_bandwidth: self.down_mbps.or(self.down),
-            udp: network_allows_udp(self.network.as_deref()),
+            download_bandwidth: {
+                if let (Some(a), Some(b)) = (self.down_mbps, self.down) {
+                    ensure!(
+                        a == b,
+                        "sing-box Hysteria2 outbound {name} down_mbps and down conflict"
+                    );
+                }
+                self.down_mbps.or(self.down)
+            },
+            udp: network_udp_native("sing-box", name, self.network.as_deref())?,
             congestion_control: "bbr".to_string(),
         })
     }
@@ -610,6 +666,7 @@ impl SingBoxAnyTlsOutbound {
             "sing-box AnyTLS outbound {name} disables TLS; AnyTLS requires TLS"
         );
         tls.ensure_supported_client_options("AnyTLS", name, true)?;
+        ensure_anytls_alpn("sing-box", name, tls.alpn.as_ref())?;
         Ok(ClientConfig {
             listen,
             server_host: self.server.clone(),
@@ -624,6 +681,11 @@ impl SingBoxAnyTlsOutbound {
             pinned_cert_sha256: Vec::new(),
             padding_scheme: PaddingScheme::default_lines(),
             heartbeat_interval_secs: 30,
+            udp: network_allows_udp("sing-box AnyTLS outbound", name, self.network.as_deref())?,
+            multiplex: match &self.multiplex {
+                Some(multiplex) => multiplex.to_anytls_client_options("sing-box", name)?,
+                None => Default::default(),
+            },
         })
     }
 }
@@ -642,6 +704,7 @@ impl SingBoxMieruOutbound {
             password: self.password.clone(),
             hashed_password: None,
             mtu: self.mtu,
+            udp: mieru_network_udp(name, self.network.as_deref(), &self.transport)?,
             transport: MieruTransport::parse(&self.transport)?,
             traffic_pattern: MieruTrafficPattern::parse_pair(
                 self.traffic_pattern.as_deref(),
@@ -669,12 +732,48 @@ impl SingBoxNaiveOutbound {
             "sing-box Naive outbound {name} sets insecure_concurrency; Aerion Naive client does not implement speculative parallel connections"
         );
         let udp_over_tcp = singbox_uot_enabled("Naive", name, self.udp_over_tcp.as_ref())?;
+        // Naive network: tcp (h2) or udp/quic/h3/http3 (QUIC),
+        // matching the inbound mapping (audit14 M-E: udp used
+        // to leave QUIC off and silently serve h2-only).
+        // both-spellings cannot be honoured by the single-
+        // transport client and fail loudly.
+        let naive_network = self
+            .network
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        ensure!(
+            matches!(
+                naive_network.as_str(),
+                "" | "tcp" | "udp" | "quic" | "h3" | "http3"
+            ),
+            "sing-box Naive outbound {name} uses network {}; Aerion Naive client is single-transport, set network tcp (HTTP/2) or udp (QUIC)",
+            self.network.as_deref().unwrap_or_default()
+        );
+        ensure!(
+            !(self.quic && naive_network == "tcp"),
+            "sing-box Naive outbound {name} sets quic:true with network tcp; remove one"
+        );
+        if udp_over_tcp && naive_network == "tcp" {
+            tracing::warn!(
+                outbound = name,
+                "sing-box Naive outbound sets network tcp with udp_over_tcp; UDP relay stays enabled via UDP-over-TCP"
+            );
+        }
+        let naive_udp = naive_network != "tcp" || udp_over_tcp;
+        let naive_quic =
+            self.quic || matches!(naive_network.as_str(), "udp" | "quic" | "h3" | "http3");
+        ensure_naive_outbound_alpn(name, tls.alpn.as_ref(), naive_quic)?;
         Ok(NaiveClientConfig {
             listen,
             server_host: self.server.clone(),
             server_port: self.server_port,
             username: self.username.clone().unwrap_or_default(),
-            password: self.password.clone().unwrap_or_default(),
+            password: crate::config_compat::common::warn_if_empty_credential(
+                "password",
+                self.password.clone().unwrap_or_default(),
+            ),
             sni: sni_or_server(tls.server_name.as_deref(), &self.server),
             insecure: tls.insecure,
             ca_cert_paths: value_paths(tls.certificate_path.as_ref())?,
@@ -682,18 +781,9 @@ impl SingBoxNaiveOutbound {
             disable_system_roots: tls.disable_system_root,
             pinned_cert_sha256: Vec::new(),
             extra_headers: self.extra_headers.clone().into_iter().collect(),
+            udp: naive_udp,
             udp_over_tcp,
-            quic: self.quic
-                || self
-                    .network
-                    .as_deref()
-                    .map(|network| {
-                        matches!(
-                            network.to_ascii_lowercase().as_str(),
-                            "quic" | "h3" | "http3"
-                        )
-                    })
-                    .unwrap_or(false),
+            quic: naive_quic,
             quic_congestion_control: self
                 .quic_congestion_control
                 .clone()
@@ -741,7 +831,7 @@ impl SingBoxTuicOutbound {
             ca_certificates: value_strings(tls.certificate.as_ref())?,
             disable_system_roots: tls.disable_system_root,
             pinned_cert_sha256: Vec::new(),
-            udp: network_allows_udp(self.network.as_deref()),
+            udp: network_udp_native("sing-box", name, self.network.as_deref())?,
             udp_relay_mode: self
                 .udp_relay_mode
                 .clone()

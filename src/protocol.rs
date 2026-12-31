@@ -2,6 +2,47 @@ use crate::padding::{PADDING_CHECKPOINT, PaddingScheme};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha224, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Log a peer-supplied AnyTLS ALERT payload truncated and
+/// rate-limited (audit14 L-03): payloads can be 64KiB and an
+/// authenticated client could otherwise flood logs 1:1 (plus
+/// log injection via raw newlines). At most one line per
+/// second per side, suppressed count reported on the next.
+pub fn log_alert_limited(side: &'static str, payload: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CLIENT_LAST: AtomicU64 = AtomicU64::new(0);
+    static CLIENT_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    static SERVER_LAST: AtomicU64 = AtomicU64::new(0);
+    static SERVER_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    let (last, suppressed) = if side == "client" {
+        (&CLIENT_LAST, &CLIENT_SUPPRESSED)
+    } else {
+        (&SERVER_LAST, &SERVER_SUPPRESSED)
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = last.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 1
+        || last
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        suppressed.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let dropped = suppressed.swap(0, Ordering::Relaxed);
+    let text = String::from_utf8_lossy(&payload[..payload.len().min(256)]);
+    if dropped > 0 {
+        tracing::warn!(
+            "AnyTLS {side} alert ({} bytes, {dropped} suppressed): {text:?}",
+            payload.len()
+        );
+    } else {
+        tracing::warn!("AnyTLS {side} alert ({} bytes): {text:?}", payload.len());
+    }
+}
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const CMD_WASTE: u8 = 0;
@@ -18,10 +59,14 @@ pub const CMD_SERVER_SETTINGS: u8 = 10;
 pub const MAX_FRAME_PAYLOAD_LEN: usize = u16::MAX as usize;
 
 const FRAME_HEADER_LEN: usize = 7;
+/// audit27: per-writer cumulative WASTE budget across all
+/// scheme swaps/resets (one scheme caps at 256 KiB; real
+/// schemes total a few KiB).
+const MAX_PADDING_WASTE_TOTAL: usize = 1024 * 1024;
 const VECTORED_FRAME_MIN_PAYLOAD: usize = 32 * 1024;
-const CLIENT_NAME: &str = "aerion/0.1.0";
+const CLIENT_NAME: &str = concat!("aerion/", env!("CARGO_PKG_VERSION"));
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ProxyTarget {
     Ip(SocketAddr),
     Domain(String, u16),
@@ -55,6 +100,14 @@ impl ProxyTarget {
     /// it can reach a resolver, an authority-formatted request,
     /// or a log line.
     pub fn validate(&self) -> Result<()> {
+        ensure!(self.port() != 0, "target port must not be 0");
+        self.validate_host()
+    }
+
+    /// Host-only validation for placeholder targets that
+    /// legitimately carry port 0 (SOCKS UDP-associate bind
+    /// request, UOT magic target).
+    pub fn validate_host(&self) -> Result<()> {
         match self {
             ProxyTarget::Ip(_) => Ok(()),
             ProxyTarget::Domain(host, _) => validate_domain_target(host),
@@ -77,8 +130,11 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
         let s = v6.segments();
         // ::ffff:a.b.c.d => [0,0,0,0,0,ffff,hi,lo]
         // ::ffff:0:a.b.c.d => [0,0,0,0,ffff,0,hi,lo] (Shadowrocket)
+        // ::a.b.c.d (deprecated IPv4-compatible) => [0,0,0,0,0,0,hi,lo],
+        // excluding :: and ::1 which keep their v6 identity.
         if (s[..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff)
             || (s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0)
+            || (s[..6] == [0, 0, 0, 0, 0, 0] && (s[6] != 0 || s[7] > 1))
         {
             return IpAddr::V4(Ipv4Addr::new(
                 (s[6] >> 8) as u8,
@@ -89,6 +145,34 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
         }
     }
     ip
+}
+
+/// SOCKS UDP associate peer check, unified for every protocol:
+/// the sender IP must equal the control connection's peer IP,
+/// compared after canonicalisation (v4-mapped and Shadowrocket
+/// forms of the same address match). Fail-closed: when the
+/// control peer address is unavailable (`None`), no sender is
+/// allowed — the old `is_some_and(|ip| ip != peer)` shape
+/// skipped the check entirely in that case. Port migration
+/// policy (first-sender lock vs same-IP port move) stays
+/// per-protocol pending R13; this only gates the IP.
+pub fn udp_peer_allowed(control_ip: Option<IpAddr>, peer_ip: IpAddr) -> bool {
+    control_ip.is_some_and(|ip| canonical_ip(ip) == canonical_ip(peer_ip))
+}
+
+/// Bind address for a SOCKS UDP associate socket derived from
+/// the control connection's local address: an unspecified
+/// local address (listener on 0.0.0.0 / ::) must not expose the
+/// association on every interface, so it becomes loopback of
+/// the same family (`::` -> `::1`, not just the v4 case).
+/// A specific local address is kept so a LAN-facing control
+/// peer can reach the association.
+pub fn associate_bind_ip(local_ip: IpAddr) -> IpAddr {
+    match local_ip {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    }
 }
 
 /// Domain-target policy for proxy destinations.
@@ -195,6 +279,10 @@ pub struct PaddedFrameWriter<W> {
     padding: PaddingScheme,
     packet_counter: u32,
     send_padding: bool,
+    padding_resets: u32,
+    /// audit27: cumulative WASTE bytes this writer emitted;
+    /// scheme swaps must not reset the budget.
+    padding_waste_total: usize,
 }
 
 impl<W> PaddedFrameWriter<W>
@@ -207,6 +295,8 @@ where
             padding,
             packet_counter: 0,
             send_padding: true,
+            padding_resets: 0,
+            padding_waste_total: 0,
         }
     }
 
@@ -272,13 +362,34 @@ where
     }
 
     pub async fn write_payload_chunks(&mut self, stream_id: u32, payload: &[u8]) -> Result<()> {
+        self.write_payload_chunks_counted(stream_id, payload)
+            .await
+            .1
+    }
+
+    /// Like `write_payload_chunks`, but reports payload bytes in
+    /// fully-written frames before any failure, so billing can
+    /// refund exactly the undelivered remainder. A frame whose
+    /// write fails part-way counts as undelivered (the peer
+    /// cannot reassemble a partial frame).
+    pub async fn write_payload_chunks_counted(
+        &mut self,
+        stream_id: u32,
+        payload: &[u8],
+    ) -> (usize, Result<()>) {
+        let mut delivered = 0usize;
         let mut chunks = payload.chunks(MAX_FRAME_PAYLOAD_LEN).peekable();
         while let Some(chunk) = chunks.next() {
             let flush = chunks.peek().is_none();
-            self.write_frame_with_flush(CMD_PSH, stream_id, chunk, flush)
-                .await?;
+            if let Err(error) = self
+                .write_frame_with_flush(CMD_PSH, stream_id, chunk, flush)
+                .await
+            {
+                return (delivered, Err(error));
+            }
+            delivered += chunk.len();
         }
-        Ok(())
+        (delivered, Ok(()))
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
@@ -288,9 +399,50 @@ where
             .context("shutdown padded writer")
     }
 
-    pub fn update_padding_scheme(&mut self, raw: &str) -> Result<()> {
+    pub fn padding_raw_text(&self) -> String {
+        self.padding.raw_text()
+    }
+
+    pub fn padding_active(&self) -> bool {
+        self.send_padding
+    }
+
+    /// Returns whether padding is active under the new
+    /// scheme (false when the reset quota / WASTE budget is
+    /// exhausted, so callers must not record it as applied).
+    pub fn update_padding_scheme(&mut self, raw: &str) -> Result<bool> {
         self.padding = PaddingScheme::from_text(raw).context("parse padding scheme update")?;
-        Ok(())
+        // audit24 L24: a writer already past the old stop had
+        // send_padding=false forever, so the new scheme was
+        // recorded as applied but never used. Restart the
+        // packet counter so the new scheme actually applies.
+        // audit25 L24: cap counter resets per writer so an
+        // alternating-scheme server cannot re-arm WASTE every
+        // second; later updates swap scheme without resetting.
+        // audit26 L07: only a writer already past stop needs a
+        // counter reset; updates during the padding period swap
+        // scheme without burning the reset quota.
+        // audit27: "past stop" includes a counter already at
+        // or beyond the NEW scheme's stop during the padding
+        // period; otherwise the new scheme silently never
+        // applies while being recorded as applied.
+        // audit28: stop<=1 scheme can never pad (packet 1 is
+        // not < stop); do not burn a reset or report active.
+        if self.padding.stop() <= 1 {
+            self.send_padding = false;
+            return Ok(false);
+        }
+        let past_stop = !self.send_padding || self.packet_counter >= self.padding.stop();
+        if past_stop {
+            if self.padding_resets < 4 && self.padding_waste_total < MAX_PADDING_WASTE_TOTAL {
+                self.padding_resets += 1;
+                self.packet_counter = 0;
+                self.send_padding = true;
+            } else {
+                self.send_padding = false;
+            }
+        }
+        Ok(self.send_padding)
     }
 
     async fn write_packet(&mut self, mut payload: &[u8], flush: bool) -> Result<()> {
@@ -313,8 +465,12 @@ where
                             .context("write padded payload chunk")?;
                         payload = &payload[size..];
                     } else if !payload.is_empty() {
-                        if size > payload.len() + FRAME_HEADER_LEN {
+                        if size > payload.len() + FRAME_HEADER_LEN
+                            && self.padding_waste_total + (size - payload.len() - FRAME_HEADER_LEN)
+                                <= MAX_PADDING_WASTE_TOTAL
+                        {
                             let padding_len = size - payload.len() - FRAME_HEADER_LEN;
+                            self.padding_waste_total += padding_len;
                             let padding_frame = encode_frame(CMD_WASTE, 0, &vec![0u8; padding_len]);
                             let mut packet =
                                 Vec::with_capacity(payload.len() + padding_frame.len());
@@ -331,7 +487,8 @@ where
                                 .context("write payload")?;
                         }
                         payload = &[];
-                    } else {
+                    } else if self.padding_waste_total + size <= MAX_PADDING_WASTE_TOTAL {
+                        self.padding_waste_total += size;
                         let padding_frame = encode_frame(CMD_WASTE, 0, &vec![0u8; size]);
                         self.inner
                             .write_all(&padding_frame)
@@ -416,24 +573,41 @@ pub(crate) async fn read_auth_preface_hash<R: AsyncRead + Unpin>(
     Ok(hash)
 }
 
+/// Frame-completion bound once the first header byte has
+/// arrived. Idle at a frame boundary is governed by the
+/// session idle limit (heartbeat-based, up to hours); a peer
+/// that sends one byte and stalls must not stretch that into
+/// a half-frame pin.
+const FRAME_COMPLETION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub async fn read_frame<R>(reader: &mut R) -> Result<Frame>
 where
     R: AsyncRead + Unpin,
 {
     let mut header = [0u8; FRAME_HEADER_LEN];
+    // First byte unbounded (idle at a frame boundary).
     reader
-        .read_exact(&mut header)
+        .read_exact(&mut header[..1])
         .await
         .context("read Aerion frame header")?;
-    let length = u16::from_be_bytes([header[5], header[6]]) as usize;
-    let mut payload = vec![0u8; length];
-    if length > 0 {
+    tokio::time::timeout(FRAME_COMPLETION_TIMEOUT, async {
         reader
-            .read_exact(&mut payload)
+            .read_exact(&mut header[1..])
             .await
-            .context("read Aerion frame payload")?;
-    }
-    Ok(Frame {
+            .context("read Aerion frame header")?;
+        let length = u16::from_be_bytes([header[5], header[6]]) as usize;
+        let mut payload = vec![0u8; length];
+        if length > 0 {
+            reader
+                .read_exact(&mut payload)
+                .await
+                .context("read Aerion frame payload")?;
+        }
+        Ok::<_, anyhow::Error>((header, payload))
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Aerion frame completion timed out"))?
+    .map(|(header, payload)| Frame {
         cmd: header[0],
         stream_id: u32::from_be_bytes([header[1], header[2], header[3], header[4]]),
         payload,
@@ -553,6 +727,9 @@ pub fn encode_target(target: &ProxyTarget) -> Result<Vec<u8>> {
 
 pub fn decode_target(payload: &[u8]) -> Result<(ProxyTarget, &[u8])> {
     ensure!(!payload.is_empty(), "target payload is empty");
+    // Port 0 is NOT rejected here: UOT magic/associate
+    // placeholders legitimately carry it. Egress boundaries
+    // call ProxyTarget::validate, which rejects port 0.
     match payload[0] {
         0x01 => {
             ensure!(payload.len() >= 7, "IPv4 target payload is too short");
@@ -602,11 +779,14 @@ pub async fn resolve_target_addr(target: &ProxyTarget) -> Result<SocketAddr> {
     target.validate()?;
     match target {
         ProxyTarget::Ip(addr) => Ok(*addr),
-        ProxyTarget::Domain(host, port) => tokio::net::lookup_host((host.as_str(), *port))
-            .await
-            .with_context(|| format!("resolve UDP target {host}:{port}"))?
-            .next()
-            .with_context(|| format!("UDP target resolved to no addresses: {host}:{port}")),
+        ProxyTarget::Domain(host, port) => {
+            crate::io_util::lookup_host_timeout(host.as_str(), *port)
+                .await
+                .with_context(|| format!("resolve UDP target {host}:{port}"))?
+                .into_iter()
+                .next()
+                .with_context(|| format!("UDP target resolved to no addresses: {host}:{port}"))
+        }
     }
 }
 

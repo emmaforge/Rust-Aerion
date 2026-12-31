@@ -84,9 +84,9 @@ async fn socks_echo_once(
     anyhow::ensure!(reply[1] == 0x00, "SOCKS connect failed: {reply:?}");
     let (mut reader, mut writer) = socks.into_split();
     let write_payload = payload.to_vec();
-    // Do not half-close before the echo is read: the client relay
-    // is first-finisher (official behaviour), so an early FIN
-    // legitimately tears the stream down.
+    // Do not half-close before the echo is read: keep the write
+    // side open until the echo returns so the test does not rely
+    // on half-close drain behaviour of the client relay.
     let write_task = tokio::spawn(async move {
         writer.write_all(&write_payload).await?;
         std::future::pending::<std::io::Result<()>>().await
@@ -131,6 +131,7 @@ async fn multiplex_over_vless_all_protocols() -> Result<()> {
     for (protocol, padding) in MATRIX {
         let server_addr = unused_tcp_addr()?;
         let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             user_id: USER_ID.to_string(),
             users: Vec::new(),
@@ -196,6 +197,7 @@ async fn multiplex_over_vmess_all_protocols() -> Result<()> {
     for (protocol, padding) in MATRIX {
         let server_addr = unused_tcp_addr()?;
         let server_task = tokio::spawn(run_vmess_server(VmessServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             user_id: USER_ID.to_string(),
             users: Vec::new(),
@@ -260,6 +262,7 @@ async fn multiplex_over_trojan_all_protocols() -> Result<()> {
     for (protocol, padding) in MATRIX {
         let server_addr = unused_tcp_addr()?;
         let server_task = tokio::spawn(run_trojan_server(TrojanServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             password: "test-password".to_string(),
             users: Vec::new(),

@@ -23,7 +23,9 @@ fn authentication_hint_is_prioritized_but_optional_fallback_still_checks_aead() 
     let mut cipher = MieruCipher::new(key, false, selected.username.clone(), None);
     let nonce = cipher.encrypt(b"nonce hint")?;
     let candidates = wire::authentication_candidates(&users, &nonce[..NONCE_LEN], false);
-    assert_eq!(candidates.len(), users.len());
+    // A hint match narrows trial decryption to hinted users even
+    // when hints are not mandatory (no 3000-user amplification).
+    assert_eq!(candidates.len(), 1);
     assert!(std::ptr::eq(candidates[0], selected));
     assert_eq!(
         wire::authentication_candidates(&users, &nonce[..NONCE_LEN], true).len(),
@@ -324,6 +326,8 @@ async fn packet_output_flushes_the_latest_delayed_ack_before_closing() -> Result
         Arc::new(Mutex::new(HashMap::new())),
         None,
         None,
+        next_entry_id(),
+        Arc::new(AtomicU64::new(unix_secs_now())),
     ));
     let mut cipher = MieruCipher::new(key, false, "ack-test".into(), None);
     let mut buffer = [0; 1500];
@@ -351,7 +355,7 @@ async fn cached_packet_cipher_preserves_authentication_hint_rotation_and_replay_
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
     configure_mieru_packet_socket(&socket)?;
     let cipher = MieruCipher::new(key, false, user.username.clone(), None);
-    let mut peer = MieruPacketPeer {
+    let peer = MieruPacketPeer {
         writer: Arc::new(Mutex::new(MieruAnyWriter::Packet(MieruPacketWriter::new(
             socket,
             Some("127.0.0.1:1234".parse()?),
@@ -396,10 +400,12 @@ async fn cached_packet_cipher_preserves_authentication_hint_rotation_and_replay_
 
 #[tokio::test]
 async fn packet_receive_window_drops_future_packets_and_recovers_without_closing() -> Result<()> {
-    let (inbound, mut received) = mpsc::unbounded_channel();
+    let (inbound, mut received) = mpsc::channel(SESSION_INBOUND_QUEUE);
     let (outbound, mut commands) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
     let entry = MieruSessionEntry {
+        id: next_entry_id(),
+        last_active: Arc::new(AtomicU64::new(unix_secs_now())),
         inbound,
         outbound,
         ordered: true,
@@ -414,6 +420,7 @@ async fn packet_receive_window_drops_future_packets_and_recovers_without_closing
             None,
         )))),
         owner: None,
+        staging: None,
     };
     let initial_window = entry.flow.window.load(Ordering::Relaxed);
     let sessions = Arc::new(Mutex::new(HashMap::from([(1, entry.clone())])));
@@ -481,7 +488,10 @@ async fn packet_receive_window_drops_future_packets_and_recovers_without_closing
         .reserve_stream(vec![0x42; SESSION_RECEIVE_BYTES - RECEIVE_ITEM_OVERHEAD])
         .await
         .context("reserve receive budget")?;
-    entry.inbound.send(full)?;
+    entry
+        .inbound
+        .try_send(full)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let next = entry.flow.un_ack_seq.load(Ordering::Relaxed);
     route_session_segment(&sessions, segment(next), Some(ACK_SERVER_TO_CLIENT)).await?;
     assert_eq!(
@@ -551,7 +561,7 @@ async fn receive_budget_bounds_tcp_and_keeps_room_for_missing_udp_head() -> Resu
 
 #[tokio::test]
 async fn session_write_applies_backpressure_without_blocking_control() -> Result<()> {
-    let (_, inbound) = mpsc::unbounded_channel();
+    let (_, inbound) = mpsc::channel(SESSION_INBOUND_QUEUE);
     let (outbound, mut commands) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
     let mut session = MieruSession::new(inbound, outbound.clone());
     for _ in 0..8 {
@@ -578,6 +588,7 @@ async fn idle_tcp_underlay_closes_after_last_session() -> Result<()> {
     let server_task = tokio::spawn(run_mieru_server_listener_with_core(
         listener,
         MieruServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             username: "default".to_string(),
             password: "test-password".to_string(),
@@ -597,6 +608,7 @@ async fn idle_tcp_underlay_closes_after_last_session() -> Result<()> {
         password: "test-password".to_string(),
         hashed_password: None,
         mtu: 1500,
+        udp: true,
         traffic_pattern: None,
         transport: MieruTransport::Tcp,
     })
@@ -646,9 +658,11 @@ async fn udp_session_segments_are_bound_to_the_authenticated_owner() -> Result<(
         1400,
         None,
     ))));
-    let (inbound, mut received) = mpsc::unbounded_channel();
+    let (inbound, mut received) = mpsc::channel(SESSION_INBOUND_QUEUE);
     let (outbound, mut commands) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
     let entry = MieruSessionEntry {
+        id: next_entry_id(),
+        last_active: Arc::new(AtomicU64::new(unix_secs_now())),
         inbound,
         outbound,
         ordered: true,
@@ -656,6 +670,7 @@ async fn udp_session_segments_are_bound_to_the_authenticated_owner() -> Result<(
         flow: ReceiveFlow::new(1400),
         writer: writer.clone(),
         owner: Some(alice.owner_key()),
+        staging: None,
     };
     let sessions = Arc::new(Mutex::new(HashMap::from([(42, entry)])));
     let peer: SocketAddr = "127.0.0.1:40000".parse()?;
@@ -776,11 +791,13 @@ async fn udp_session_segments_are_bound_to_the_authenticated_owner() -> Result<(
     .await?;
     assert!(!sessions.lock().await.contains_key(&42));
     // A stale close from another owner must not evict a successor session.
-    let (inbound, _received) = mpsc::unbounded_channel();
+    let (inbound, _received) = mpsc::channel(SESSION_INBOUND_QUEUE);
     let (outbound, _commands) = mpsc::channel(SESSION_OUTBOUND_QUEUE);
     sessions.lock().await.insert(
         42,
         MieruSessionEntry {
+            id: next_entry_id(),
+            last_active: Arc::new(AtomicU64::new(unix_secs_now())),
             inbound,
             outbound,
             ordered: true,
@@ -788,11 +805,12 @@ async fn udp_session_segments_are_bound_to_the_authenticated_owner() -> Result<(
             flow: ReceiveFlow::new(1400),
             writer,
             owner: Some(alice.owner_key()),
+            staging: None,
         },
     );
-    close_owned_mieru_session_entry(&sessions, 42, Some(&bob.owner_key())).await;
+    close_owned_mieru_session_entry(&sessions, 42, Some(&bob.owner_key()), None).await;
     assert!(sessions.lock().await.contains_key(&42));
-    close_owned_mieru_session_entry(&sessions, 42, Some(&alice.owner_key())).await;
+    close_owned_mieru_session_entry(&sessions, 42, Some(&alice.owner_key()), None).await;
     assert!(!sessions.lock().await.contains_key(&42));
     Ok(())
 }
@@ -819,7 +837,7 @@ fn ack_commands_drop_when_outbound_queue_deep_but_close_still_fits() {
 #[tokio::test]
 async fn session_write_backpressures_on_full_outbound_queue() {
     use std::task::{Context as TaskContext, Poll};
-    let (_inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+    let (_inbound_tx, inbound_rx) = mpsc::channel(SESSION_INBOUND_QUEUE);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<SessionCommand>(1);
     // Fill the single slot so the next Data write must wait.
     outbound_tx.try_send(SessionCommand::Close).unwrap();
@@ -860,4 +878,23 @@ fn mieru_session_table_cap_boundary() {
     assert!(!mieru_session_table_full(MAX_MIERU_SESSIONS - 1));
     assert!(mieru_session_table_full(MAX_MIERU_SESSIONS));
     assert!(mieru_session_table_full(MAX_MIERU_SESSIONS + 1));
+}
+
+#[test]
+fn session_inbound_queue_depth_covers_byte_budget_items() {
+    // Every queued payload holds >= RECEIVE_ITEM_OVERHEAD permit
+    // bytes, so the byte budget caps items at
+    // SESSION_RECEIVE_BYTES / RECEIVE_ITEM_OVERHEAD; the channel
+    // depth must exceed that or it becomes the binding limit.
+    const _: () = assert!(
+        SESSION_INBOUND_QUEUE > SESSION_RECEIVE_BYTES / RECEIVE_ITEM_OVERHEAD,
+        "inbound depth must exceed byte-budget item cap"
+    );
+}
+
+#[test]
+fn parse_mieru_user_keeps_credential_verbatim() {
+    let user = parse_mieru_user(" user : pass ").expect("parse mieru user");
+    assert_eq!(user.username, " user ");
+    assert_eq!(user.password, " pass ");
 }

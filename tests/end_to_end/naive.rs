@@ -42,6 +42,7 @@ async fn naive_tcp_accounting_and_idle_revocation(quic: bool) -> Result<()> {
 
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_naive_server(NaiveServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         username: "user".to_string(),
         password: "test-password".to_string(),
@@ -62,6 +63,7 @@ async fn naive_tcp_accounting_and_idle_revocation(quic: bool) -> Result<()> {
     let client_task = tokio::spawn(aerion::naive::run_naive_client_listener_with_core(
         client_listener,
         NaiveClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".to_string(),
             server_port: server_addr.port(),

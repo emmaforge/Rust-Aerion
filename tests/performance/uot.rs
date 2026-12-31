@@ -15,7 +15,7 @@ mod protocol_performance {
         let request = legacy_associate_request();
         for size in [64, 1024, 16384] {
             let packet = encode_associate_packet(&target, &vec![0x42; size])?;
-            let mut pending = Vec::with_capacity(packet.len());
+            let mut pending = bytes::BytesMut::with_capacity(packet.len());
             support::measure(&format!("uot-parse-{size}"), size, || {
                 pending.extend_from_slice(black_box(&packet));
                 let (_, payload, _) = take_stream_packet(&request, &mut pending).unwrap().unwrap();

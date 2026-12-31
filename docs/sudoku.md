@@ -20,6 +20,17 @@ traffic accounting and protected sockets use ProxyCore. Scalar/split key inputs
 are canonicalized for compatibility; use distinct ordinary PSKs for panel users.
 Unencrypted `aead=none` is not accepted for multi-user authentication.
 
+WebSocket HTTPMask authorization tokens are one-time: the server burns each
+authenticated token, so replaying a captured token inside its ±60s validity
+window is rejected. The server accepts legacy v1/v2 tokens (24 bytes,
+deterministic per second — a legacy user can therefore open at most one new
+WebSocket connection per second) and current v3 tokens (41 bytes: version,
+timestamp, a fresh 128-bit random nonce per dial, and a MAC binding path,
+timestamp and nonce), whose nonces keep concurrent same-second connections
+from colliding. The Aerion client mints v3 only, so upgrade servers before
+clients: a pre-v3 server (including the official Go peer) rejects v3 tokens,
+while a v3 server keeps accepting v1/v2 clients.
+
 CI pins upstream SUDOKU-ASCII to `4889b53cb35355123bebd40e6c76a9582de7c23d`
 and builds a separate Go peer to test both client/server directions. The Go peer
 and its dependencies are test tools and are not bundled into Aerion.

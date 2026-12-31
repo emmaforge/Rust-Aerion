@@ -15,16 +15,35 @@ use std::path::{Path, PathBuf};
 pub(crate) const MAX_ECH_KEYS_LEN: usize = 256 * 1024;
 
 /// Server ECH key material in Xray `echServerKeys` binary encoding.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct EchServerKeyEntry {
     pub private_key: Vec<u8>,
     pub config: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+// Manual Debug: both structs carry ECH private key material.
+impl std::fmt::Debug for EchServerKeyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EchServerKeyEntry")
+            .field("private_key", &"***")
+            .field("config", &self.config.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct TlsEchServerKeys {
     pub path: Option<PathBuf>,
     pub inline: Option<String>,
+}
+
+impl std::fmt::Debug for TlsEchServerKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsEchServerKeys")
+            .field("path", &self.path)
+            .field("inline", &self.inline.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 impl TlsEchServerKeys {
@@ -39,6 +58,17 @@ impl TlsEchServerKeys {
     }
 
     pub fn load_entries(&self) -> Result<Vec<EchServerKeyEntry>> {
+        ensure!(
+            !(self
+                .path
+                .as_ref()
+                .is_some_and(|path| !path.as_os_str().is_empty())
+                && self
+                    .inline
+                    .as_ref()
+                    .is_some_and(|value| !value.trim().is_empty())),
+            "ECH server keys set both a path and inline material; remove one of them"
+        );
         let raw = if let Some(path) = self.path.as_ref().filter(|p| !p.as_os_str().is_empty()) {
             crate::io_util::read_regular_file_capped(path, MAX_ECH_KEYS_LEN)
                 .with_context(|| format!("read ECH server keys from {}", path.display()))?
@@ -78,16 +108,41 @@ pub fn ensure_server_ech_available(ech: &Option<TlsEchServerKeys>) -> Result<()>
 }
 
 pub fn decode_ech_keys_text(text: &str) -> Result<Vec<u8>> {
+    // Cap before base64 decoding so the decode allocation is
+    // bounded too (base64 expands by 4/3; 2x is generous).
+    ensure!(
+        text.len() <= MAX_ECH_KEYS_LEN * 2,
+        "ECH server keys material exceeds the {MAX_ECH_KEYS_LEN}-byte limit"
+    );
     let trimmed = text.trim();
     if trimmed.is_empty() {
         bail!("ECH server keys material is empty");
     }
     if trimmed.contains("BEGIN ECH KEYS") {
-        let body = trimmed
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.starts_with("-----"))
-            .collect::<String>();
+        // Strict PEM: exactly one BEGIN/END pair, body lines
+        // base64 only. Collecting every non----- line let
+        // garbage (or a second block) silently enter the keys.
+        let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+        ensure!(
+            lines.next() == Some("-----BEGIN ECH KEYS-----"),
+            "ECH KEYS PEM must start with -----BEGIN ECH KEYS-----"
+        );
+        let mut body = String::new();
+        let mut ended = false;
+        for line in lines {
+            if line == "-----END ECH KEYS-----" {
+                ended = true;
+                break;
+            }
+            ensure!(
+                line.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')),
+                "ECH KEYS PEM body contains non-base64 data"
+            );
+            body.push_str(line);
+        }
+        ensure!(ended, "ECH KEYS PEM missing -----END ECH KEYS-----");
+        ensure!(!body.is_empty(), "ECH KEYS PEM body is empty");
         base64::engine::general_purpose::STANDARD
             .decode(body)
             .context("base64-decode PEM ECH KEYS block")
@@ -129,6 +184,14 @@ pub fn parse_xray_ech_keys(data: &[u8]) -> Result<Vec<EchServerKeyEntry>> {
             offset + record_len <= data.len(),
             "invalid ECH key record length at offset {offset}"
         );
+        ensure!(
+            key_length > 0 && config_length > 0,
+            "ECH server key entry at offset {offset} has an empty private key or config"
+        );
+        ensure!(
+            entries.len() < 1024,
+            "ECH server keys contain more than 1024 entries"
+        );
         let key_start = offset + 2;
         let config_start = key_start + key_length + 2;
         entries.push(EchServerKeyEntry {
@@ -157,7 +220,9 @@ pub fn tls_ech_from_inline(inline: impl Into<String>) -> TlsEchServerKeys {
 
 pub fn tls_ech_from_compat_reference(value: &str) -> TlsEchServerKeys {
     let value = value.trim();
-    if value.contains("BEGIN ECH KEYS") || looks_like_base64(value) {
+    // A real ECH key blob base64-encodes to well over 32 chars;
+    // a short bare word is a filename (`keys`), not inline keys.
+    if value.contains("BEGIN ECH KEYS") || (value.len() >= 32 && looks_like_base64(value)) {
         tls_ech_from_inline(value)
     } else {
         tls_ech_from_path(value)
@@ -168,31 +233,60 @@ pub fn tls_ech_from_singbox_value(value: &serde_json::Value) -> Result<Option<Tl
     if value.is_null() {
         return Ok(None);
     }
-    let enabled = value
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
+    let object = value
+        .as_object()
+        .context("sing-box tls.ech must be an object")?;
+    for key in object.keys() {
+        ensure!(
+            matches!(
+                key.as_str(),
+                "enabled"
+                    | "key"
+                    | "keys"
+                    | "key_path"
+                    | "keyPath"
+                    | "config"
+                    | "config_path"
+                    | "configPath"
+            ),
+            "sing-box tls.ech has unsupported field {key}"
+        );
+    }
+    let enabled = match value.get("enabled") {
+        None => true,
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(_) => bail!("sing-box tls.ech.enabled must be a boolean"),
+    };
     if !enabled {
         return Ok(None);
     }
+    ensure!(
+        !(value.get("key").is_some() || value.get("keys").is_some())
+            || (value.get("key_path").is_none() && value.get("keyPath").is_none()),
+        "sing-box tls.ech sets both key and key_path; remove one of them"
+    );
     if let Some(keys) = value.get("key").or_else(|| value.get("keys")) {
         let inline = match keys {
             serde_json::Value::String(text) => text.clone(),
-            serde_json::Value::Array(items) => items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .collect::<Vec<_>>()
-                .join("\n"),
+            serde_json::Value::Array(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    parts.push(
+                        item.as_str()
+                            .context("sing-box tls.ech.key array entries must be strings")?,
+                    );
+                }
+                parts.join("\n")
+            }
             _ => bail!("sing-box tls.ech.key must be a string or string array"),
         };
         ensure!(!inline.trim().is_empty(), "sing-box tls.ech.key is empty");
         return Ok(Some(tls_ech_from_inline(inline)));
     }
-    if let Some(path) = value
-        .get("key_path")
-        .or_else(|| value.get("keyPath"))
-        .and_then(serde_json::Value::as_str)
-    {
+    if let Some(raw_path) = value.get("key_path").or_else(|| value.get("keyPath")) {
+        let path = raw_path
+            .as_str()
+            .context("sing-box tls.ech.key_path must be a string")?;
         ensure!(
             !path.trim().is_empty(),
             "sing-box tls.ech.key_path is empty"
@@ -212,15 +306,48 @@ pub fn tls_ech_from_singbox_value(value: &serde_json::Value) -> Result<Option<Tl
     bail!("sing-box tls.ech is enabled but missing key material")
 }
 
+/// HPKE KEM ids that can appear in an ECHConfig.
+#[cfg(feature = "server-ech")]
+pub(crate) const ECH_KEM_DHKEM_P256_SHA256: u16 = 0x0010;
+#[cfg(feature = "server-ech")]
+pub(crate) const ECH_KEM_DHKEM_X25519_SHA256: u16 = 0x0020;
+
+/// Extract the KEM id (and public-key length) from a single
+/// ECHConfig: version(2) length(2) config_id(1) kem_id(2)
+/// public_key_len(2) public_key... The backend must select the
+/// HPKE KEM matching the config — feeding an X25519 key to a
+/// P-256 KEM (or vice versa) fails or silently never decrypts.
+#[cfg(any(feature = "server-ech", test))]
+pub(crate) fn ech_config_kem(config: &[u8]) -> Result<(u16, usize)> {
+    ensure!(
+        config.len() >= 9,
+        "ECH config is too short ({} bytes)",
+        config.len()
+    );
+    let version = u16::from_be_bytes([config[0], config[1]]);
+    ensure!(
+        version == 0xfe0d,
+        "unsupported ECH config version {version:#06x}"
+    );
+    let kem_id = u16::from_be_bytes([config[5], config[6]]);
+    let public_key_len = usize::from(u16::from_be_bytes([config[7], config[8]]));
+    ensure!(
+        config.len() >= 9 + public_key_len,
+        "ECH config public key overruns config"
+    );
+    Ok((kem_id, public_key_len))
+}
+
 #[cfg(feature = "server-ech")]
 pub mod boring_backend {
-    use super::TlsEchServerKeys;
-    use anyhow::{Context, Result, ensure};
+    use super::{
+        ECH_KEM_DHKEM_P256_SHA256, ECH_KEM_DHKEM_X25519_SHA256, TlsEchServerKeys, ech_config_kem,
+    };
+    use anyhow::{Context, Result, bail, ensure};
     use boring::hpke::HpkeKey;
     use boring::pkey::PKey;
     use boring::ssl::{
-        SslAcceptor, SslContext, SslContextBuilder, SslFiletype, SslMethod, SslVerifyMode,
-        SslVersion,
+        SslAcceptor, SslContext, SslContextBuilder, SslMethod, SslVerifyMode, SslVersion,
     };
     use boring::x509::X509;
     use std::path::Path;
@@ -263,6 +390,15 @@ pub mod boring_backend {
             label,
         )?;
         if !alpn_protocols.is_empty() {
+            // ALPN ids are length-prefixed with one byte; a
+            // longer id must error, not truncate into a
+            // different protocol name.
+            ensure!(
+                alpn_protocols
+                    .iter()
+                    .all(|proto| !proto.is_empty() && proto.len() <= 255),
+                "ALPN protocol id length out of range for {label}"
+            );
             builder
                 .set_alpn_protos(
                     &alpn_protocols
@@ -318,6 +454,12 @@ pub mod boring_backend {
             label,
         )?;
         if !alpn_protocols.is_empty() {
+            ensure!(
+                alpn_protocols
+                    .iter()
+                    .all(|proto| !proto.is_empty() && proto.len() <= 255),
+                "ALPN protocol id length out of range for {label}"
+            );
             // Server-side ALPN selection: pick the first
             // server-preferred protocol the client offered.
             // (set_alpn_protos alone is the client-side API and
@@ -354,36 +496,154 @@ pub mod boring_backend {
         key_pem: Option<&str>,
         label: &str,
     ) -> Result<()> {
-        if let Some(path) = cert_path.filter(|path| !path.as_os_str().is_empty()) {
-            builder
-                .set_certificate_file(path, SslFiletype::PEM)
-                .with_context(|| format!("load {label} certificate {}", path.display()))?;
+        // Same bounds and chain semantics as the rustls path:
+        // files are read through the capped regular-file reader
+        // (no FIFO hang, no unbounded read) and *every*
+        // certificate in the PEM becomes part of the chain —
+        // `set_certificate_file` alone installs only the leaf,
+        // silently dropping intermediates when ECH is on.
+        let cert_path = cert_path.filter(|path| !path.as_os_str().is_empty());
+        let key_path = key_path.filter(|path| !path.as_os_str().is_empty());
+        ensure!(
+            cert_path.is_none() || certificates.is_empty(),
+            "{label} sets both a certificate path and inline certificates; remove one of them"
+        );
+        ensure!(
+            key_path.is_none() || key_pem.is_none_or(|pem| pem.trim().is_empty()),
+            "{label} sets both a private key path and an inline private key; remove one of them"
+        );
+        let cert_pem: Vec<u8> = if let Some(path) = cert_path {
+            crate::io_util::read_regular_file_capped(path, crate::tls::MAX_CERT_FILE_LEN)
+                .with_context(|| format!("load {label} certificate {}", path.display()))?
         } else {
             ensure!(!certificates.is_empty(), "{label} is missing certificate");
-            for (index, pem) in certificates.iter().enumerate() {
-                let cert = X509::from_pem(pem.as_bytes())
-                    .with_context(|| format!("parse {label} inline certificate {}", index + 1))?;
-                builder
-                    .set_certificate(&cert)
-                    .with_context(|| format!("install {label} inline certificate {}", index + 1))?;
-            }
-        }
-        if let Some(path) = key_path.filter(|path| !path.as_os_str().is_empty()) {
+            let total: usize = certificates.iter().map(|cert| cert.len() + 1).sum();
+            ensure!(
+                total <= crate::tls::MAX_CERT_FILE_LEN,
+                "{label} certificate exceeds the {}-byte limit",
+                crate::tls::MAX_CERT_FILE_LEN
+            );
+            certificates.join("\n").into_bytes()
+        };
+        let chain = parse_pem_certificate_chain(&cert_pem)
+            .with_context(|| format!("parse {label} certificate chain"))?;
+        ensure!(
+            !chain.is_empty(),
+            "{label} certificate contains no certificate"
+        );
+        let mut chain = chain.into_iter();
+        let leaf = chain.next().expect("checked non-empty");
+        builder
+            .set_certificate(&leaf)
+            .with_context(|| format!("install {label} leaf certificate"))?;
+        for (index, intermediate) in chain.enumerate() {
             builder
-                .set_private_key_file(path, SslFiletype::PEM)
-                .with_context(|| format!("load {label} private key {}", path.display()))?;
+                .add_extra_chain_cert(intermediate)
+                .with_context(|| {
+                    format!("install {label} intermediate certificate {}", index + 1)
+                })?;
+        }
+        let key_pem_bytes: Vec<u8> = if let Some(path) = key_path {
+            crate::io_util::read_regular_file_capped(path, crate::tls::MAX_KEY_FILE_LEN)
+                .with_context(|| format!("load {label} private key {}", path.display()))?
         } else {
             let pem = key_pem.with_context(|| format!("{label} is missing private key"))?;
-            let key = PKey::private_key_from_pem(pem.as_bytes())
-                .with_context(|| format!("parse {label} inline private key"))?;
-            builder
-                .set_private_key(&key)
-                .with_context(|| format!("install {label} inline private key"))?;
-        }
+            ensure!(
+                pem.len() <= crate::tls::MAX_KEY_FILE_LEN,
+                "{label} private key exceeds the {}-byte limit",
+                crate::tls::MAX_KEY_FILE_LEN
+            );
+            pem.as_bytes().to_vec()
+        };
+        let key = PKey::private_key_from_pem(&key_pem_bytes)
+            .with_context(|| format!("parse {label} private key"))?;
+        builder
+            .set_private_key(&key)
+            .with_context(|| format!("install {label} private key"))?;
         builder
             .check_private_key()
             .with_context(|| format!("validate {label} certificate and private key"))?;
         Ok(())
+    }
+
+    /// Split a PEM bundle into its certificates, in order.
+    fn parse_pem_certificate_chain(pem: &[u8]) -> Result<Vec<X509>> {
+        let text = std::str::from_utf8(pem).context("certificate PEM is not UTF-8")?;
+        let mut certs = Vec::new();
+        let mut rest = text;
+        while let Some(begin) = rest.find("-----BEGIN CERTIFICATE-----") {
+            let block = &rest[begin..];
+            let end = block
+                .find("-----END CERTIFICATE-----")
+                .context("truncated certificate PEM block")?
+                + "-----END CERTIFICATE-----".len();
+            certs.push(X509::from_pem(&block.as_bytes()[..end])?);
+            rest = &block[end..];
+        }
+        Ok(certs)
+    }
+
+    // BoringSSL FFI for the P-256 KEM: the boring crate's only
+    // constructor is misnamed `dhkem_p256_sha256` but actually
+    // initializes EVP_hpke_x25519_hkdf_sha256 (verified in
+    // boring 5.3.0 hpke.rs), so X25519 configs work through it
+    // and P-256 configs need this direct path. Selecting by the
+    // config's kem_id makes a mismatch an explicit startup
+    // error instead of a key that silently never decrypts.
+    unsafe extern "C" {
+        fn EVP_HPKE_KEY_new() -> *mut std::ffi::c_void;
+        fn EVP_HPKE_KEY_init(
+            key: *mut std::ffi::c_void,
+            kem: *const std::ffi::c_void,
+            private_key: *const u8,
+            private_key_len: usize,
+        ) -> std::ffi::c_int;
+        fn EVP_hpke_p256_hkdf_sha256() -> *const std::ffi::c_void;
+    }
+
+    fn hpke_key_for_entry(entry: &super::EchServerKeyEntry) -> Result<HpkeKey> {
+        let (kem_id, public_key_len) = ech_config_kem(&entry.config)?;
+        match kem_id {
+            ECH_KEM_DHKEM_X25519_SHA256 => {
+                ensure!(
+                    entry.private_key.len() == 32 && public_key_len == 32,
+                    "ECH X25519 entry has private/public key lengths {}/{} (want 32/32)",
+                    entry.private_key.len(),
+                    public_key_len
+                );
+                // Misnamed upstream: this is the X25519 KEM.
+                HpkeKey::dhkem_p256_sha256(&entry.private_key)
+                    .context("initialize ECH X25519 HPKE key")
+            }
+            ECH_KEM_DHKEM_P256_SHA256 => {
+                ensure!(
+                    entry.private_key.len() == 32 && public_key_len == 65,
+                    "ECH P-256 entry has private/public key lengths {}/{} (want 32/65)",
+                    entry.private_key.len(),
+                    public_key_len
+                );
+                // SAFETY: EVP_HPKE_KEY_new returns an owned key or
+                // null; from_ptr takes ownership (Drop frees it),
+                // including on the init-failure path below.
+                let key = unsafe {
+                    let raw = EVP_HPKE_KEY_new();
+                    ensure!(!raw.is_null(), "EVP_HPKE_KEY_new failed");
+                    let key: HpkeKey = foreign_types::ForeignType::from_ptr(raw as *mut _);
+                    let ok = EVP_HPKE_KEY_init(
+                        raw,
+                        EVP_hpke_p256_hkdf_sha256(),
+                        entry.private_key.as_ptr(),
+                        entry.private_key.len(),
+                    );
+                    ensure!(ok == 1, "EVP_HPKE_KEY_init (P-256) failed");
+                    key
+                };
+                Ok(key)
+            }
+            other => bail!(
+                "unsupported ECH KEM id {other:#06x}: only DHKEM(X25519, HKDF-SHA256)                  and DHKEM(P-256, HKDF-SHA256) are supported"
+            ),
+        }
     }
 
     fn install_ech_keys(builder: &mut SslContextBuilder, ech: &TlsEchServerKeys) -> Result<()> {
@@ -394,8 +654,8 @@ pub mod boring_backend {
                 !entry.private_key.is_empty() && !entry.config.is_empty(),
                 "ECH key entry is missing private key or config"
             );
-            let hpke_key = HpkeKey::dhkem_p256_sha256(&entry.private_key)
-                .context("parse ECH HPKE private key")?;
+            let hpke_key = hpke_key_for_entry(entry)
+                .with_context(|| format!("parse ECH HPKE private key entry {}", index + 1))?;
             keys.add_key(index == 0, &entry.config, hpke_key)
                 .with_context(|| format!("add ECH server key entry {}", index + 1))?;
         }

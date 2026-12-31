@@ -21,7 +21,7 @@ pub enum VlessTransportKind {
     Xhttp,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct VlessTransportConfig {
     pub kind: VlessTransportKind,
     pub path: String,
@@ -42,6 +42,13 @@ pub struct VlessTransportConfig {
     /// `alpn_protocols`); a client config must only offer http/1.1
     /// because the Aerion XHTTP client speaks HTTP/1.1 stream-one.
     pub server_side: bool,
+}
+impl std::fmt::Debug for VlessTransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("VlessTransportConfig")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for VlessTransportConfig {
@@ -212,7 +219,23 @@ impl VlessTransportConfig {
     ) -> Result<Self> {
         let network = network.trim().to_ascii_lowercase().replace(['-', '_'], "");
         match network.as_str() {
-            "" | "tcp" | "raw" => Ok(Self::tcp()),
+            "" | "tcp" | "raw" => {
+                // Path/host/headers have no meaning on raw TCP;
+                // warn instead of silently dropping what may be
+                // intended header camouflage (that needs the
+                // TcpHttpHeader transport).
+                if path
+                    .as_deref()
+                    .is_some_and(|path| !path.trim().is_empty() && path.trim() != "/")
+                    || host.as_deref().is_some_and(|host| !host.trim().is_empty())
+                    || !headers.is_empty()
+                {
+                    tracing::warn!(
+                        "VLESS tcp transport ignores path/host/headers; use tcpSettings.header for HTTP camouflage"
+                    );
+                }
+                Ok(Self::tcp())
+            }
             "ws" | "websocket" => Ok(Self::websocket(path, host, headers)),
             "httpupgrade" => Ok(Self::http_upgrade(path, host, headers)),
             "h2" | "http" | "http2" => Ok(Self::http2(path, host, headers)),
@@ -266,20 +289,41 @@ impl VlessTransportConfig {
         }
     }
 
-    /// Apply explicit ALPN only when it is compatible with the wire protocol.
+    /// Apply explicit ALPN only when it is compatible with the
+    /// wire protocol. A configured subset (or different order)
+    /// of the required set is fine — e.g. an XHTTP server
+    /// offering only h2 — but offering a protocol the transport
+    /// cannot speak is rejected.
     pub(crate) fn resolve_alpn_protocols(&self, configured: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
         let required = self.alpn_protocols();
         if configured.is_empty() {
             return Ok(required);
         }
         ensure!(
-            required.is_empty() || configured == required,
-            "ALPN {:?} is incompatible with {:?}; expected {:?}",
+            required.is_empty()
+                || configured
+                    .iter()
+                    .all(|protocol| required.contains(protocol)),
+            "ALPN {:?} is incompatible with {:?}; expected subset of {:?}",
             configured,
             self.kind,
             required
         );
         Ok(configured)
+    }
+
+    /// Validate path/host/headers for splicing into HTTP heads.
+    pub fn validate(&self) -> Result<()> {
+        vless_http::validate_head_value("path", &self.path)?;
+        if let Some(host) = &self.host
+            && !host.trim().is_empty()
+        {
+            vless_http::validate_head_value("host", host.trim())?;
+        }
+        for (key, value) in &self.headers {
+            vless_http::validate_header("transport", key, value)?;
+        }
+        Ok(())
     }
 }
 
@@ -341,9 +385,13 @@ fn grpc_service_path(service_name: Option<String>) -> String {
         service.push_str(&percent_encode_path_segment(part));
     }
     let ending = &service_name[raw_last_index + 1..];
-    let stream = ending.split('|').next().unwrap_or("Tun");
+    let stream = ending
+        .split('|')
+        .next()
+        .filter(|stream| !stream.is_empty())
+        .unwrap_or("Tun");
     if service.is_empty() {
-        format!("/{}", percent_encode_path_segment(stream))
+        format!("/GunService/{}", percent_encode_path_segment(stream))
     } else {
         format!("/{}/{}", service, percent_encode_path_segment(stream))
     }
@@ -361,10 +409,60 @@ fn percent_encode_path_segment(value: &str) -> String {
     output
 }
 
-pub trait TransportStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T> TransportStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+pub trait TransportStream: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any {
+    /// Extract the raw TCP stream if this stream is one (possibly
+    /// boxed at construction-site depth), else hand the stream
+    /// back untouched. Implemented in the blanket impl where the
+    /// concrete type is known; `Any` downcasts alone cannot
+    /// distinguish the boxing shapes.
+    fn try_into_tcp(
+        self: Box<Self>,
+    ) -> std::result::Result<tokio::net::TcpStream, Box<dyn TransportStream>>;
+}
+impl<T> TransportStream for T
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any,
+{
+    fn try_into_tcp(
+        self: Box<Self>,
+    ) -> std::result::Result<tokio::net::TcpStream, Box<dyn TransportStream>> {
+        let concrete = std::any::TypeId::of::<T>();
+        if concrete == std::any::TypeId::of::<tokio::net::TcpStream>() {
+            let any: Box<dyn std::any::Any> = self;
+            return Ok(*any
+                .downcast::<tokio::net::TcpStream>()
+                .expect("concrete type checked"));
+        }
+        if concrete == std::any::TypeId::of::<Box<tokio::net::TcpStream>>() {
+            let any: Box<dyn std::any::Any> = self;
+            return Ok(**any
+                .downcast::<Box<tokio::net::TcpStream>>()
+                .expect("concrete type checked"));
+        }
+        if concrete == std::any::TypeId::of::<Box<dyn TransportStream>>() {
+            let any: Box<dyn std::any::Any> = self;
+            let inner = *any
+                .downcast::<Box<dyn TransportStream>>()
+                .expect("concrete type checked");
+            return inner.try_into_tcp();
+        }
+        Err(self)
+    }
+}
 
 pub type BoxedTransportStream = Box<dyn TransportStream>;
+
+/// Recover the raw TCP stream when the transport left the payload
+/// unframed on the socket (plain TCP, or HTTP-header/upgrade
+/// transports after their handshake heads): such streams can take
+/// the kernel splice relay. Anything wrapped (TLS, WebSocket,
+/// h2, Vision, encryption) comes back unchanged for the generic
+/// relay.
+pub fn into_tcp_stream(
+    stream: BoxedTransportStream,
+) -> std::result::Result<tokio::net::TcpStream, BoxedTransportStream> {
+    stream.try_into_tcp()
+}
 
 pub use crate::vless_xhttp::XhttpDialer;
 
@@ -391,6 +489,7 @@ pub async fn apply_client_transport_with_dialer<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    transport.validate()?;
     match transport.kind {
         VlessTransportKind::Tcp => Ok(Box::new(stream)),
         VlessTransportKind::TcpHttpHeader => {
@@ -399,21 +498,35 @@ where
                 .http_header
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("TCP HTTP header transport is missing options"))?;
-            tcp_http_header::client_handshake(
-                &mut stream,
-                options,
-                &transport.request_host(default_host),
+            tokio::time::timeout(
+                crate::io_util::HANDSHAKE_TIMEOUT,
+                tcp_http_header::client_handshake(
+                    &mut stream,
+                    options,
+                    &transport.request_host(default_host),
+                ),
             )
-            .await?;
+            .await
+            .map_err(|_| anyhow::anyhow!("TCP HTTP header client handshake timed out"))??;
             Ok(Box::new(stream))
         }
         VlessTransportKind::HttpUpgrade => {
             let mut stream = stream;
-            vless_http::client_upgrade(&mut stream, transport, default_host).await?;
+            tokio::time::timeout(
+                crate::io_util::HANDSHAKE_TIMEOUT,
+                vless_http::client_upgrade(&mut stream, transport, default_host),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("HTTPUpgrade client handshake timed out"))??;
             Ok(Box::new(stream))
         }
         VlessTransportKind::WebSocket => Ok(Box::new(
-            vless_websocket::client(stream, transport, default_host).await?,
+            tokio::time::timeout(
+                crate::io_util::HANDSHAKE_TIMEOUT,
+                vless_websocket::client(stream, transport, default_host),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("WebSocket client handshake timed out"))??,
         )),
         VlessTransportKind::Http2 => Ok(Box::new(
             vless_h2::client(stream, transport, default_host).await?,
@@ -470,6 +583,7 @@ where
     F: FnMut(BoxedTransportStream) -> Fut,
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
+    transport.validate()?;
     if matches!(
         transport.kind,
         VlessTransportKind::Http2 | VlessTransportKind::Grpc
@@ -497,7 +611,12 @@ where
                 .http_header
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("TCP HTTP header transport is missing options"))?;
-            tcp_http_header::server_handshake(&mut stream, options).await?;
+            tokio::time::timeout(
+                crate::io_util::HANDSHAKE_TIMEOUT,
+                tcp_http_header::server_handshake(&mut stream, options),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("TCP HTTP header handshake timed out"))??;
             Ok(Box::new(stream))
         }
         VlessTransportKind::HttpUpgrade => {

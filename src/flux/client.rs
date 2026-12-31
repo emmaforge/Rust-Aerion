@@ -10,6 +10,7 @@ use super::frame::{
 use super::transport::{
     FluxChannelGuard, FluxFrameReader, FluxFrameWriter, connect_client_channel,
 };
+use crate::admission::WarnGate;
 use crate::core::{CoreSession, ProxyCore};
 use crate::listener::{self, ListenerStopToken};
 use crate::protocol::{ProxyTarget, constant_time_eq, password_hash};
@@ -20,7 +21,7 @@ use crate::uot;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,6 +32,10 @@ use tokio::task::JoinSet;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const MAX_UDP_SLICE_BYTES: usize = 1100;
+/// audit19 M2 side effect: channel-death warns are rate
+/// limited process-wide (a flapping peer must not flood logs
+/// at probe-round rate); the death itself is unaffected.
+static CHANNEL_DEATH_WARN: WarnGate = WarnGate::new();
 const CHANNEL_DIAL_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_INTERVAL: Duration = Duration::from_secs(2);
 const UDP_FRAG_TIMEOUT: Duration = Duration::from_secs(20);
@@ -87,26 +92,35 @@ pub(crate) async fn run_flux_client_listener_with_pool_until(
     core: Option<ProxyCore>,
     stop: ListenerStopToken,
 ) -> Result<()> {
-    let mut handlers = JoinSet::new();
+    // Tree-registered handlers (audit14 M-D), not a local
+    // JoinSet: drain aborting this listener must not sever
+    // established handlers before the drain grace expires.
+    let mut handlers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let bg_stop = pool.stop.clone();
     let bg_pool = pool.clone();
-    let bg_handle = tokio::spawn(async move {
+    let bg_handle = crate::client_tasks::spawn_client_task(async move {
         bg_pool.run_maintenance_loop(bg_stop).await;
     });
 
+    let explicit_shutdown = Arc::new(AtomicBool::new(false));
     let _cleanup = ClientListenerGuard {
         pool: pool.clone(),
         maintenance: bg_handle.abort_handle(),
+        scoped: crate::client_tasks::in_scope(),
+        explicit_shutdown: explicit_shutdown.clone(),
     };
     tracing::info!(
         "Flux client listening on socks5://{}",
         listener.local_addr()?
     );
+    if let Ok(addr) = listener.local_addr() {
+        listener::warn_if_non_loopback_client_listener("Flux", addr);
+    }
+    let admission = listener::LocalClientAdmission::new();
 
     let res = loop {
         let (stream, peer) = tokio::select! {
             _ = stop.stopped() => break Ok(()),
-            _ = handlers.join_next(), if !handlers.is_empty() => continue,
             accepted = listener::accept_client(&listener) => match accepted {
                 Ok(pair) => pair,
                 Err(listener::AcceptError::Cancelled) => break Ok(()),
@@ -115,30 +129,71 @@ pub(crate) async fn run_flux_client_listener_with_pool_until(
                 }
             }
         };
+        let Some(permit) = admission.try_admit() else {
+            continue;
+        };
         let pool = pool.clone();
         let core = core.clone();
-        handlers.spawn(async move {
+        handlers.retain(|handle| !handle.is_finished());
+        handlers.push(crate::client_tasks::spawn_client_task(async move {
+            let _permit = permit;
             if let Err(err) = handle_flux_socks_client(stream, peer, pool, core).await {
                 tracing::debug!("Flux SOCKS client {peer} ended: {err:#}");
             }
-        });
+        }));
     };
 
+    for handle in &handlers {
+        handle.abort();
+    }
     bg_handle.abort();
     pool.shutdown_all();
+    // audit15 L-07: graceful path already shut the pool down;
+    // tell the guard not to queue the 125s deferred shutdown
+    // (it would kill channels if the pool were ever reused).
+    explicit_shutdown.store(true, Ordering::Release);
     res
 }
 
 struct ClientListenerGuard {
     pool: Arc<FluxClientPool>,
     maintenance: tokio::task::AbortHandle,
+    scoped: bool,
+    explicit_shutdown: Arc<AtomicBool>,
 }
 
 impl Drop for ClientListenerGuard {
     fn drop(&mut self) {
+        // Drain abort drops this guard while tree-registered
+        // handlers are still inside their grace window
+        // (audit14 M-D): stopping maintenance is fine, but
+        // shutdown_all here would sever every channel at once.
+        // The graceful stop path calls shutdown_all explicitly.
+        // Scoped (router drain): defer channel shutdown past
+        // the 120s grace as a backstop -- the tree aborts
+        // handlers at expiry, but channel reader/writer tasks
+        // hold pool clones, so the pool would otherwise leak
+        // until idle timeout. Unscoped (standalone/test):
+        // aborting the listener closes everything now.
         self.pool.stop.stop();
         self.maintenance.abort();
-        self.pool.shutdown_all();
+        if self.explicit_shutdown.load(Ordering::Acquire) {
+            // Graceful stop already called shutdown_all.
+        } else if self.scoped {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let pool = self.pool.clone();
+                // audit21 L05: spawn during runtime shutdown
+                // must not panic inside Drop.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(125)).await;
+                        pool.shutdown_all();
+                    });
+                }));
+            }
+        } else {
+            self.pool.shutdown_all();
+        }
     }
 }
 
@@ -161,6 +216,9 @@ pub struct ClientChannelHandle {
     prio_tx: mpsc::Sender<FluxFrame>,
     stream_tx: mpsc::Sender<FluxFrame>,
     dead: AtomicBool,
+    /// audit18 L04: in the pool table before writer/reader
+    /// confirmation; not usable for new streams until ready.
+    ready: AtomicBool,
     draining: AtomicBool,
     draining_since_us: AtomicU64,
     state_notify: Notify,
@@ -195,7 +253,7 @@ impl ClientChannelHandle {
     }
 
     pub fn is_usable_for_new(&self) -> bool {
-        !self.is_dead() && !self.is_draining()
+        self.ready.load(Ordering::Acquire) && !self.is_dead() && !self.is_draining()
     }
 
     pub fn mark_dead(&self) {
@@ -244,7 +302,7 @@ impl ClientChannelHandle {
 
     pub fn sample_rate_bps(&self, now_us: u64) -> u64 {
         let total = self.bytes_transferred.load(Ordering::Relaxed);
-        let mut state = self.rate_state.lock().expect("Flux rate_state poisoned");
+        let mut state = self.rate_state.lock().unwrap_or_else(|e| e.into_inner());
         let elapsed_us = now_us.saturating_sub(state.0);
         if elapsed_us < RATE_SAMPLE_MIN_US {
             return state.2;
@@ -292,7 +350,7 @@ impl ClientChannelHandle {
             let notified = self.shed_notify.notified();
             if self
                 .shed_tokens
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                     (n > 0).then(|| n - 1)
                 })
                 .is_ok()
@@ -305,7 +363,14 @@ impl ClientChannelHandle {
 
     pub async fn wait_needs_migration(&self) {
         loop {
+            // Enable before checking is_dead: mark_dead stores
+            // the flag then notify_waiters() (no permit), so a
+            // death landing between the check and the first poll
+            // of an un-enabled notified() was lost and migration
+            // never triggered.
             let notified = self.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_dead() {
                 return;
             }
@@ -375,6 +440,9 @@ impl ClientChannelHandle {
         }
     }
 
+    // Err returns the frame itself for migration requeue; boxing it
+    // would allocate on every full-queue send.
+    #[allow(clippy::result_large_err)]
     fn try_send_stream(&self, frame: FluxFrame) -> std::result::Result<(), Option<FluxFrame>> {
         if self.is_dead() {
             return Err(None);
@@ -437,6 +505,10 @@ enum ClientStreamEvent {
     Rst {
         code: u8,
     },
+    /// Local truncation: the event queue overflowed and this
+    /// stream was unregistered. Delivered after queued events
+    /// drain so truncated data never masquerades as clean EOF.
+    Truncated,
 }
 
 struct ClientUdpFragmentEntry {
@@ -444,6 +516,8 @@ struct ClientUdpFragmentEntry {
     created_at: Instant,
     fragments: FragmentPayload,
 }
+
+type UdpAssocSenders = StdMutex<HashMap<u32, mpsc::Sender<(ProxyTarget, Vec<u8>)>>>;
 
 pub struct FluxClientPool {
     config: FluxClientConfig,
@@ -454,7 +528,7 @@ pub struct FluxClientPool {
     started_at: Instant,
     channels: StdMutex<HashMap<u64, Arc<ClientChannelHandle>>>,
     streams: StdMutex<HashMap<u32, mpsc::Sender<ClientStreamEvent>>>,
-    udp_assocs: StdMutex<HashMap<u32, mpsc::Sender<(ProxyTarget, Vec<u8>)>>>,
+    udp_assocs: UdpAssocSenders,
     udp_fragments: Mutex<HashMap<(u32, u32), ClientUdpFragmentEntry>>,
     dial_mutex: Mutex<()>,
     channel_ready: Notify,
@@ -466,6 +540,11 @@ pub struct FluxClientPool {
     next_udp_assoc_id: AtomicU32,
     next_udp_packet_id: AtomicU32,
     next_ping_seq: AtomicU64,
+    /// audit18 L30 + audit19 M2: pool-level Pong echo token
+    /// bucket (burst = one probe round, refill scales
+    /// with capacity: max(10, 2*capacity)/s).
+    pong_budget: StdMutex<super::PongBudget>,
+    queue_full_warn: crate::admission::WarnGate,
 }
 
 impl FluxClientPool {
@@ -474,7 +553,7 @@ impl FluxClientPool {
         let mut session_id = [0u8; 16];
         getrandom::fill(&mut session_id)
             .map_err(|e| anyhow::anyhow!("generate Flux session_id: {e}"))?;
-        let cred_hash = password_hash(config.key.trim());
+        let cred_hash = password_hash(&config.key);
         let dual_stack_capable = config_allows_dual_stack(&config);
         Ok(Arc::new(Self {
             config,
@@ -497,12 +576,14 @@ impl FluxClientPool {
             next_udp_assoc_id: AtomicU32::new(1),
             next_udp_packet_id: AtomicU32::new(1),
             next_ping_seq: AtomicU64::new(1),
+            pong_budget: StdMutex::new(super::PongBudget::new(MAX_CLIENT_TOTAL_CHANNELS)),
+            queue_full_warn: crate::admission::WarnGate::new(),
         }))
     }
 
     pub fn shutdown_all(&self) {
         let channels =
-            std::mem::take(&mut *self.channels.lock().expect("Flux client channels poisoned"));
+            std::mem::take(&mut *self.channels.lock().unwrap_or_else(|e| e.into_inner()));
         for (_, ch) in channels {
             ch.mark_dead();
         }
@@ -541,7 +622,7 @@ impl FluxClientPool {
         for ch in self
             .channels
             .lock()
-            .expect("Flux client channels poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .values()
         {
             if !ch.is_usable_for_new() || (has_non_udp && ch.role == FluxChannelRole::UdpRelay) {
@@ -600,10 +681,25 @@ impl FluxClientPool {
     }
 
     async fn discover_candidates(&self) -> Result<Vec<CandidateEndpoint>> {
+        // Resolve specs in parallel: this runs under dial_mutex,
+        // so serial DNS for many channels stalled every waiter.
+        let mut joins = tokio::task::JoinSet::new();
+        for (spec_idx, spec) in self.config.channels.iter().enumerate() {
+            let spec = spec.clone();
+            let strategy = self.config.options.ip_strategy;
+            joins.spawn(async move { (spec_idx, resolve_channel_ips(&spec, strategy).await) });
+        }
+        let mut resolved: Vec<(usize, Vec<IpAddr>)> = Vec::new();
+        while let Some(joined) = joins.join_next().await {
+            if let Ok(pair) = joined {
+                resolved.push(pair);
+            }
+        }
+        resolved.sort_by_key(|(spec_idx, _)| *spec_idx);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for (spec_idx, spec) in self.config.channels.iter().enumerate() {
-            let ips = resolve_channel_ips(spec, self.config.options.ip_strategy).await;
+        for (spec_idx, ips) in resolved {
+            let spec = &self.config.channels[spec_idx];
             for ip in ips {
                 for port in &spec.ports {
                     let addr = SocketAddr::new(ip, *port);
@@ -623,7 +719,7 @@ impl FluxClientPool {
     pub(crate) fn usable_channels(&self) -> Vec<Arc<ClientChannelHandle>> {
         self.channels
             .lock()
-            .expect("Flux client channels poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|ch| ch.is_usable_for_new())
             .cloned()
@@ -651,7 +747,7 @@ impl FluxClientPool {
         let require_non_udp_relay = prefer_stream_tier && self.has_non_udp_relay_specs();
         self.channels
             .lock()
-            .expect("Flux client channels poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .any(|ch| {
                 ch.is_usable_for_new()
@@ -696,7 +792,7 @@ impl FluxClientPool {
                     }
                     _ = &mut notified => {
                         let stop = self.stop.clone();
-                        tokio::spawn(async move {
+                        crate::client_tasks::spawn_client_task(async move {
                             tokio::select! {
                                 _ = stop.stopped() => {},
                                 _ = warm_fut => {},
@@ -840,15 +936,14 @@ impl FluxClientPool {
             .into_iter()
             .filter(|ch| ch.uid != draining_ch.uid)
             .collect::<Vec<_>>();
-        if let Some(budget_bps) = self.config.options.channel_max_bytes_per_sec() {
-            if let Some(under_budget) = candidates
+        if let Some(budget_bps) = self.config.options.channel_max_bytes_per_sec()
+            && let Some(under_budget) = candidates
                 .iter()
                 .filter(|ch| ch.role.is_primary_tier() && ch.current_rate_bps(now_us) < budget_bps)
                 .min_by_key(|ch| self.score_channel_for_stream(ch))
                 .cloned()
-            {
-                return Some(under_budget);
-            }
+        {
+            return Some(under_budget);
         }
         candidates
             .into_iter()
@@ -910,7 +1005,7 @@ impl FluxClientPool {
                     && self
                         .failed_endpoints
                         .lock()
-                        .expect("Flux failures poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .get(&(cand.spec_idx, cand.addr))
                         .is_none_or(|(until, _)| *until <= now)
             })
@@ -932,7 +1027,7 @@ impl FluxClientPool {
                 Ok(_) => {
                     self.failed_endpoints
                         .lock()
-                        .expect("Flux failures poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .remove(&(cand.spec_idx, cand.addr));
                 }
                 Err(err) => {
@@ -944,7 +1039,7 @@ impl FluxClientPool {
                     let mut failed = self
                         .failed_endpoints
                         .lock()
-                        .expect("Flux failures poisoned");
+                        .unwrap_or_else(|e| e.into_inner());
                     let entry = failed
                         .entry((cand.spec_idx, cand.addr))
                         .or_insert((Instant::now(), 0));
@@ -966,7 +1061,7 @@ impl FluxClientPool {
         {
             if self.udp_relay_needs_warm(&usable, now_us) {
                 let pool = self.clone();
-                tokio::spawn(async move {
+                crate::client_tasks::spawn_client_task(async move {
                     pool.maybe_warm_udp_relay_channel(true).await;
                 });
             }
@@ -1040,7 +1135,7 @@ impl FluxClientPool {
         let total_open = self
             .channels
             .lock()
-            .expect("Flux client channels poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|ch| !ch.is_dead())
             .count();
@@ -1064,7 +1159,7 @@ impl FluxClientPool {
                     && self
                         .failed_endpoints
                         .lock()
-                        .expect("Flux failures poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .get(&(cand.spec_idx, cand.addr))
                         .is_none_or(|(until, _)| *until <= now)
             })
@@ -1160,7 +1255,7 @@ impl FluxClientPool {
                 Ok((cand, Ok(ch))) => {
                     self.failed_endpoints
                         .lock()
-                        .expect("Flux failures poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .remove(&(cand.spec_idx, cand.addr));
                     active.push(ch);
                 }
@@ -1174,7 +1269,7 @@ impl FluxClientPool {
                     let mut failed = self
                         .failed_endpoints
                         .lock()
-                        .expect("Flux failures poisoned");
+                        .unwrap_or_else(|e| e.into_inner());
                     let entry = failed
                         .entry((cand.spec_idx, cand.addr))
                         .or_insert((Instant::now(), 0));
@@ -1195,7 +1290,7 @@ impl FluxClientPool {
                         && self
                             .failed_endpoints
                             .lock()
-                            .expect("Flux failures poisoned")
+                            .unwrap_or_else(|e| e.into_inner())
                             .get(&(cand.spec_idx, cand.addr))
                             .is_none_or(|(until, _)| *until <= now_scale)
                 })
@@ -1207,7 +1302,7 @@ impl FluxClientPool {
                     .filter(|cand| {
                         self.failed_endpoints
                             .lock()
-                            .expect("Flux failures poisoned")
+                            .unwrap_or_else(|e| e.into_inner())
                             .get(&(cand.spec_idx, cand.addr))
                             .is_none_or(|(until, _)| *until <= now_scale)
                     })
@@ -1272,7 +1367,7 @@ impl FluxClientPool {
                             Ok(ch) => {
                                 self.failed_endpoints
                                     .lock()
-                                    .expect("Flux failures poisoned")
+                                    .unwrap_or_else(|e| e.into_inner())
                                     .remove(&(cand.spec_idx, cand.addr));
                                 active.push(ch);
                             }
@@ -1285,7 +1380,7 @@ impl FluxClientPool {
                                 let mut failed = self
                                     .failed_endpoints
                                     .lock()
-                                    .expect("Flux failures poisoned");
+                                    .unwrap_or_else(|e| e.into_inner());
                                 let entry = failed
                                     .entry((cand.spec_idx, cand.addr))
                                     .or_insert((Instant::now(), 0));
@@ -1340,6 +1435,11 @@ impl FluxClientPool {
         };
 
         let client_binding = guard.channel_binding()?;
+        ensure!(
+            static_ss.is_some() || client_binding != [0; 32],
+            "Flux channel {} has no credential-mask secret: set public_key              (CDN origin_plain) or enable tls_binding",
+            spec.id
+        );
         let secret = static_ss.unwrap_or(client_binding);
         let blind_key = derive_blind_key(&secret, &self.session_id, &client_ephemeral_pub)?;
 
@@ -1363,7 +1463,9 @@ impl FluxClientPool {
             *client_proof = proof;
         }
         let t_hello = Instant::now();
-        writer.write_frame(&hello, true).await?;
+        tokio::time::timeout(CHANNEL_DIAL_TIMEOUT, writer.write_frame(&hello, true))
+            .await
+            .context("Flux SessionHello write timed out")??;
 
         let ok_frame = tokio::time::timeout(CHANNEL_DIAL_TIMEOUT, reader.read_frame())
             .await
@@ -1410,6 +1512,7 @@ impl FluxClientPool {
             prio_tx,
             stream_tx,
             dead: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             draining_since_us: AtomicU64::new(0),
             state_notify: Notify::new(),
@@ -1440,44 +1543,98 @@ impl FluxClientPool {
         }
         self.channels
             .lock()
-            .expect("Flux client channels poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(uid, handle.clone());
         self.channel_ready.notify_waiters();
+        // audit17 L12: abort while confirming writer/reader
+        // must not leave the channel in the pool table.
+        struct ChannelTableGuard {
+            pool: Arc<FluxClientPool>,
+            uid: u64,
+            handle: Arc<ClientChannelHandle>,
+            armed: bool,
+        }
+        impl Drop for ChannelTableGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    // audit18 L04: close transport explicitly.
+                    self.handle.guard.close();
+                    self.handle.mark_dead();
+                    self.pool
+                        .channels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.uid);
+                }
+            }
+        }
+        let mut channel_guard = ChannelTableGuard {
+            pool: self.clone(),
+            uid,
+            handle: handle.clone(),
+            armed: true,
+        };
 
         let writer_handle = handle.clone();
-        let writer_task = tokio::spawn(async move {
-            let res = tokio::select! {
-                _ = writer_handle.guard.closed() => Ok(()),
-                res = run_client_writer_loop(&mut writer, &mut prio_rx, &mut stream_rx) => res,
-            };
-            writer_handle.mark_dead();
-            let _ = writer.shutdown().await;
-            res
-        });
-
+        let (writer_task, writer_started) =
+            crate::client_tasks::spawn_client_task_started(async move {
+                let res = tokio::select! {
+                    _ = writer_handle.guard.closed() => Ok(()),
+                    res = run_client_writer_loop(&mut writer, &mut prio_rx, &mut stream_rx) => res,
+                };
+                writer_handle.mark_dead();
+                let _ = tokio::time::timeout(Duration::from_secs(5), writer.shutdown()).await;
+                res
+            });
+        // audit16 L02: confirm the writer started before
+        // spawning the reader; a refused writer otherwise left
+        // a zombie reader holding the socket/pool handle.
+        if writer_started.await.is_err() {
+            handle.mark_dead();
+            self.channels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&uid);
+            bail!("Flux channel refused: task tree is draining");
+        }
+        let writer_abort = writer_task.abort_handle();
         let reader_pool = self.clone();
         let reader_handle = handle.clone();
-        tokio::spawn(async move {
-            if let Err(err) =
-                run_client_reader_loop(&mut reader, &reader_handle, &reader_pool).await
-                && !reader_pool.stop.is_stopped()
-            {
-                tracing::warn!(
-                    channel = %reader_handle.spec_id,
-                    remote = %reader_handle.remote_addr,
-                    "Flux client channel ended: {err:#}"
-                );
-            }
-            reader_handle.mark_dead();
-            writer_task.abort();
-            reader_pool
-                .channels
+        let (_reader_task, reader_started) =
+            crate::client_tasks::spawn_client_task_started(async move {
+                if let Err(err) =
+                    run_client_reader_loop(&mut reader, &reader_handle, &reader_pool).await
+                    && !reader_pool.stop.is_stopped()
+                {
+                    tracing::warn!(
+                        channel = %reader_handle.spec_id,
+                        remote = %reader_handle.remote_addr,
+                        "Flux client channel ended: {err:#}"
+                    );
+                }
+                reader_handle.mark_dead();
+                writer_task.abort();
+                reader_pool
+                    .channels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&uid);
+                reader_pool.warmer_wake.notify_one();
+            });
+        // audit15 L-16 + audit16 L02: reader refusal aborts
+        // the already-started writer instead of orphaning it.
+        if reader_started.await.is_err() {
+            writer_abort.abort();
+            handle.mark_dead();
+            self.channels
                 .lock()
-                .expect("Flux client channels poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&uid);
-            reader_pool.warmer_wake.notify_one();
-        });
-
+            bail!("Flux channel refused: task tree is draining");
+        }
+        handle.ready.store(true, Ordering::Release);
+        self.channel_ready.notify_waiters();
+        channel_guard.armed = false;
         tracing::info!(
             "Flux client channel {}#{} ({:?}/{:?}) ready to {} (rtt={}ms)",
             spec.id,
@@ -1493,6 +1650,7 @@ impl FluxClientPool {
     async fn run_maintenance_loop(self: Arc<Self>, stop: ListenerStopToken) {
         let mut warming = JoinSet::new();
         let mut tick = tokio::time::interval(Duration::from_millis(200));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_probe = Instant::now() - PROBE_INTERVAL;
         loop {
             tokio::select! {
@@ -1526,7 +1684,7 @@ impl FluxClientPool {
         let snapshot = self
             .channels
             .lock()
-            .expect("Flux client channels poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .cloned()
             .collect::<Vec<_>>();
@@ -1581,20 +1739,22 @@ impl FluxClientPool {
         for ch in self
             .channels
             .lock()
-            .expect("Flux client channels poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .values()
         {
-            let pending = *ch.pending_ping.lock().expect("Flux ping poisoned");
+            let pending = *ch.pending_ping.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, sent)) = pending {
                 let timeout_us = ch.probe_timeout_us();
                 if now.saturating_sub(sent) > timeout_us
                     && now.saturating_sub(ch.last_rx_micros.load(Ordering::Relaxed)) > timeout_us
                 {
-                    tracing::warn!(
-                        channel = %ch.spec_id,
-                        remote = %ch.remote_addr,
-                        "Flux channel ping timed out; marking dead"
-                    );
+                    if CHANNEL_DEATH_WARN.allow(Duration::from_secs(10)) {
+                        tracing::warn!(
+                            channel = %ch.spec_id.chars().take(64).collect::<String>(),
+                            remote = %ch.remote_addr,
+                            "Flux channel ping timed out; marking dead"
+                        );
+                    }
                     ch.mark_dead();
                 }
             }
@@ -1613,7 +1773,7 @@ impl FluxClientPool {
             sent_micros: now,
             padding: Bytes::from(pad),
         });
-        *ch.pending_ping.lock().expect("Flux ping poisoned") = Some((seq, now));
+        *ch.pending_ping.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, now));
     }
 
     fn probe_silent_active_channels(&self) {
@@ -1621,7 +1781,7 @@ impl FluxClientPool {
         let snapshot = self
             .channels
             .lock()
-            .expect("Flux client channels poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .cloned()
             .collect::<Vec<_>>();
@@ -1635,7 +1795,7 @@ impl FluxClientPool {
             if ch
                 .pending_ping
                 .lock()
-                .expect("Flux ping poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .is_none()
             {
                 self.send_ping_on_channel(ch, now);
@@ -1652,7 +1812,7 @@ impl FluxClientPool {
             let mut failed = self
                 .failed_endpoints
                 .lock()
-                .expect("Flux failures poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             let before = failed.len();
             failed.retain(|_, (until, _)| *until > now);
             if failed.len() < before {
@@ -1662,7 +1822,7 @@ impl FluxClientPool {
         let snapshot = self
             .channels
             .lock()
-            .expect("Flux client channels poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .cloned()
             .collect::<Vec<_>>();
@@ -1676,7 +1836,7 @@ impl FluxClientPool {
                 let mut sample = ch
                     .throughput_sample
                     .lock()
-                    .expect("Flux throughput poisoned");
+                    .unwrap_or_else(|e| e.into_inner());
                 let rate = (total.saturating_sub(sample.1) as f64
                     / sample.0.elapsed().as_secs_f64().max(0.001))
                     as u64;
@@ -1745,17 +1905,19 @@ impl FluxClientPool {
                 }
             }
 
-            let pending = *ch.pending_ping.lock().expect("Flux ping poisoned");
+            let pending = *ch.pending_ping.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, sent)) = pending {
                 let timeout_us = ch.probe_timeout_us();
                 if now.saturating_sub(sent) > timeout_us
                     && now.saturating_sub(ch.last_rx_micros.load(Ordering::Relaxed)) > timeout_us
                 {
-                    tracing::warn!(
-                        channel = %ch.spec_id,
-                        remote = %ch.remote_addr,
-                        "Flux channel probe timed out; marking dead"
-                    );
+                    if CHANNEL_DEATH_WARN.allow(Duration::from_secs(10)) {
+                        tracing::warn!(
+                            channel = %ch.spec_id.chars().take(64).collect::<String>(),
+                            remote = %ch.remote_addr,
+                            "Flux channel probe timed out; marking dead"
+                        );
+                    }
                     ch.mark_dead();
                 }
                 continue;
@@ -1834,219 +1996,6 @@ impl FluxClientPool {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod maintenance_tests {
-    use super::*;
-    use std::future::{Future, poll_fn};
-
-    #[tokio::test]
-    async fn unavailable_entrances_do_not_spin_maintenance() -> Result<()> {
-        let reserved = TcpListener::bind("127.0.0.1:0").await?;
-        let port = reserved.local_addr()?.port();
-        drop(reserved);
-        let proxy: crate::config_compat::mihomo::MihomoFluxProxy = serde_json::from_value(
-            serde_json::json!({
-                "name": "Flux", "server": "127.0.0.1", "port": port,
-                "key": "test-user",
-                "channels": [{"id": "tcp", "transport": "tcp", "security": "obfs", "public-key": crate::flux::config::generate_flux_x25519_keypair()?.1}],
-            }),
-        )?;
-        let pool = FluxClientPool::new(proxy.to_client_config("127.0.0.1:0".parse()?)?)?;
-        let stop = pool.stop.clone();
-        let polls = Arc::new(AtomicUsize::new(0));
-        let observed = polls.clone();
-        let mut maintenance = Box::pin(pool.run_maintenance_loop(stop.clone()));
-        let task = tokio::spawn(async move {
-            poll_fn(|cx| {
-                observed.fetch_add(1, Ordering::Relaxed);
-                maintenance.as_mut().poll(cx)
-            })
-            .await;
-        });
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        stop.stop();
-        task.await?;
-        assert!(polls.load(Ordering::Relaxed) < 64);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn idle_excess_channels_scale_in_while_preserving_dual_stack_floor() -> Result<()> {
-        let pub_key = crate::flux::config::generate_flux_x25519_keypair()?.1;
-        let proxy: crate::config_compat::mihomo::MihomoFluxProxy = serde_json::from_value(
-            serde_json::json!({
-                "name": "Flux",
-                "server": "edge.example.com",
-                "port": 443,
-                "key": "test-user",
-                "ip-strategy": "latency",
-                "standby-channels": 0,
-                "channel-max-mbps": 20,
-                "resolved-v4": ["127.0.0.1"],
-                "resolved-v6": ["::1"],
-                "channels": [
-                    {"id": "v4", "transport": "tcp", "ip-version": "ipv4", "security": "obfs", "public-key": pub_key.clone()},
-                    {"id": "v6", "transport": "tcp", "ip-version": "ipv6", "security": "obfs", "public-key": pub_key}
-                ],
-            }),
-        )?;
-        let pool = FluxClientPool::new(proxy.to_client_config("127.0.0.1:0".parse()?)?)?;
-        let old_created = Instant::now() - Duration::from_secs(20);
-
-        let make_handle =
-            |uid: u64, spec_idx: usize, addr: SocketAddr, rtt: u64, created_at: Instant| {
-                let (a, _b) = tokio::io::duplex(64);
-                let (_, _, guard) = super::super::transport::split_boxed_stream_with_binding(
-                    Box::new(a),
-                    Some([7; 32]),
-                );
-                let (prio_tx, _prio_rx) = mpsc::channel(crate::flux::frame::PRIO_QUEUE_FRAMES);
-                let (stream_tx, _stream_rx) = mpsc::channel(16);
-                Arc::new(ClientChannelHandle {
-                    uid,
-                    spec_idx,
-                    spec_id: format!("ch-{uid}"),
-                    remote_addr: addr,
-                    transport: FluxTransportKind::Tcp,
-                    security: FluxSecurityMode::Obfs,
-                    role: FluxChannelRole::Primary,
-                    weight: 100,
-                    prio_tx,
-                    stream_tx,
-                    dead: AtomicBool::new(false),
-                    draining: AtomicBool::new(false),
-                    draining_since_us: AtomicU64::new(0),
-                    state_notify: Notify::new(),
-                    active_streams: AtomicUsize::new(0),
-                    last_rx_micros: AtomicU64::new(0),
-                    pending_ping: StdMutex::new(None),
-                    baseline_rtt_ms: AtomicU64::new(rtt),
-                    smoothed_rtt_ms: AtomicU64::new(rtt),
-                    degraded_strikes: AtomicUsize::new(0),
-                    bytes_transferred: AtomicU64::new(0),
-                    last_rate_sample_us: AtomicU64::new(0),
-                    cached_rate_bps: AtomicU64::new(0),
-                    rate_state: StdMutex::new((0, 0, 0)),
-                    shed_tokens: AtomicUsize::new(0),
-                    shed_notify: Notify::new(),
-                    last_shed_us: AtomicU64::new(0),
-                    throughput_sample: StdMutex::new((Instant::now(), 0, 0)),
-                    throughput_degraded: AtomicBool::new(false),
-                    created_at,
-                    rotate_after: None,
-                    rotate_bytes_limit: None,
-                    guard,
-                })
-            };
-
-        let ch1 = make_handle(1, 0, "127.0.0.1:443".parse()?, 20, old_created);
-        let ch2 = make_handle(2, 0, "127.0.0.1:443".parse()?, 25, old_created);
-        let ch3 = make_handle(3, 0, "127.0.0.1:443".parse()?, 30, Instant::now()); // young (<15s)
-        let ch4 = make_handle(4, 1, "[::1]:443".parse()?, 80, old_created); // sole IPv6 channel
-        {
-            let mut map = pool.channels.lock().unwrap();
-            for ch in [&ch1, &ch2, &ch3, &ch4] {
-                map.insert(ch.uid, ch.clone());
-            }
-        }
-
-        let snap = pool.usable_channels();
-        pool.shrink_idle_excess_channels(&snap);
-
-        // ch2 (excess old IPv4) shrinks; ch4 (sole IPv6 for dual-stack latency) & ch3 (young) & ch1 stay!
-        assert!(!ch1.is_dead());
-        assert!(ch2.is_dead());
-        assert!(!ch3.is_dead());
-        assert!(!ch4.is_dead());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn draining_channel_sheds_single_stream_and_closes_when_empty() -> Result<()> {
-        let pub_key = crate::flux::config::generate_flux_x25519_keypair()?.1;
-        let proxy: crate::config_compat::mihomo::MihomoFluxProxy =
-            serde_json::from_value(serde_json::json!({
-                "name": "Flux",
-                "server": "127.0.0.1",
-                "port": 443,
-                "key": "test-user",
-                "channel-max-mbps": 0,
-                "channels": [
-                    {"id": "v4", "transport": "tcp", "security": "obfs", "public-key": pub_key}
-                ],
-            }))?;
-        let pool = FluxClientPool::new(proxy.to_client_config("127.0.0.1:0".parse()?)?)?;
-        let make = |uid: u64| {
-            let (a, _b) = tokio::io::duplex(64);
-            let (_, _, guard) = super::super::transport::split_boxed_stream_with_binding(
-                Box::new(a),
-                Some([9; 32]),
-            );
-            let (prio_tx, _prio_rx) = mpsc::channel(crate::flux::frame::PRIO_QUEUE_FRAMES);
-            let (stream_tx, _stream_rx) = mpsc::channel(16);
-            Arc::new(ClientChannelHandle {
-                uid,
-                spec_idx: 0,
-                spec_id: format!("ch-{uid}"),
-                remote_addr: "127.0.0.1:443".parse().unwrap(),
-                transport: FluxTransportKind::Tcp,
-                security: FluxSecurityMode::Obfs,
-                role: FluxChannelRole::Primary,
-                weight: 100,
-                prio_tx,
-                stream_tx,
-                dead: AtomicBool::new(false),
-                draining: AtomicBool::new(false),
-                draining_since_us: AtomicU64::new(0),
-                state_notify: Notify::new(),
-                active_streams: AtomicUsize::new(0),
-                last_rx_micros: AtomicU64::new(0),
-                pending_ping: StdMutex::new(None),
-                baseline_rtt_ms: AtomicU64::new(20),
-                smoothed_rtt_ms: AtomicU64::new(20),
-                degraded_strikes: AtomicUsize::new(0),
-                bytes_transferred: AtomicU64::new(0),
-                last_rate_sample_us: AtomicU64::new(0),
-                cached_rate_bps: AtomicU64::new(0),
-                rate_state: StdMutex::new((0, 0, 0)),
-                shed_tokens: AtomicUsize::new(0),
-                shed_notify: Notify::new(),
-                last_shed_us: AtomicU64::new(0),
-                throughput_sample: StdMutex::new((Instant::now(), 0, 0)),
-                throughput_degraded: AtomicBool::new(false),
-                created_at: Instant::now(),
-                rotate_after: None,
-                rotate_bytes_limit: None,
-                guard,
-            })
-        };
-        let old_ch = make(1);
-        let new_ch = make(2);
-        {
-            let mut map = pool.channels.lock().unwrap();
-            map.insert(old_ch.uid, old_ch.clone());
-            map.insert(new_ch.uid, new_ch.clone());
-        }
-        let mut slot = StreamSlotGuard::try_acquire(old_ch.clone()).expect("acquire old_ch");
-        old_ch.mark_draining_at(pool.now_micros());
-        assert!(!old_ch.is_dead(), "still has 1 active stream");
-
-        pool.refresh_rates_and_rebalance();
-        tokio::time::timeout(Duration::from_millis(200), old_ch.wait_shed_requested()).await?;
-        let target = pool
-            .pick_drain_target_channel(&old_ch)
-            .expect("drain target available even with channel-max-mbps=0");
-        assert_eq!(target.uid, new_ch.uid);
-        slot.switch_to(target);
-        assert!(
-            old_ch.is_dead(),
-            "draining channel closes immediately when last stream leaves"
-        );
-        assert_eq!(new_ch.active_stream_count(), 1);
-        Ok(())
     }
 }
 
@@ -2165,11 +2114,31 @@ async fn run_client_writer_loop(
             },
         };
         push_coalesced_frame(&mut batch, first);
-        while batch.len() < WRITER_BATCH_MAX {
+        // Prio quota fairness, mirroring the server writer
+        // (audit14 L-28): after 8 consecutive prio frames a
+        // queued stream frame goes next, so an Ack flood
+        // cannot starve uplink stream data batch after batch.
+        let mut prio_streak = 0usize;
+        // audit17 L28: same Ack-coalescing fill cap as server.
+        let mut consumed = 0usize;
+        while batch.len() < WRITER_BATCH_MAX && consumed < 256 {
+            consumed += 1;
+            if prio_streak >= 8 {
+                match stream_rx.try_recv() {
+                    Ok(s) => {
+                        push_coalesced_frame(&mut batch, s);
+                        prio_streak = 0;
+                        continue;
+                    }
+                    Err(_) => prio_streak = 0,
+                }
+            }
             if let Ok(p) = prio_rx.try_recv() {
                 push_coalesced_frame(&mut batch, p);
+                prio_streak += 1;
             } else if let Ok(s) = stream_rx.try_recv() {
                 push_coalesced_frame(&mut batch, s);
+                prio_streak = 0;
             } else {
                 break;
             }
@@ -2181,11 +2150,51 @@ async fn run_client_writer_loop(
     }
 }
 
+fn dispatch_client_event(pool: &Arc<FluxClientPool>, stream_id: u32, event: ClientStreamEvent) {
+    let tx = pool
+        .streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&stream_id)
+        .cloned();
+    let Some(tx) = tx else { return };
+    // try_send: one slow stream must not head-of-line block the
+    // channel reader. Full queue => unregister just that stream
+    // and deliver Truncated once the queue drains.
+    if let Err(error) = tx.try_send(event) {
+        pool.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stream_id);
+        // audit25 L12: Closed is silent; Full warn is gated.
+        if matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
+            return;
+        }
+        if pool.queue_full_warn.allow(Duration::from_secs(1)) {
+            tracing::warn!(
+                "Flux client stream {stream_id} event queue full; truncating that stream"
+            );
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // Bounded (audit15 L-15): a consumer that neither
+            // reads nor drops must not park this task forever.
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(120),
+                    tx.send(ClientStreamEvent::Truncated),
+                )
+                .await;
+            });
+        }
+    }
+}
+
 async fn run_client_reader_loop(
     reader: &mut FluxFrameReader,
     ch: &Arc<ClientChannelHandle>,
     pool: &Arc<FluxClientPool>,
 ) -> Result<()> {
+    // audit17 L29 + audit18 L30: pool-level Pong budget.
     while let Some(frame) = reader.read_frame().await? {
         let rx_now_us = pool.now_micros();
         ch.last_rx_micros.store(rx_now_us, Ordering::Relaxed);
@@ -2195,17 +2204,24 @@ async fn run_client_reader_loop(
                 sent_micros,
                 padding,
             } => {
-                let _ = ch.send_prio(FluxFrame::Pong {
-                    seq,
-                    echo_micros: sent_micros,
-                    padding,
-                });
+                let pong_allowed = pool
+                    .pong_budget
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .allow(std::time::Instant::now());
+                if pong_allowed {
+                    let _ = ch.send_prio(FluxFrame::Pong {
+                        seq,
+                        echo_micros: sent_micros,
+                        padding,
+                    });
+                }
             }
             FluxFrame::Pong {
                 seq, echo_micros, ..
             } => {
                 let valid = {
-                    let mut pending = ch.pending_ping.lock().expect("Flux ping poisoned");
+                    let mut pending = ch.pending_ping.lock().unwrap_or_else(|e| e.into_inner());
                     if *pending == Some((seq, echo_micros)) {
                         *pending = None;
                         true
@@ -2239,66 +2255,38 @@ async fn run_client_reader_loop(
                 ch.bytes_transferred
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
                 pool.maybe_observe_channel_rate(ch, rx_now_us);
-                let tx = pool
-                    .streams
-                    .lock()
-                    .expect("Flux client streams poisoned")
-                    .get(&stream_id)
-                    .cloned();
-                if let Some(tx) = tx {
-                    let _ = tx
-                        .send(ClientStreamEvent::Data {
-                            epoch,
-                            offset,
-                            payload,
-                        })
-                        .await;
-                }
+                dispatch_client_event(
+                    pool,
+                    stream_id,
+                    ClientStreamEvent::Data {
+                        epoch,
+                        offset,
+                        payload,
+                    },
+                );
             }
             FluxFrame::StreamAck {
                 stream_id,
                 ack_offset,
             } => {
-                let tx = pool
-                    .streams
-                    .lock()
-                    .expect("Flux client streams poisoned")
-                    .get(&stream_id)
-                    .cloned();
-                if let Some(tx) = tx {
-                    let _ = tx.send(ClientStreamEvent::Ack { ack_offset }).await;
-                }
+                dispatch_client_event(pool, stream_id, ClientStreamEvent::Ack { ack_offset });
             }
             FluxFrame::StreamFin {
                 stream_id,
                 epoch,
                 final_offset,
             } => {
-                let tx = pool
-                    .streams
-                    .lock()
-                    .expect("Flux client streams poisoned")
-                    .get(&stream_id)
-                    .cloned();
-                if let Some(tx) = tx {
-                    let _ = tx
-                        .send(ClientStreamEvent::Fin {
-                            epoch,
-                            final_offset,
-                        })
-                        .await;
-                }
+                dispatch_client_event(
+                    pool,
+                    stream_id,
+                    ClientStreamEvent::Fin {
+                        epoch,
+                        final_offset,
+                    },
+                );
             }
             FluxFrame::StreamRst { stream_id, code } => {
-                let tx = pool
-                    .streams
-                    .lock()
-                    .expect("Flux client streams poisoned")
-                    .get(&stream_id)
-                    .cloned();
-                if let Some(tx) = tx {
-                    let _ = tx.send(ClientStreamEvent::Rst { code }).await;
-                }
+                dispatch_client_event(pool, stream_id, ClientStreamEvent::Rst { code });
             }
             FluxFrame::UdpDatagram {
                 assoc_id,
@@ -2352,7 +2340,7 @@ async fn handle_client_udp_datagram(
                 created_at: Instant::now(),
                 fragments: FragmentPayload::new(frag_total),
             });
-        if entry.fragments.count() != usize::from(frag_total) {
+        if entry.fragments.count() != usize::from(frag_total) || entry.target != target {
             frags.remove(&(assoc_id, packet_id));
             return;
         }
@@ -2373,11 +2361,12 @@ async fn handle_client_udp_datagram(
     let tx = pool
         .udp_assocs
         .lock()
-        .expect("Flux client udp_assocs poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .get(&assoc_id)
         .cloned();
     if let Some(tx) = tx {
-        let _ = tx.send(assembled).await;
+        // UDP: drop on full queue rather than stall the reader.
+        let _ = tx.try_send(assembled);
     }
 }
 
@@ -2404,12 +2393,19 @@ async fn handle_flux_socks_client(
                 }
             };
 
-            let stream_id = pool.next_stream_id.fetch_add(1, Ordering::Relaxed);
             let (ev_tx, mut ev_rx) = mpsc::channel::<ClientStreamEvent>(512);
-            pool.streams
-                .lock()
-                .expect("Flux client streams poisoned")
-                .insert(stream_id, ev_tx);
+            // Skip ids still in use (u32 wraparound must never
+            // overwrite a live stream's sender).
+            let stream_id = {
+                let mut streams = pool.streams.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let candidate = pool.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                    if candidate != 0 && !streams.contains_key(&candidate) {
+                        streams.insert(candidate, ev_tx);
+                        break candidate;
+                    }
+                }
+            };
 
             let open_frame = FluxFrame::StreamOpen {
                 stream_id,
@@ -2428,7 +2424,7 @@ async fn handle_flux_socks_client(
             if !opened {
                 pool.streams
                     .lock()
-                    .expect("Flux client streams poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&stream_id);
                 let _ = socks::write_reply(&mut local, socks::REPLY_GENERAL_FAILURE).await;
                 bail!("failed to open Flux stream on any channel");
@@ -2451,7 +2447,7 @@ async fn handle_flux_socks_client(
                 Err((Some(reply_code), err)) => {
                     pool.streams
                         .lock()
-                        .expect("Flux client streams poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .remove(&stream_id);
                     let _ = socks::write_reply(&mut local, reply_code).await;
                     return Err(err);
@@ -2459,7 +2455,7 @@ async fn handle_flux_socks_client(
                 Err((None, err)) => {
                     pool.streams
                         .lock()
-                        .expect("Flux client streams poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .remove(&stream_id);
                     return Err(err);
                 }
@@ -2468,7 +2464,7 @@ async fn handle_flux_socks_client(
             if let Err(err) = socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await {
                 pool.streams
                     .lock()
-                    .expect("Flux client streams poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&stream_id);
                 let _ = slot
                     .ch
@@ -2494,7 +2490,7 @@ async fn handle_flux_socks_client(
             .await;
             pool.streams
                 .lock()
-                .expect("Flux client streams poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&stream_id);
             res
         }
@@ -2519,7 +2515,7 @@ async fn wait_flux_stream_open(
     ev_rx: &mut mpsc::Receiver<ClientStreamEvent>,
     core_session: Option<&CoreSession>,
 ) -> std::result::Result<Option<ClientStreamEvent>, (Option<u8>, anyhow::Error)> {
-    let empty_win = SendWindowBuffer::new(DEFAULT_STREAM_WINDOW_BYTES);
+    let mut empty_win = SendWindowBuffer::new(DEFAULT_STREAM_WINDOW_BYTES);
     let empty_recv = RecvOffsetAssembler::default();
     let deadline = tokio::time::Instant::now() + STREAM_OPEN_TIMEOUT;
     let mut watch_local = true;
@@ -2587,7 +2583,7 @@ async fn wait_flux_stream_open(
                     stream_id,
                     epoch,
                     target,
-                    &empty_win,
+                    &mut empty_win,
                     &empty_recv,
                     false,
                 )
@@ -2604,6 +2600,12 @@ async fn wait_flux_stream_open(
                 Some(ev @ ClientStreamEvent::Data { .. })
                 | Some(ev @ ClientStreamEvent::Fin { .. }) => {
                     return Ok(Some(ev));
+                }
+                Some(ClientStreamEvent::Truncated) => {
+                    return Err((
+                        Some(socks::REPLY_GENERAL_FAILURE),
+                        anyhow::anyhow!("Flux stream {stream_id} truncated before connect reply"),
+                    ));
                 }
                 Some(ClientStreamEvent::Rst { code }) => {
                     let reply = if (0x01..=0x08).contains(&code) {
@@ -2663,6 +2665,58 @@ impl Drop for StreamSlotGuard {
     }
 }
 
+/// Charged uplink frame that could not queue yet (channel
+/// queue full). RAII refund: every terminal exit (cancel,
+/// drain, RST, read error, task abort) refunds it, since the
+/// bytes never left; migration disarms it because the send
+/// window retransmits the same bytes under the original
+/// charge (no double-billing, no free replay).
+struct PendingUplink {
+    frame: Option<FluxFrame>,
+    core_session: Option<CoreSession>,
+}
+
+impl PendingUplink {
+    fn new(core_session: Option<CoreSession>) -> Self {
+        Self {
+            frame: None,
+            core_session,
+        }
+    }
+    fn is_none(&self) -> bool {
+        self.frame.is_none()
+    }
+    fn is_some(&self) -> bool {
+        self.frame.is_some()
+    }
+    fn set(&mut self, frame: FluxFrame) {
+        self.discard();
+        self.frame = Some(frame);
+    }
+    fn take_disarmed(&mut self) -> Option<FluxFrame> {
+        self.frame.take()
+    }
+    /// Drop without refunding: migration retransmits these
+    /// bytes from the send window under the original charge.
+    fn disarm(&mut self) {
+        self.frame = None;
+    }
+    fn discard(&mut self) {
+        if let Some(FluxFrame::StreamData { payload, .. }) = self.frame.take()
+            && let Some(session) = &self.core_session
+            && !payload.is_empty()
+        {
+            session.unrecord_upload(payload.len());
+        }
+    }
+}
+
+impl Drop for PendingUplink {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_client_stream(
     mut local: TcpStream,
@@ -2678,10 +2732,13 @@ async fn run_client_stream(
     let mut epoch = initial_epoch;
     let mut uplink_win = SendWindowBuffer::new(DEFAULT_STREAM_WINDOW_BYTES);
     let mut downlink_recv = RecvOffsetAssembler::default();
-    let _ = downlink_recv.accept_migrate(initial_epoch);
+    ensure!(
+        downlink_recv.accept_migrate(initial_epoch),
+        "Flux initial epoch {initial_epoch} outside accepted window"
+    );
     let mut uplink_done = false;
     let mut downlink_done = false;
-    let mut pending_uplink: Option<FluxFrame> = None;
+    let mut pending_uplink = PendingUplink::new(core_session.clone());
     let mut half_close_deadline: Option<Instant> = None;
     let mut last_rebalance: Option<Instant> = None;
     let mut read_buf = vec![0u8; MAX_FLUX_CHUNK_LEN];
@@ -2694,11 +2751,37 @@ async fn run_client_stream(
                     offset,
                     payload,
                 } => {
-                    if let Some(fresh) = downlink_recv.accept_data(pkt_epoch, offset, payload)? {
+                    if downlink_recv.data_rejected(pkt_epoch, offset, payload.len()) {
+                        let _ = slot.ch.send_prio(FluxFrame::StreamRst {
+                            stream_id,
+                            code: RST_REMOTE_RESET,
+                        });
+                        socket_protect::reset_tcp_stream(&local);
+                        bail!("Flux downlink data epoch outside accepted window");
+                    }
+                    let accepted = match downlink_recv.accept_data(pkt_epoch, offset, payload) {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            let _ = slot.ch.send_prio(FluxFrame::StreamRst {
+                                stream_id,
+                                code: RST_REMOTE_RESET,
+                            });
+                            socket_protect::reset_tcp_stream(&local);
+                            return Err(error).context("Flux downlink data rejected");
+                        }
+                    };
+                    if let Some(fresh) = accepted {
                         if let Some(session) = &core_session {
                             session.record_download(fresh.len()).await?;
                         }
-                        if let Err(err) = local.write_all(&fresh).await {
+                        let write_result = match &core_session {
+                            Some(session) => {
+                                crate::relay::write_counted(&mut local, &fresh, session, false)
+                                    .await
+                            }
+                            None => local.write_all(&fresh).await.map_err(anyhow::Error::from),
+                        };
+                        if let Err(err) = write_result {
                             let _ = slot
                                 .ch
                                 .send_stream(FluxFrame::StreamRst {
@@ -2721,14 +2804,22 @@ async fn run_client_stream(
                     epoch: pkt_epoch,
                     final_offset,
                 } => {
+                    if downlink_recv.fin_rejected(pkt_epoch, final_offset) {
+                        let _ = slot.ch.send_prio(FluxFrame::StreamRst {
+                            stream_id,
+                            code: RST_REMOTE_RESET,
+                        });
+                        socket_protect::reset_tcp_stream(&local);
+                        bail!("Flux downlink FIN rejected");
+                    }
                     if downlink_recv.accept_fin(pkt_epoch, final_offset) {
                         downlink_done = true;
                         let _ = local.shutdown().await;
                     }
                 }
-                ClientStreamEvent::Rst { .. } => {
+                ClientStreamEvent::Rst { .. } | ClientStreamEvent::Truncated => {
                     socket_protect::reset_tcp_stream(&local);
-                    return Ok(());
+                    bail!("Flux stream truncated or reset");
                 }
             }
         }
@@ -2778,16 +2869,17 @@ async fn run_client_stream(
                 return Ok(());
             }
             _ = ch_watch.wait_needs_migration() => {
-                pending_uplink = None;
-                migrate_client_stream(
+                pending_uplink.disarm();
+                migrate_client_stream_or_refund(
                     &pool,
                     &mut slot,
                     stream_id,
                     &mut epoch,
                     &target,
-                    &uplink_win,
+                    &mut uplink_win,
                     &downlink_recv,
                     uplink_done,
+                &core_session,
                 )
                 .await?;
             }
@@ -2801,7 +2893,7 @@ async fn run_client_stream(
                 };
                 if let Some(next_ch) = target_ch
                 {
-                    pending_uplink = None;
+                    pending_uplink.disarm();
                     epoch = epoch.saturating_add(1);
                     let cur_epoch = epoch;
                     slot.switch_to(next_ch);
@@ -2811,22 +2903,23 @@ async fn run_client_stream(
                         stream_id,
                         cur_epoch,
                         &target,
-                        &uplink_win,
+                        &mut uplink_win,
                         &downlink_recv,
                         uplink_done,
                     )
                     .await
                     {
                         slot.ch.mark_dead();
-                        migrate_client_stream(
+                        migrate_client_stream_or_refund(
                             &pool,
                             &mut slot,
                             stream_id,
                             &mut epoch,
                             &target,
-                            &uplink_win,
+                            &mut uplink_win,
                             &downlink_recv,
                             uplink_done,
+                        &core_session,
                         )
                         .await?;
                     }
@@ -2835,22 +2928,23 @@ async fn run_client_stream(
             permit_res = ch_pending.reserve_stream(), if pending_uplink.is_some() => {
                 match permit_res {
                     Some(permit) => {
-                        if let Some(frame) = pending_uplink.take() {
+                        if let Some(frame) = pending_uplink.take_disarmed() {
                             ch_pending.record_outbound_bytes(&frame);
                             permit.send(frame);
                         }
                     }
                     None => {
-                        pending_uplink = None;
-                        migrate_client_stream(
+                        pending_uplink.disarm();
+                        migrate_client_stream_or_refund(
                             &pool,
                             &mut slot,
                             stream_id,
                             &mut epoch,
                             &target,
-                            &uplink_win,
+                            &mut uplink_win,
                             &downlink_recv,
                             uplink_done,
+                        &core_session,
                         )
                         .await?;
                     }
@@ -2871,12 +2965,43 @@ async fn run_client_stream(
                             offset,
                             payload,
                         } => {
-                            let accepted = downlink_recv.accept_data(pkt_epoch, offset, payload)?;
+                            if downlink_recv.data_rejected(pkt_epoch, offset, payload.len()) {
+                                let _ = slot.ch.send_prio(FluxFrame::StreamRst {
+                                    stream_id,
+                                    code: RST_REMOTE_RESET,
+                                });
+                                socket_protect::reset_tcp_stream(&local);
+                                bail!("Flux downlink data epoch outside accepted window");
+                            }
+                            let accepted =
+                                match downlink_recv.accept_data(pkt_epoch, offset, payload) {
+                                    Ok(accepted) => accepted,
+                                    Err(error) => {
+                                        let _ = slot.ch.send_prio(FluxFrame::StreamRst {
+                                            stream_id,
+                                            code: RST_REMOTE_RESET,
+                                        });
+                                        socket_protect::reset_tcp_stream(&local);
+                                        return Err(error)
+                                            .context("Flux downlink data rejected");
+                                    }
+                                };
                             if let Some(fresh) = accepted {
                                 if let Some(session) = &core_session {
                                     session.record_download(fresh.len()).await?;
                                 }
-                                if let Err(err) = local.write_all(&fresh).await {
+                                let write_result = match &core_session {
+                                    Some(session) => {
+                                        crate::relay::write_counted(
+                                            &mut local, &fresh, session, false,
+                                        )
+                                        .await
+                                    }
+                                    None => {
+                                        local.write_all(&fresh).await.map_err(anyhow::Error::from)
+                                    }
+                                };
+                                if let Err(err) = write_result {
                                     let rst = FluxFrame::StreamRst {
                                         stream_id,
                                         code: RST_CLIENT_ABORT,
@@ -2902,6 +3027,14 @@ async fn run_client_stream(
                             epoch: pkt_epoch,
                             final_offset,
                         } => {
+                            if downlink_recv.fin_rejected(pkt_epoch, final_offset) {
+                                let _ = slot.ch.send_prio(FluxFrame::StreamRst {
+                                    stream_id,
+                                    code: RST_REMOTE_RESET,
+                                });
+                                socket_protect::reset_tcp_stream(&local);
+                                bail!("Flux downlink FIN rejected");
+                            }
                             if downlink_recv.accept_fin(pkt_epoch, final_offset) && !downlink_done {
                                 downlink_done = true;
                                 let _ = local.shutdown().await;
@@ -2910,6 +3043,10 @@ async fn run_client_stream(
                                         Some(Instant::now() + Duration::from_secs(5));
                                 }
                             }
+                        }
+                        ClientStreamEvent::Truncated => {
+                            socket_protect::reset_tcp_stream(&local);
+                            bail!("Flux stream truncated: consumer too slow");
                         }
                         ClientStreamEvent::Rst { code } => {
                             socket_protect::reset_tcp_stream(&local);
@@ -2945,17 +3082,18 @@ async fn run_client_stream(
                         };
                         match slot.ch.try_send_stream(fin_frame) {
                             Ok(()) => {}
-                            Err(Some(returned)) => pending_uplink = Some(returned),
+                            Err(Some(returned)) => pending_uplink.set(returned),
                             Err(None) => {
-                                migrate_client_stream(
+                                migrate_client_stream_or_refund(
                                     &pool,
                                     &mut slot,
                                     stream_id,
                                     &mut epoch,
                                     &target,
-                                    &uplink_win,
+                                    &mut uplink_win,
                                     &downlink_recv,
                                     uplink_done,
+                                &core_session,
                                 )
                                 .await?;
                             }
@@ -2980,17 +3118,18 @@ async fn run_client_stream(
                             Ok(()) => {
                                 pool.maybe_observe_channel_rate(&slot.ch, pool.now_micros());
                             }
-                            Err(Some(returned)) => pending_uplink = Some(returned),
+                            Err(Some(returned)) => pending_uplink.set(returned),
                             Err(None) => {
-                                migrate_client_stream(
+                                migrate_client_stream_or_refund(
                                     &pool,
                                     &mut slot,
                                     stream_id,
                                     &mut epoch,
                                     &target,
-                                    &uplink_win,
+                                    &mut uplink_win,
                                     &downlink_recv,
                                     uplink_done,
+                                &core_session,
                                 )
                                 .await?;
                             }
@@ -3025,7 +3164,7 @@ async fn send_stream_migration_frames(
     stream_id: u32,
     cur_epoch: u32,
     target: &ProxyTarget,
-    uplink_win: &SendWindowBuffer,
+    uplink_win: &mut SendWindowBuffer,
     downlink_recv: &RecvOffsetAssembler,
     uplink_done: bool,
 ) -> bool {
@@ -3072,7 +3211,7 @@ async fn migrate_client_stream(
     stream_id: u32,
     epoch: &mut u32,
     target: &ProxyTarget,
-    uplink_win: &SendWindowBuffer,
+    uplink_win: &mut SendWindowBuffer,
     downlink_recv: &RecvOffsetAssembler,
     uplink_done: bool,
 ) -> Result<()> {
@@ -3100,16 +3239,61 @@ async fn migrate_client_stream(
     bail!("Flux stream {stream_id} migration exhausted available channels")
 }
 
+/// Migrate, refunding charged-but-unacked uplink bytes if
+/// migration is exhausted (audit9 auditor2 M2). Those bytes
+/// were charged at local-read time and sit in the send window
+/// (including a disarmed pending frame, which is the same
+/// bytes, counted once); with every channel dead they can
+/// never be delivered, so the charge must not stand. Bytes
+/// the server already acked are not in the window and stay
+/// billed. A successful migration retransmits under the
+/// original charge, unchanged.
+#[allow(clippy::too_many_arguments)]
+async fn migrate_client_stream_or_refund(
+    pool: &Arc<FluxClientPool>,
+    slot: &mut StreamSlotGuard,
+    stream_id: u32,
+    epoch: &mut u32,
+    target: &ProxyTarget,
+    uplink_win: &mut SendWindowBuffer,
+    downlink_recv: &RecvOffsetAssembler,
+    uplink_done: bool,
+    core_session: &Option<CoreSession>,
+) -> Result<()> {
+    let res = migrate_client_stream(
+        pool,
+        slot,
+        stream_id,
+        epoch,
+        target,
+        uplink_win,
+        downlink_recv,
+        uplink_done,
+    )
+    .await;
+    if res.is_err()
+        && let Some(session) = core_session
+    {
+        let unacked: usize = uplink_win
+            .unacked_from(uplink_win.acked_offset())
+            .iter()
+            .map(|(_, chunk)| chunk.len())
+            .sum();
+        if unacked > 0 {
+            session.unrecord_upload(unacked);
+        }
+    }
+    res
+}
+
 async fn handle_flux_udp_associate(
     mut control: TcpStream,
     pool: Arc<FluxClientPool>,
     core_session: Option<CoreSession>,
 ) -> Result<()> {
     let _ = pool.pick_channel_for_udp().await?;
-    let bind_ip = match control.local_addr()?.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        ip => ip,
-    };
+    let bind_ip = crate::protocol::associate_bind_ip(control.local_addr()?.ip());
+    let control_ip = control.peer_addr().ok().map(|addr| addr.ip());
     let local_udp = Arc::new(
         UdpSocket::bind(SocketAddr::new(bind_ip, 0))
             .await
@@ -3117,14 +3301,20 @@ async fn handle_flux_udp_associate(
     );
     socks::write_reply_with_bind(&mut control, 0x00, local_udp.local_addr()?).await?;
 
-    let assoc_id = pool.next_udp_assoc_id.fetch_add(1, Ordering::Relaxed);
     let (udp_tx, mut udp_rx) = mpsc::channel::<(ProxyTarget, Vec<u8>)>(128);
-    pool.udp_assocs
-        .lock()
-        .expect("Flux client udp_assocs poisoned")
-        .insert(assoc_id, udp_tx);
+    let assoc_id = {
+        let mut assocs = pool.udp_assocs.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let candidate = pool.next_udp_assoc_id.fetch_add(1, Ordering::Relaxed);
+            if candidate != 0 && !assocs.contains_key(&candidate) {
+                assocs.insert(candidate, udp_tx);
+                break candidate;
+            }
+        }
+    };
 
     let mut client_peer: Option<SocketAddr> = None;
+    let mut last_activity = tokio::time::Instant::now();
     let mut pkt_buf = crate::relay::UdpBuffer::acquire(65535 + 512);
     let mut ctrl_probe = [0u8; 1];
 
@@ -3138,6 +3328,7 @@ async fn handle_flux_udp_associate(
         };
 
         tokio::select! {
+            _ = tokio::time::sleep_until(last_activity + Duration::from_secs(300)) => break Ok(()),
             _ = cancel_fut => break Err(anyhow::anyhow!("core session cancelled")),
             read = control.read(&mut ctrl_probe) => {
                 if read.context("read Flux SOCKS UDP control")? == 0 {
@@ -3146,42 +3337,98 @@ async fn handle_flux_udp_associate(
             }
             received = local_udp.recv_from(&mut pkt_buf) => {
                 let (read, peer) = received.context("recv Flux local SOCKS UDP")?;
+                if !crate::protocol::udp_peer_allowed(control_ip, peer.ip()) {
+                    continue;
+                }
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&pkt_buf[..read]) else {
+                    continue;
+                };
                 client_peer = Some(peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&pkt_buf[..read])?;
+                last_activity = tokio::time::Instant::now();
+                // Pick the channel before charging: a pick
+                // failure must not bill an unsent packet.
+                let out_ch = match pool.pick_channel_for_udp().await {
+                    Ok(ch) => ch,
+                    Err(error) => {
+                        static UDP_PICK_GATE: crate::admission::WarnGate =
+                            crate::admission::WarnGate::new();
+                        if UDP_PICK_GATE.allow(Duration::from_secs(1)) {
+                            tracing::debug!(%error, "Flux UDP channel pick failed; dropping packet");
+                        }
+                        continue;
+                    }
+                };
                 if let Some(session) = &core_session {
                     session.record_upload(payload.len()).await?;
                 }
-                let out_ch = pool.pick_channel_for_udp().await?;
-                let pkt_id = pool.next_udp_packet_id.fetch_add(1, Ordering::Relaxed);
+                let pkt_id = loop {
+                    let candidate = pool.next_udp_packet_id.fetch_add(1, Ordering::Relaxed);
+                    if candidate == 0 {
+                        continue;
+                    }
+                    if !pool
+                        .udp_fragments
+                        .lock()
+                        .await
+                        .contains_key(&(assoc_id, candidate))
+                    {
+                        break candidate;
+                    }
+                };
                 let slices: Vec<&[u8]> = if payload.is_empty() {
                     vec![&[]]
                 } else {
                     payload.chunks(MAX_UDP_SLICE_BYTES).collect()
                 };
+                // Bill per successfully queued fragment: refund
+                // exactly the slices the channel would not take
+                // (previously any one success kept the full
+                // charge for a packet that can never reassemble).
+                let mut sent_bytes = 0usize;
                 if slices.len() <= u8::MAX as usize {
                     let total = slices.len() as u8;
                     for (idx, slice) in slices.into_iter().enumerate() {
-                        let _ = out_ch.send_stream(FluxFrame::UdpDatagram {
+                        if out_ch.send_stream(FluxFrame::UdpDatagram {
                             assoc_id,
                             packet_id: pkt_id,
                             frag_index: idx as u8,
                             frag_total: total,
                             target: target.clone(),
                             payload: Bytes::copy_from_slice(slice),
-                        }).await;
+                        }).await {
+                            sent_bytes += slice.len();
+                        }
                     }
+                }
+                if sent_bytes < payload.len()
+                    && let Some(session) = &core_session
+                {
+                    session.unrecord_upload(payload.len() - sent_bytes);
                 }
             }
             downlink = udp_rx.recv() => {
                 let Some((source, payload)) = downlink else {
                     break Ok(());
                 };
+                let Some(peer) = client_peer else {
+                    continue;
+                };
+                last_activity = tokio::time::Instant::now();
                 if let Some(session) = &core_session {
                     session.record_download(payload.len()).await?;
                 }
-                if let Some(peer) = client_peer {
-                    let encoded = uot::encode_socks_udp_packet(&source, &payload)?;
-                    let _ = local_udp.send_to(&encoded, peer).await;
+                match uot::encode_socks_udp_packet(&source, &payload) {
+                    Ok(encoded) => {
+                        if local_udp.send_to(&encoded, peer).await.is_err()
+                            && let Some(session) = &core_session {
+                                session.unrecord_download(payload.len());
+                            }
+                    }
+                    Err(_) => {
+                        if let Some(session) = &core_session {
+                            session.unrecord_download(payload.len());
+                        }
+                    }
                 }
             }
         }
@@ -3189,7 +3436,222 @@ async fn handle_flux_udp_associate(
 
     pool.udp_assocs
         .lock()
-        .expect("Flux client udp_assocs poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .remove(&assoc_id);
     res
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+    use std::future::{Future, poll_fn};
+
+    #[tokio::test]
+    async fn unavailable_entrances_do_not_spin_maintenance() -> Result<()> {
+        let reserved = TcpListener::bind("127.0.0.1:0").await?;
+        let port = reserved.local_addr()?.port();
+        drop(reserved);
+        let proxy: crate::config_compat::mihomo::MihomoFluxProxy = serde_json::from_value(
+            serde_json::json!({
+                "name": "Flux", "server": "127.0.0.1", "port": port,
+                "key": "test-user",
+                "channels": [{"id": "tcp", "transport": "tcp", "security": "obfs", "public-key": crate::flux::config::generate_flux_x25519_keypair()?.1}],
+            }),
+        )?;
+        let pool = FluxClientPool::new(proxy.to_client_config("127.0.0.1:0".parse()?)?)?;
+        let stop = pool.stop.clone();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let observed = polls.clone();
+        let mut maintenance = Box::pin(pool.run_maintenance_loop(stop.clone()));
+        let task = crate::client_tasks::spawn_client_task(async move {
+            poll_fn(|cx| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                maintenance.as_mut().poll(cx)
+            })
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        stop.stop();
+        task.await?;
+        assert!(polls.load(Ordering::Relaxed) < 64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_excess_channels_scale_in_while_preserving_dual_stack_floor() -> Result<()> {
+        let pub_key = crate::flux::config::generate_flux_x25519_keypair()?.1;
+        let proxy: crate::config_compat::mihomo::MihomoFluxProxy = serde_json::from_value(
+            serde_json::json!({
+                "name": "Flux",
+                "server": "edge.example.com",
+                "port": 443,
+                "key": "test-user",
+                "ip-strategy": "latency",
+                "standby-channels": 0,
+                "channel-max-mbps": 20,
+                "resolved-v4": ["127.0.0.1"],
+                "resolved-v6": ["::1"],
+                "channels": [
+                    {"id": "v4", "transport": "tcp", "ip-version": "ipv4", "security": "obfs", "public-key": pub_key.clone()},
+                    {"id": "v6", "transport": "tcp", "ip-version": "ipv6", "security": "obfs", "public-key": pub_key}
+                ],
+            }),
+        )?;
+        let pool = FluxClientPool::new(proxy.to_client_config("127.0.0.1:0".parse()?)?)?;
+        let old_created = Instant::now() - Duration::from_secs(20);
+
+        let make_handle =
+            |uid: u64, spec_idx: usize, addr: SocketAddr, rtt: u64, created_at: Instant| {
+                let (a, _b) = tokio::io::duplex(64);
+                let (_, _, guard) = super::super::transport::split_boxed_stream_with_binding(
+                    Box::new(a),
+                    Some([7; 32]),
+                );
+                let (prio_tx, _prio_rx) = mpsc::channel(crate::flux::frame::PRIO_QUEUE_FRAMES);
+                let (stream_tx, _stream_rx) = mpsc::channel(16);
+                Arc::new(ClientChannelHandle {
+                    uid,
+                    spec_idx,
+                    spec_id: format!("ch-{uid}"),
+                    remote_addr: addr,
+                    transport: FluxTransportKind::Tcp,
+                    security: FluxSecurityMode::Obfs,
+                    role: FluxChannelRole::Primary,
+                    weight: 100,
+                    prio_tx,
+                    stream_tx,
+                    dead: AtomicBool::new(false),
+                    ready: AtomicBool::new(true),
+                    draining: AtomicBool::new(false),
+                    draining_since_us: AtomicU64::new(0),
+                    state_notify: Notify::new(),
+                    active_streams: AtomicUsize::new(0),
+                    last_rx_micros: AtomicU64::new(0),
+                    pending_ping: StdMutex::new(None),
+                    baseline_rtt_ms: AtomicU64::new(rtt),
+                    smoothed_rtt_ms: AtomicU64::new(rtt),
+                    degraded_strikes: AtomicUsize::new(0),
+                    bytes_transferred: AtomicU64::new(0),
+                    last_rate_sample_us: AtomicU64::new(0),
+                    cached_rate_bps: AtomicU64::new(0),
+                    rate_state: StdMutex::new((0, 0, 0)),
+                    shed_tokens: AtomicUsize::new(0),
+                    shed_notify: Notify::new(),
+                    last_shed_us: AtomicU64::new(0),
+                    throughput_sample: StdMutex::new((Instant::now(), 0, 0)),
+                    throughput_degraded: AtomicBool::new(false),
+                    created_at,
+                    rotate_after: None,
+                    rotate_bytes_limit: None,
+                    guard,
+                })
+            };
+
+        let ch1 = make_handle(1, 0, "127.0.0.1:443".parse()?, 20, old_created);
+        let ch2 = make_handle(2, 0, "127.0.0.1:443".parse()?, 25, old_created);
+        let ch3 = make_handle(3, 0, "127.0.0.1:443".parse()?, 30, Instant::now()); // young (<15s)
+        let ch4 = make_handle(4, 1, "[::1]:443".parse()?, 80, old_created); // sole IPv6 channel
+        {
+            let mut map = pool.channels.lock().unwrap_or_else(|e| e.into_inner());
+            for ch in [&ch1, &ch2, &ch3, &ch4] {
+                map.insert(ch.uid, ch.clone());
+            }
+        }
+
+        let snap = pool.usable_channels();
+        pool.shrink_idle_excess_channels(&snap);
+
+        // ch2 (excess old IPv4) shrinks; ch4 (sole IPv6 for dual-stack latency) & ch3 (young) & ch1 stay!
+        assert!(!ch1.is_dead());
+        assert!(ch2.is_dead());
+        assert!(!ch3.is_dead());
+        assert!(!ch4.is_dead());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn draining_channel_sheds_single_stream_and_closes_when_empty() -> Result<()> {
+        let pub_key = crate::flux::config::generate_flux_x25519_keypair()?.1;
+        let proxy: crate::config_compat::mihomo::MihomoFluxProxy =
+            serde_json::from_value(serde_json::json!({
+                "name": "Flux",
+                "server": "127.0.0.1",
+                "port": 443,
+                "key": "test-user",
+                "channel-max-mbps": 0,
+                "channels": [
+                    {"id": "v4", "transport": "tcp", "security": "obfs", "public-key": pub_key}
+                ],
+            }))?;
+        let pool = FluxClientPool::new(proxy.to_client_config("127.0.0.1:0".parse()?)?)?;
+        let make = |uid: u64| {
+            let (a, _b) = tokio::io::duplex(64);
+            let (_, _, guard) = super::super::transport::split_boxed_stream_with_binding(
+                Box::new(a),
+                Some([9; 32]),
+            );
+            let (prio_tx, _prio_rx) = mpsc::channel(crate::flux::frame::PRIO_QUEUE_FRAMES);
+            let (stream_tx, _stream_rx) = mpsc::channel(16);
+            Arc::new(ClientChannelHandle {
+                uid,
+                spec_idx: 0,
+                spec_id: format!("ch-{uid}"),
+                remote_addr: "127.0.0.1:443".parse().unwrap(),
+                transport: FluxTransportKind::Tcp,
+                security: FluxSecurityMode::Obfs,
+                role: FluxChannelRole::Primary,
+                weight: 100,
+                prio_tx,
+                stream_tx,
+                dead: AtomicBool::new(false),
+                ready: AtomicBool::new(true),
+                draining: AtomicBool::new(false),
+                draining_since_us: AtomicU64::new(0),
+                state_notify: Notify::new(),
+                active_streams: AtomicUsize::new(0),
+                last_rx_micros: AtomicU64::new(0),
+                pending_ping: StdMutex::new(None),
+                baseline_rtt_ms: AtomicU64::new(20),
+                smoothed_rtt_ms: AtomicU64::new(20),
+                degraded_strikes: AtomicUsize::new(0),
+                bytes_transferred: AtomicU64::new(0),
+                last_rate_sample_us: AtomicU64::new(0),
+                cached_rate_bps: AtomicU64::new(0),
+                rate_state: StdMutex::new((0, 0, 0)),
+                shed_tokens: AtomicUsize::new(0),
+                shed_notify: Notify::new(),
+                last_shed_us: AtomicU64::new(0),
+                throughput_sample: StdMutex::new((Instant::now(), 0, 0)),
+                throughput_degraded: AtomicBool::new(false),
+                created_at: Instant::now(),
+                rotate_after: None,
+                rotate_bytes_limit: None,
+                guard,
+            })
+        };
+        let old_ch = make(1);
+        let new_ch = make(2);
+        {
+            let mut map = pool.channels.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(old_ch.uid, old_ch.clone());
+            map.insert(new_ch.uid, new_ch.clone());
+        }
+        let mut slot = StreamSlotGuard::try_acquire(old_ch.clone()).expect("acquire old_ch");
+        old_ch.mark_draining_at(pool.now_micros());
+        assert!(!old_ch.is_dead(), "still has 1 active stream");
+
+        pool.refresh_rates_and_rebalance();
+        tokio::time::timeout(Duration::from_millis(200), old_ch.wait_shed_requested()).await?;
+        let target = pool
+            .pick_drain_target_channel(&old_ch)
+            .expect("drain target available even with channel-max-mbps=0");
+        assert_eq!(target.uid, new_ch.uid);
+        slot.switch_to(target);
+        assert!(
+            old_ch.is_dead(),
+            "draining channel closes immediately when last stream leaves"
+        );
+        assert_eq!(new_ch.active_stream_count(), 1);
+        Ok(())
+    }
 }

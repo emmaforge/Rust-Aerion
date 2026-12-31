@@ -30,7 +30,7 @@ const MAX_HEADERS: usize = 64;
 const MAX_HEADER_VALUES: usize = 16;
 const MAX_FIELD_LEN: usize = 4096;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct TcpHttpHeaderOptions {
     pub request_version: String,
     pub request_method: String,
@@ -40,6 +40,13 @@ pub struct TcpHttpHeaderOptions {
     pub response_status: u16,
     pub response_reason: String,
     pub response_headers: Vec<(String, Vec<String>)>,
+}
+impl std::fmt::Debug for TcpHttpHeaderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("TcpHttpHeaderOptions")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TcpHttpHeaderOptions {
@@ -82,14 +89,26 @@ impl TcpHttpHeaderOptions {
                 "tcpSettings.header has unsupported field {field:?}"
             );
         }
+        // audit16 L04: header:{type:123} must not read as none.
+        if let Some(kind_value) = object.get("type")
+            && !kind_value.is_null()
+            && !kind_value.is_string()
+        {
+            bail!("tcpSettings.header.type must be a string, got {kind_value}");
+        }
         let kind = object
             .get("type")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
         if kind.is_empty() || kind.eq_ignore_ascii_case("none") {
+            let has_section = |key: &str| {
+                object.get(key).is_some_and(|value| {
+                    !value.is_null() && !value.as_object().is_some_and(|o| o.is_empty())
+                })
+            };
             ensure!(
-                !object.contains_key("request") && !object.contains_key("response"),
+                !has_section("request") && !has_section("response"),
                 "tcpSettings.header type {kind:?} must not carry request/response sections"
             );
             return Ok(None);
@@ -99,7 +118,7 @@ impl TcpHttpHeaderOptions {
             "tcpSettings.header type {kind:?} is not supported; Aerion implements \"http\" header camouflage only"
         );
         let mut options = Self::default();
-        if let Some(request) = object.get("request") {
+        if let Some(request) = object.get("request").filter(|v| !v.is_null()) {
             let request = request
                 .as_object()
                 .context("tcpSettings.header.request must be an object")?;
@@ -122,7 +141,7 @@ impl TcpHttpHeaderOptions {
                 options.request_headers = header_list(headers, "request.headers")?;
             }
         }
-        if let Some(response) = object.get("response") {
+        if let Some(response) = object.get("response").filter(|v| !v.is_null()) {
             let response = response
                 .as_object()
                 .context("tcpSettings.header.response must be an object")?;
@@ -266,8 +285,13 @@ where
             .map_err(|_| anyhow::anyhow!("TCP HTTP header camouflage response timed out"))?
             .context("read TCP HTTP header camouflage response")?;
     let status_line = response.lines().next().unwrap_or_default();
+    let mut status_parts = status_line.split_whitespace();
+    let version = status_parts.next().unwrap_or_default();
+    let code = status_parts.next().unwrap_or_default();
     ensure!(
-        status_line.starts_with("HTTP/1.0 ") || status_line.starts_with("HTTP/1.1 "),
+        matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            && code.len() == 3
+            && code.bytes().all(|b| b.is_ascii_digit()),
         "TCP HTTP header camouflage server returned a non-HTTP response: {status_line}"
     );
     Ok(())

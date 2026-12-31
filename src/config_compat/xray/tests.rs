@@ -94,6 +94,22 @@ fn compiles_xray_tun_inbound() -> Result<()> {
 }
 
 #[test]
+fn local_socks_without_listen_defaults_loopback() -> Result<()> {
+    // R1: no listen -> 127.0.0.1; explicit 0.0.0.0 unchanged.
+    let config: XrayConfig =
+        serde_json::from_str(r#"{"inbounds":[{"protocol":"socks","port":1080}]}"#)?;
+    assert_eq!(
+        config.local_socks_listen()?,
+        Some("127.0.0.1:1080".parse()?)
+    );
+    let config: XrayConfig = serde_json::from_str(
+        r#"{"inbounds":[{"protocol":"socks","listen":"0.0.0.0","port":1080}]}"#,
+    )?;
+    assert_eq!(config.local_socks_listen()?, Some("0.0.0.0:1080".parse()?));
+    Ok(())
+}
+
+#[test]
 fn rejects_xray_unsupported_local_socks_inbound_fields() -> Result<()> {
     let json = r#"
 {
@@ -168,8 +184,15 @@ fn rejects_xray_unsupported_local_socks_inbound_fields() -> Result<()> {
 
 #[test]
 fn compiles_xray_routing_rules() -> Result<()> {
+    // Zero outbounds no longer defaults to Direct (see
+    // route_without_outbounds_is_explicit); declare freedom.
     let json = r#"
 {
+  "outbounds": [
+    { "tag": "direct", "protocol": "freedom" },
+    { "tag": "proxy-a", "protocol": "socks" },
+    { "tag": "proxy-c", "protocol": "socks" }
+  ],
   "routing": {
     "rules": [
       { "type": "field", "domain": ["domain:example.com"], "outboundTag": "direct" },
@@ -215,7 +238,8 @@ fn xray_route_default_uses_first_outbound() -> Result<()> {
     let json = r#"
 {
   "outbounds": [
-    { "tag": "proxy-a", "protocol": "socks" }
+    { "tag": "proxy-a", "protocol": "socks" },
+    { "tag": "direct", "protocol": "freedom" }
   ],
   "routing": {
     "rules": [
@@ -261,8 +285,11 @@ fn xray_route_default_uses_first_outbound() -> Result<()> {
 
 #[test]
 fn handles_xray_routing_top_level_options_explicitly() -> Result<()> {
+    // Zero outbounds no longer defaults to Direct (see
+    // route_without_outbounds_is_explicit); declare freedom.
     let json = r#"
 {
+  "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
   "routing": {
     "domainMatcher": "hybrid",
     "rules": [
@@ -295,10 +322,24 @@ fn handles_xray_routing_top_level_options_explicitly() -> Result<()> {
         .expect_err("unknown domain matcher must not be ignored");
     assert!(error.to_string().contains("domainMatcher"));
 
+    // An empty observatory object is a default placeholder and
+    // is allowed (audit9); one carrying data must not be ignored.
+    let json = r#"
+{
+  "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
+  "routing": {
+    "observatory": {},
+    "rules": []
+  }
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    config.route_table()?;
+
     let json = r#"
 {
   "routing": {
-    "observatory": {},
+    "observatory": { "subjectSelector": ["proxy"] },
     "rules": []
   }
 }
@@ -337,8 +378,11 @@ fn rejects_xray_unsupported_top_level_options() -> Result<()> {
 
 #[test]
 fn handles_xray_route_rule_tags_and_action_precedence() -> Result<()> {
+    // outboundTag + balancerTag together is ambiguous and now
+    // an explicit error instead of silent precedence.
     let json = r#"
 {
+  "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
   "routing": {
     "rules": [
       {
@@ -353,14 +397,10 @@ fn handles_xray_route_rule_tags_and_action_precedence() -> Result<()> {
 }
 "#;
     let config: XrayConfig = serde_json::from_str(json)?;
-    let routes = config.route_table()?;
-    assert_eq!(
-        routes.decide(
-            &ProxyTarget::Domain("api.example.com".to_string(), 443),
-            RouteNetwork::Tcp
-        ),
-        RouteDecision::Direct
-    );
+    let error = config
+        .route_table()
+        .expect_err("outboundTag plus balancerTag must be explicit");
+    assert!(error.to_string().contains("balancerTag"), "{error}");
 
     let json = r#"
 {
@@ -383,6 +423,7 @@ fn handles_xray_route_rule_tags_and_action_precedence() -> Result<()> {
 fn rejects_xray_geo_route_rules_without_data() -> Result<()> {
     let json = r#"
 {
+  "outbounds": [{ "tag": "block", "protocol": "blackhole" }],
   "routing": {
     "rules": [
       { "type": "field", "domain": ["geosite:category-ads-all"], "outboundTag": "block" }
@@ -398,6 +439,7 @@ fn rejects_xray_geo_route_rules_without_data() -> Result<()> {
 
     let json = r#"
 {
+  "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
   "routing": {
     "rules": [
       { "type": "field", "ip": ["geoip:cn"], "outboundTag": "direct" }
@@ -413,6 +455,7 @@ fn rejects_xray_geo_route_rules_without_data() -> Result<()> {
 
     let json = r#"
 {
+  "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
   "routing": {
     "rules": [
       { "type": "field", "ip": ["ext:geoip.dat:cn"], "outboundTag": "direct" }
@@ -429,6 +472,7 @@ fn rejects_xray_geo_route_rules_without_data() -> Result<()> {
 
     let json = r#"
 {
+  "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
   "routing": {
     "rules": [
       { "type": "field", "ip": ["!geoip:cn"], "outboundTag": "direct" }
@@ -504,7 +548,7 @@ fn resolves_static_xray_balancer_rule() -> Result<()> {
     let json = r#"
 {
   "outbounds": [
-    { "tag": "proxy-a", "protocol": "freedom" },
+    { "tag": "proxy-a", "protocol": "socks" },
     { "tag": "direct-out", "protocol": "freedom" }
   ],
   "routing": {
@@ -1063,8 +1107,7 @@ fn parses_vmess_tls_transport() -> Result<()> {
         "pinnedPeerCertSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "certificates": [
           { "usage": "verify", "certificateFile": "vmess-ca.pem" },
-          { "usage": "verify", "certificate": ["vmess-inline-ca"] },
-          { "usage": "encipherment", "certificateFile": "ignored-ca.pem" }
+          { "usage": "verify", "certificate": ["vmess-inline-ca"] }
         ]
       }
     }
@@ -1684,8 +1727,8 @@ fn rejects_xray_unsupported_profile_fields() -> Result<()> {
         }]
       },
       "mux": {
-        "enabled": false,
-        "concurrency": 8
+        "enabled": true,
+        "concurrency": 0
       }
     }
   ],
@@ -1734,9 +1777,28 @@ fn rejects_xray_unsupported_profile_fields() -> Result<()> {
 
     let mux_error = config.outbounds[3]
         .to_client_config("127.0.0.1:1080".parse()?)
-        .expect_err("disabled mux settings must not be ignored");
+        .expect_err("non-positive mux concurrency must not be ignored");
     assert!(mux_error.to_string().contains("mux"));
     assert!(mux_error.to_string().contains("concurrency"));
+
+    // The disabled placeholder spelling (audit9) is allowed:
+    // mux off with concurrency 0 is xray's default shape.
+    let placeholder: XrayConfig = serde_json::from_str(
+        r#"{
+          "outbounds": [{
+            "tag": "ss-mux-placeholder",
+            "protocol": "shadowsocks",
+            "settings": { "servers": [{
+              "address": "ss.example.com",
+              "port": 8388,
+              "method": "aes-128-gcm",
+              "password": "secret"
+            }]},
+            "mux": { "enabled": false, "concurrency": 0 }
+          }]
+        }"#,
+    )?;
+    placeholder.outbounds[0].to_client_config("127.0.0.1:1080".parse()?)?;
 
     let inbound_error = config.inbounds[0]
         .to_server_config()
@@ -1842,12 +1904,18 @@ fn rejects_xray_unsupported_tls_settings() -> Result<()> {
     assert!(error.to_string().contains("rejectUnknownSni"));
     assert!(error.to_string().contains("SNI-based server rejection"));
 
+    // security: "tls" selects tlsSettings; without it the
+    // unselected-sub-object check fires first (also explicit,
+    // see rejects_unselected_stream_settings_subobjects) and
+    // this case would not cover unknown tlsSettings fields.
     let json = r#"
 {
   "outbounds": [{
     "tag": "direct-out",
     "protocol": "freedom",
     "streamSettings": {
+      "network": "tcp",
+      "security": "tls",
       "tlsSettings": {
         "unknownTlsOption": true
       }
@@ -2281,5 +2349,608 @@ fn hysteria_ech_server_keys_wired_not_silent_drop() -> Result<()> {
     config.inbounds[0]
         .to_server_config()
         .context("Hy2 ECH must be wired, not dropped")?;
+    Ok(())
+}
+
+#[test]
+fn rejects_unselected_stream_settings_subobjects() -> Result<()> {
+    // 高-2: tlsSettings with certificates but security missing
+    // must not start as plaintext VLESS.
+    let json = r#"
+{
+  "inbounds": [{
+    "tag": "vless-in",
+    "protocol": "vless",
+    "listen": "127.0.0.1",
+    "port": 8443,
+    "settings": {
+      "clients": [{ "id": "a3482e88-686a-4a58-8126-99c9df64b7bf" }],
+      "decryption": "none"
+    },
+    "streamSettings": {
+      "network": "tcp",
+      "tlsSettings": {
+        "certificates": [{
+          "certificateFile": "server.crt",
+          "keyFile": "server.key"
+        }]
+      }
+    }
+  }]
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let error = config.inbounds[0]
+        .to_server_config()
+        .expect_err("tlsSettings without security tls must be explicit");
+    assert!(error.to_string().contains("tlsSettings"), "{error}");
+
+    // Empty sub-objects from panel generators stay compatible.
+    let json = r#"
+{
+  "inbounds": [{
+    "tag": "vless-in",
+    "protocol": "vless",
+    "listen": "127.0.0.1",
+    "port": 8443,
+    "settings": {
+      "clients": [{ "id": "a3482e88-686a-4a58-8126-99c9df64b7bf" }],
+      "decryption": "none"
+    },
+    "streamSettings": { "network": "tcp", "security": "none", "tlsSettings": {} }
+  }]
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert!(config.inbounds[0].to_server_config().is_ok());
+
+    // Irrelevant settings fields for the protocol are explicit.
+    let json = r#"
+{
+  "inbounds": [{
+    "tag": "trojan-in",
+    "protocol": "trojan",
+    "listen": "127.0.0.1",
+    "port": 8443,
+    "settings": {
+      "clients": [{ "password": "secret" }],
+      "servers": [{ "address": "example.com", "port": 443 }]
+    },
+    "streamSettings": {
+      "network": "tcp",
+      "security": "tls",
+      "tlsSettings": {
+        "certificates": [{
+          "certificateFile": "server.crt",
+          "keyFile": "server.key"
+        }]
+      }
+    }
+  }]
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let error = config.inbounds[0]
+        .to_server_config()
+        .expect_err("servers on a trojan inbound must be explicit");
+    assert!(error.to_string().contains("servers"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn merges_anytls_and_hysteria_credential_sources() -> Result<()> {
+    // 中-4: settings.password plus clients keeps every client.
+    let json = r#"
+{
+  "inbounds": [{
+    "tag": "anytls-in",
+    "protocol": "anytls",
+    "listen": "127.0.0.1",
+    "port": 8443,
+    "settings": {
+      "password": "top-pass",
+      "clients": [{ "password": "alice-pass" }, { "password": "bob-pass" }]
+    },
+    "streamSettings": {
+      "network": "tcp",
+      "security": "tls",
+      "tlsSettings": {
+        "certificates": [{
+          "certificateFile": "server.crt",
+          "keyFile": "server.key"
+        }]
+      }
+    }
+  }]
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let XrayServerConfig::AnyTls(anytls) = config.inbounds[0].to_server_config()? else {
+        bail!("expected AnyTLS")
+    };
+    let mut credentials = vec![anytls.password.clone()];
+    credentials.extend(anytls.users.iter().cloned());
+    credentials.sort();
+    assert_eq!(credentials, vec!["alice-pass", "bob-pass", "top-pass"]);
+    Ok(())
+}
+
+#[test]
+fn bandwidth_units_are_decimal_and_not_rounded_up() -> Result<()> {
+    // 中-7: 1kbps must not become 1Mbps; 1.5Gbps is 1500Mbps.
+    let json = r#"
+{
+  "inbounds": [{
+    "tag": "hy2-in",
+    "protocol": "hysteria",
+    "listen": "127.0.0.1",
+    "port": 8443,
+    "settings": { "version": 2, "clients": [{ "auth": "secret" }] },
+    "streamSettings": {
+      "network": "hysteria",
+      "security": "tls",
+      "hysteriaSettings": { "version": 2 },
+      "finalmask": {
+        "quicParams": { "brutalUp": "1kbps" }
+      },
+      "tlsSettings": {
+        "certificates": [{
+          "certificateFile": "server.crt",
+          "keyFile": "server.key"
+        }]
+      }
+    }
+  }]
+}
+"#;
+    assert!(serde_json::from_str::<XrayConfig>(json).is_err());
+
+    let json = json.replace("1kbps", "1.5Gbps");
+    let config: XrayConfig = serde_json::from_str(&json)?;
+    let XrayServerConfig::Hysteria2(hy2) = config.inbounds[0].to_server_config()? else {
+        bail!("expected Hysteria2")
+    };
+    assert_eq!(hy2.upload_bandwidth, Some(1500));
+    Ok(())
+}
+
+#[test]
+fn verify_certificates_apply_without_disabling_system_roots() -> Result<()> {
+    // 中-10/低-4: usage=verify CA is honored even when
+    // disableSystemRoot is false; encipherment on an outbound
+    // is an explicit error.
+    let json = r#"
+{
+  "outbounds": [{
+    "tag": "vmess-out",
+    "protocol": "vmess",
+    "settings": {
+      "vnext": [{
+        "address": "example.com",
+        "port": 443,
+        "users": [{ "id": "a3482e88-686a-4a58-8126-99c9df64b7bf" }]
+      }]
+    },
+    "streamSettings": {
+      "network": "tcp",
+      "security": "tls",
+      "tlsSettings": {
+        "serverName": "vmess.example.com",
+        "certificates": [
+          { "usage": "verify", "certificateFile": "private-ca.pem" }
+        ]
+      }
+    }
+  }]
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let XrayClientConfig::Vmess(vmess) =
+        config.outbounds[0].to_client_config("127.0.0.1:1080".parse()?)?
+    else {
+        bail!("expected VMess")
+    };
+    assert_eq!(vmess.ca_cert_paths, vec![PathBuf::from("private-ca.pem")]);
+    assert!(!vmess.disable_system_roots);
+
+    let json = json.replace("\"verify\"", "\"encipherment\"");
+    let config: XrayConfig = serde_json::from_str(&json)?;
+    assert!(
+        config.outbounds[0]
+            .to_client_config("127.0.0.1:1080".parse()?)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn route_without_outbounds_is_explicit() -> Result<()> {
+    let json = r#"{ "routing": { "rules": [] } }"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let error = config
+        .route_table()
+        .expect_err("zero outbounds must not default to Direct");
+    assert!(error.to_string().contains("no outbounds"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn route_tag_resolves_by_protocol_not_name() -> Result<()> {
+    // A proxy outbound named direct/block/reject must not be
+    // reinterpreted; freedom/blackhole map by protocol even
+    // under proxy-sounding names. Unknown tags fail at load.
+    let json = r#"
+{
+  "outbounds": [
+    { "tag": "direct", "protocol": "vless" },
+    { "tag": "block", "protocol": "trojan" },
+    { "tag": "reject", "protocol": "socks" },
+    { "tag": "proxy-out", "protocol": "freedom" },
+    { "tag": "ads", "protocol": "blackhole" }
+  ],
+  "routing": {
+    "rules": [
+      { "type": " field ", "domain": ["domain:a.example"], "outboundTag": "direct" },
+      { "type": "field", "domain": ["domain:b.example"], "outboundTag": "block" },
+      { "type": "field", "domain": ["domain:c.example"], "outboundTag": "reject" },
+      { "type": "field", "domain": ["domain:d.example"], "outboundTag": "proxy-out" },
+      { "type": "field", "domain": ["domain:e.example"], "outboundTag": "ads" },
+      { "type": "field", "domain": ["domain:f.example"], "user": null, "outboundTag": "proxy-out" }
+    ]
+  }
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let routes = config.route_table()?;
+    let decide = |domain: &str| {
+        routes.decide(
+            &ProxyTarget::Domain(domain.to_string(), 443),
+            RouteNetwork::Tcp,
+        )
+    };
+    assert_eq!(decide("a.example"), RouteDecision::Proxy("direct".into()));
+    assert_eq!(decide("b.example"), RouteDecision::Proxy("block".into()));
+    assert_eq!(decide("c.example"), RouteDecision::Proxy("reject".into()));
+    assert_eq!(decide("d.example"), RouteDecision::Direct);
+    assert_eq!(decide("e.example"), RouteDecision::Block);
+    assert_eq!(decide("f.example"), RouteDecision::Direct);
+    // Default follows the first outbound's protocol (vless
+    // tagged direct still proxies).
+    assert_eq!(
+        decide("unmatched.example"),
+        RouteDecision::Proxy("direct".into())
+    );
+
+    let json = r#"
+{
+  "outbounds": [{ "tag": "proxy", "protocol": "socks" }],
+  "routing": { "rules": [
+    { "type": "field", "domain": ["domain:a.example"], "outboundTag": "missing" }
+  ] }
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let error = config.route_table().expect_err("unknown tag must fail");
+    assert!(error.to_string().contains("was not found"), "{error}");
+
+    // network "," must not silently become match-all; a
+    // balancer selecting freedom routes direct, and its
+    // strategy placeholder null is accepted.
+    let json = r#"
+{
+  "outbounds": [{ "tag": "direct-out", "protocol": "freedom" }],
+  "routing": { "rules": [
+    { "type": "field", "network": ",", "outboundTag": "direct-out" }
+  ] }
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert!(config.route_table().is_err());
+    let json = r#"
+{
+  "outbounds": [{ "tag": "direct-out", "protocol": "freedom" }],
+  "routing": {
+    "balancers": [{ "tag": "one", "selector": ["direct-"], "strategy": null }],
+    "rules": [
+      { "type": "field", "domain": ["domain:a.example"], "balancerTag": " one " }
+    ]
+  }
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert_eq!(
+        config.route_table()?.decide(
+            &ProxyTarget::Domain("a.example".into(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Direct
+    );
+    Ok(())
+}
+
+#[test]
+fn xray_default_placeholders_are_accepted() -> Result<()> {
+    // ocspStapling: 0, sockopt mark/tcpFastOpen defaults,
+    // userLevel: 0, sniffing disabled, level: 0, freedom
+    // domainStrategy AsIs: all generator defaults.
+    let json = r#"
+{
+  "inbounds": [{
+    "tag": "socks-in", "protocol": " socks ", "listen": "127.0.0.1", "port": 1080,
+    "settings": { "auth": "noauth", "userLevel": 0 },
+    "sniffing": { "enabled": false }
+  }],
+  "outbounds": [
+    {
+      "tag": "proxy", "protocol": "vless",
+      "settings": {
+        "userLevel": 0,
+        "vnext": [{
+          "address": "example.com", "port": 443,
+          "users": [{ "id": "a3482e88-686a-4a58-8126-99c9df64b7bf", "encryption": "none", "level": 0 }]
+        }]
+      },
+      "streamSettings": {
+        "network": "tcp", "security": "tls",
+        "sockopt": { "mark": 0, "tcpFastOpen": false, "acceptProxyProtocol": false, "tproxy": "off" },
+        "tcpSettings": { "acceptProxyProtocol": false, "unknownPlaceholder": 0 },
+        "tlsSettings": {
+          "serverName": "example.com",
+          "certificates": [{ "usage": "verify", "certificateFile": "ca.pem", "ocspStapling": 0 }]
+        }
+      }
+    },
+    {
+      "tag": "direct", "protocol": "freedom",
+      "settings": { "domainStrategy": "AsIs", "userLevel": 0 }
+    }
+  ]
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert_eq!(
+        config.local_socks_listen()?,
+        Some("127.0.0.1:1080".parse()?)
+    );
+    let XrayClientConfig::Vless(_) =
+        config.outbounds[0].to_client_config("127.0.0.1:1080".parse()?)?
+    else {
+        bail!("expected VLESS")
+    };
+    let XrayClientConfig::Route(route) =
+        config.outbounds[1].to_client_config("127.0.0.1:1080".parse()?)?
+    else {
+        bail!("expected route client")
+    };
+    assert_eq!(route.default, RouteDecision::Direct);
+
+    // Non-default values in the same fields still fail.
+    for mutated in [
+        json.replace("\"ocspStapling\": 0", "\"ocspStapling\": 3600"),
+        json.replace("\"mark\": 0", "\"mark\": 255"),
+        json.replace("\"tcpFastOpen\": false", "\"tcpFastOpen\": true"),
+        json.replace(
+            "\"userLevel\": 0,\n        \"vnext\"",
+            "\"userLevel\": 1,\n        \"vnext\"",
+        ),
+    ] {
+        let config: XrayConfig = serde_json::from_str(&mutated)?;
+        assert!(
+            config.outbounds[0]
+                .to_client_config("127.0.0.1:1080".parse()?)
+                .is_err(),
+            "non-default placeholder must fail: {mutated}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn xray_outbound_written_fields_are_not_silently_ignored() -> Result<()> {
+    let listen: SocketAddr = "127.0.0.1:1080".parse()?;
+    // Shadowsocks network tcp disables UDP; udp-only fails.
+    let json = r#"{"outbounds":[{
+      "tag":"ss","protocol":"shadowsocks",
+      "settings":{"network":"tcp","servers":[{"address":"ss.example.com","port":8388,"method":"aes-128-gcm","password":"secret"}]}
+    }]}"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let XrayClientConfig::Shadowsocks(ss) = config.outbounds[0].to_client_config(listen)? else {
+        bail!("expected Shadowsocks")
+    };
+    assert!(!ss.udp);
+    let config: XrayConfig = serde_json::from_str(&json.replace("\"tcp\"", "\"udp\""))?;
+    assert!(config.outbounds[0].to_client_config(listen).is_err());
+
+    // Hysteria security reality/none fails; empty congestion
+    // normalizes to bbr; settings.password is honoured in the
+    // servers shape.
+    let json = r#"{"outbounds":[{
+      "tag":"hy2","protocol":"hysteria2",
+      "settings":{"version":2,"password":"secret","servers":[{"address":"hy.example.com","port":443}]},
+      "streamSettings":{"network":"hysteria","security":"tls",
+        "hysteriaSettings":{"version":2,"congestion":""},
+        "tlsSettings":{"serverName":"hy.example.com"}}
+    }]}"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let XrayClientConfig::Hysteria2(hy2) = config.outbounds[0].to_client_config(listen)? else {
+        bail!("expected Hysteria2")
+    };
+    assert_eq!(hy2.password, "secret");
+    assert_eq!(hy2.congestion_control, "bbr");
+    for security in ["reality", "none"] {
+        let config: XrayConfig =
+            serde_json::from_str(&json.replace("\"tls\"", &format!("\"{security}\"")))?;
+        assert!(
+            config.outbounds[0].to_client_config(listen).is_err(),
+            "hysteria security {security} must fail"
+        );
+    }
+
+    // HTTP outbound network ws fails instead of bare CONNECT.
+    let json = r#"{"outbounds":[{
+      "tag":"http","protocol":"http",
+      "settings":{"address":"proxy.example.com","port":8080},
+      "streamSettings":{"network":"ws","wsSettings":{"path":"/ws"}}
+    }]}"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert!(config.outbounds[0].to_client_config(listen).is_err());
+
+    // network http consumes httpSettings; " ws " consumes
+    // wsSettings.
+    let json = r#"{"outbounds":[{
+      "tag":"vless","protocol":"vless",
+      "settings":{"vnext":[{"address":"example.com","port":443,
+        "users":[{"id":"a3482e88-686a-4a58-8126-99c9df64b7bf","encryption":"none"}]}]},
+      "streamSettings":{"network":"http","security":"tls",
+        "httpSettings":{"path":"/h2","host":["cdn.example.com"],"headers":{"X-Test":"1"}},
+        "tlsSettings":{"serverName":"example.com"}}
+    }]}"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let XrayClientConfig::Vless(vless) = config.outbounds[0].to_client_config(listen)? else {
+        bail!("expected VLESS")
+    };
+    assert_eq!(vless.transport.kind, VlessTransportKind::Http2);
+    assert_eq!(vless.transport.path, "/h2");
+    assert_eq!(vless.transport.host.as_deref(), Some("cdn.example.com"));
+
+    let json = json
+        .replace("\"network\":\"http\"", "\"network\":\" ws \"")
+        .replace(
+            "\"httpSettings\":{\"path\":\"/h2\",\"host\":[\"cdn.example.com\"],\"headers\":{\"X-Test\":\"1\"}}",
+            "\"wsSettings\":{\"path\":\"/ws-path\",\"headers\":{\"Host\":\"ws.example.com\"}}",
+        );
+    let config: XrayConfig = serde_json::from_str(&json)?;
+    let XrayClientConfig::Vless(vless) = config.outbounds[0].to_client_config(listen)? else {
+        bail!("expected VLESS")
+    };
+    assert_eq!(vless.transport.kind, VlessTransportKind::WebSocket);
+    assert_eq!(vless.transport.path, "/ws-path");
+    Ok(())
+}
+
+#[test]
+fn xray_dual_spellings_conflict_instead_of_silent_priority() -> Result<()> {
+    let listen: SocketAddr = "127.0.0.1:1080".parse()?;
+    // servers + flat address with different values.
+    let json = r#"{"outbounds":[{
+      "tag":"trojan","protocol":"trojan",
+      "settings":{"address":"flat.example.com","port":443,"password":"flat-pass",
+        "servers":[{"address":"nested.example.com","port":443,"password":"nested-pass"}]},
+      "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"nested.example.com"}}
+    }]}"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert!(config.outbounds[0].to_client_config(listen).is_err());
+    // Identical dual spellings merge; flat password fills a
+    // missing nested one.
+    let json = json
+        .replace("flat.example.com", "nested.example.com")
+        .replace("\"password\":\"nested-pass\"", "\"password\":\"flat-pass\"");
+    let config: XrayConfig = serde_json::from_str(&json)?;
+    assert!(config.outbounds[0].to_client_config(listen).is_ok());
+
+    // xhttpSettings + splitHTTPSettings with different paths.
+    let json = r#"{"outbounds":[{
+      "tag":"vless","protocol":"vless",
+      "settings":{"vnext":[{"address":"example.com","port":443,
+        "users":[{"id":"a3482e88-686a-4a58-8126-99c9df64b7bf","encryption":"none"}]}]},
+      "streamSettings":{"network":"xhttp","security":"tls",
+        "xhttpSettings":{"path":"/a"},"splitHTTPSettings":{"path":"/b"},
+        "tlsSettings":{"serverName":"example.com"}}
+    }]}"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert!(config.outbounds[0].to_client_config(listen).is_err());
+
+    // Outbound port 0 / empty address fail at load.
+    let json = r#"{"outbounds":[{
+      "tag":"ss","protocol":"shadowsocks",
+      "settings":{"servers":[{"address":"","port":0,"method":"aes-128-gcm","password":"secret"}]}
+    }]}"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert!(config.outbounds[0].to_client_config(listen).is_err());
+
+    // Known-but-misplaced user fields fail (Trojan flow,
+    // VLESS flat password).
+    let json = r#"{"inbounds":[{
+      "tag":"trojan-in","protocol":"trojan","listen":"127.0.0.1","port":8443,
+      "settings":{"clients":[{"password":"secret","flow":"xtls-rprx-vision"}]},
+      "streamSettings":{"network":"tcp","security":"tls",
+        "tlsSettings":{"certificates":[{"certificateFile":"cert.pem","keyFile":"key.pem"}]}}
+    }]}"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert!(config.inbounds[0].to_server_config().is_err());
+    Ok(())
+}
+
+#[test]
+fn xray_tun_address_array_and_alias_conflicts() -> Result<()> {
+    // settings.address as an array (common TUN shape) loads,
+    // enables IPv6, and warns that it cannot be applied.
+    let json = r#"
+{
+  "inbounds": [{
+    "protocol": " tun ", "tag": "tun-in",
+    "settings": {
+      "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+      "interfaceName": "utun9", "device": "utun9",
+      "autoRoute": true, "auto_route": true,
+      "routeExcludeAddress": ["10.0.0.0/8"],
+      "route_exclude_address": ["192.168.0.0/16"]
+    }
+  }],
+  "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+}
+"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    assert!(config.tun_enabled());
+    let tun = config
+        .tun_config("127.0.0.1:7890".parse()?)?
+        .context("tun config")?;
+    assert!(tun.ipv6);
+    assert_eq!(tun.bypass, vec!["10.0.0.0/8", "192.168.0.0/16"]);
+
+    // Conflicting aliases and out-of-range mtu fail.
+    let config: XrayConfig =
+        serde_json::from_str(&json.replace("\"device\": \"utun9\"", "\"device\": \"utun8\""))?;
+    assert!(config.tun_config("127.0.0.1:7890".parse()?).is_err());
+    let config: XrayConfig =
+        serde_json::from_str(&json.replace("\"interfaceName\": \"utun9\",", "\"mtu\": 65535,"))?;
+    assert!(config.tun_config("127.0.0.1:7890".parse()?).is_err());
+    Ok(())
+}
+
+#[test]
+fn xray_bandwidth_and_host_port_parsing() -> Result<()> {
+    // Scientific notation and float JSON bandwidths.
+    let json = r#"{"outbounds":[{
+      "tag":"hy2","protocol":"hysteria2",
+      "settings":{"version":2,"address":"hy.example.com","port":443,"password":"secret"},
+      "streamSettings":{"network":"hysteria","security":"tls",
+        "hysteriaSettings":{"version":2,"up":"1e3mbps","down":80.0},
+        "tlsSettings":{"serverName":"hy.example.com"}}
+    }]}"#;
+    let config: XrayConfig = serde_json::from_str(json)?;
+    let XrayClientConfig::Hysteria2(hy2) =
+        config.outbounds[0].to_client_config("127.0.0.1:1080".parse()?)?
+    else {
+        bail!("expected Hysteria2")
+    };
+    assert_eq!(hy2.upload_bandwidth, Some(1000));
+    assert_eq!(hy2.download_bandwidth, Some(80));
+
+    assert_eq!(
+        parse_host_port("example.com:443")?,
+        ("example.com".to_string(), 443)
+    );
+    assert_eq!(parse_host_port("[::1]:443")?, ("::1".to_string(), 443));
+    for invalid in [
+        ":443",
+        "example.com:0",
+        "example.com:+443",
+        "[[::1]]:443",
+        "host]:443",
+        "exa mple.com:443",
+    ] {
+        assert!(parse_host_port(invalid).is_err(), "{invalid} must fail");
+    }
     Ok(())
 }

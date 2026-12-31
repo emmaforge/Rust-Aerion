@@ -3,7 +3,7 @@ use crate::protocol::constant_time_eq;
 use crate::utls::UtlsFingerprint;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
@@ -30,6 +30,14 @@ const REALITY_AUTH_PLAIN_LEN: usize = 16;
 /// forever. A peek that times out (or is not TLS at all) is
 /// proxied to the dest, exactly like an unauthenticated hello.
 pub(crate) const REALITY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap on the peeked ClientHello handshake. Real hellos (even with
+/// hybrid ML-KEM key shares) are a few KiB; anything larger is not
+/// a browser hello and goes to the fallback without buffering it.
+const REALITY_MAX_CLIENT_HELLO_LEN: usize = 64 * 1024;
+/// Unauthenticated fallback bounds: a stalled/slow-drip probe must
+/// not pin the admission permit and a dest connection forever.
+pub(crate) const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const FALLBACK_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -50,7 +58,7 @@ impl Default for RealityFallbackLimit {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RealityServerConfig {
     pub server_name: String,
     pub server_port: u16,
@@ -69,10 +77,17 @@ pub struct RealityServerConfig {
     pub fallback_limit: RealityFallbackLimit,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RealityClientConfig {
     pub public_key: [u8; 32],
     pub short_id: [u8; 8],
+}
+impl std::fmt::Debug for RealityClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("RealityClientConfig")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,7 +96,7 @@ pub struct RawClientHello {
     pub handshake: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthenticatedClientHello {
     pub server_name: String,
     pub client_version: [u8; 4],
@@ -90,14 +105,13 @@ pub struct AuthenticatedClientHello {
     pub auth_key: [u8; 32],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BuiltRealityClientHello {
     pub raw: RawClientHello,
     pub client_hello: BuiltClientHello,
     pub auth_key: [u8; 32],
 }
 
-#[derive(Debug)]
 pub struct RealityCertificateState {
     key_der: Vec<u8>,
     public_key: [u8; 32],
@@ -107,6 +121,53 @@ pub struct RealityCertificateState {
 
 #[derive(Debug)]
 struct RealitySigningKey(Arc<dyn rustls::sign::SigningKey>);
+
+// Manual Debug impls: never print key material if a config/state
+// is ever logged with `{:?}`.
+impl std::fmt::Debug for RealityServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityServerConfig")
+            .field("server_name", &self.server_name)
+            .field("server_port", &self.server_port)
+            .field("server_names", &self.server_names)
+            .field("private_key", &"<redacted>")
+            .field("short_ids", &self.short_ids.len())
+            .field("alpn_protocols", &self.alpn_protocols)
+            .field("max_time_diff_secs", &self.max_time_diff_secs)
+            .field("min_client_version", &self.min_client_version)
+            .field("max_client_version", &self.max_client_version)
+            .field("fallback_limit", &self.fallback_limit)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AuthenticatedClientHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthenticatedClientHello")
+            .field("server_name", &self.server_name)
+            .field("client_version", &self.client_version)
+            .field("client_time", &self.client_time)
+            .field("short_id", &"<redacted>")
+            .field("auth_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for BuiltRealityClientHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuiltRealityClientHello")
+            .field("auth_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for RealityCertificateState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityCertificateState")
+            .field("key_der", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
 
 impl rustls::sign::SigningKey for RealitySigningKey {
     fn choose_scheme(
@@ -137,15 +198,40 @@ impl RealityServerConfig {
         short_ids: &[String],
         alpn_protocols: Vec<Vec<u8>>,
     ) -> Result<Self> {
-        let server_name = server_name.into();
-        let mut names = server_names
-            .into_iter()
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .collect::<Vec<_>>();
+        let server_name = server_name.into().trim().to_string();
+        let mut names: Vec<String> = Vec::new();
+        for name in server_names {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            // Dedupe here (normalized) instead of failing
+            // startup in validate() for a harmless duplicate.
+            let normalized = name.trim_end_matches('.').to_ascii_lowercase();
+            if !names.iter().any(|existing| {
+                existing
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(&normalized)
+            }) {
+                names.push(name);
+            }
+        }
         if names.is_empty() {
             names.push(server_name.clone());
         }
+        // Order-preserving dedupe (Vec::dedup only removes
+        // adjacent repeats, so a non-adjacent duplicate reached
+        // validate() and failed startup).
+        let mut alpn_protocols = alpn_protocols;
+        let mut seen_alpn: Vec<Vec<u8>> = Vec::new();
+        alpn_protocols.retain(|proto| {
+            if seen_alpn.contains(proto) {
+                false
+            } else {
+                seen_alpn.push(proto.clone());
+                true
+            }
+        });
         Ok(Self {
             server_name,
             server_port,
@@ -178,6 +264,43 @@ impl RealityServerConfig {
         ensure!(
             !self.short_ids.is_empty(),
             "REALITY shortIds must not be empty"
+        );
+        ensure!(
+            valid_reality_hostname(self.server_name.trim()),
+            "REALITY server_name is not a valid hostname"
+        );
+        ensure!(self.server_port != 0, "REALITY server port must not be 0");
+        let mut seen_names = std::collections::HashSet::new();
+        for name in &self.server_names {
+            let normalized = name.trim().trim_end_matches('.').to_ascii_lowercase();
+            ensure!(
+                valid_reality_hostname(&normalized),
+                "REALITY server name is not a valid hostname"
+            );
+            ensure!(
+                seen_names.insert(normalized),
+                "REALITY server_names contains duplicates"
+            );
+        }
+        let mut seen_short_ids = std::collections::HashSet::new();
+        for short_id in &self.short_ids {
+            ensure!(
+                seen_short_ids.insert(short_id),
+                "REALITY shortIds contains duplicates"
+            );
+        }
+        ensure!(
+            self.alpn_protocols
+                .iter()
+                .all(|proto| !proto.is_empty() && proto.len() <= 255),
+            "REALITY ALPN protocol id length out of range"
+        );
+        let mut seen_alpn = std::collections::HashSet::new();
+        ensure!(
+            self.alpn_protocols
+                .iter()
+                .all(|proto| seen_alpn.insert(proto)),
+            "REALITY ALPN protocols contain duplicates"
         );
         Ok(())
     }
@@ -261,9 +384,13 @@ pub fn build_reality_client_hello_with_time(
         session_id: Some([0u8; REALITY_SESSION_ID_LEN]),
         ..ClientHelloParams::default()
     })?;
-    let shared_key = StaticSecret::from(client_hello.private_key)
-        .diffie_hellman(&PublicKey::from(config.public_key))
-        .to_bytes();
+    let shared_secret = StaticSecret::from(client_hello.private_key)
+        .diffie_hellman(&PublicKey::from(config.public_key));
+    ensure!(
+        shared_secret.was_contributory(),
+        "REALITY server public key is a low-order X25519 point"
+    );
+    let shared_key = shared_secret.to_bytes();
     let hkdf = Hkdf::<Sha256>::new(Some(&client_hello.random[..20]), &shared_key);
     let mut auth_key = [0u8; 32];
     hkdf.expand(b"REALITY", &mut auth_key)
@@ -368,19 +495,41 @@ impl RealityCertificateState {
 
 pub async fn peek_client_hello(stream: &TcpStream) -> Result<RawClientHello> {
     let mut buffer = vec![0u8; 5];
+    // peek() does not consume, so readable() stays ready while a
+    // partial hello sits in the socket buffer: waiting on it
+    // would busy-spin. Back off exponentially instead (reset on
+    // progress), so a stalled probe costs ~20 wakeups/sec at
+    // most instead of 1000.
+    let mut backoff = std::time::Duration::from_millis(1);
+    let mut last_read = 0usize;
+    // Only reparse once the bytes the last parse asked for have
+    // arrived: reparsing from scratch on every trickled byte
+    // was O(n^2) unauthenticated CPU (audit9 low).
+    let mut needed = 5usize;
     loop {
         let read = stream
             .peek(&mut buffer)
             .await
             .context("peek REALITY ClientHello")?;
         ensure!(read > 0, "REALITY ClientHello stream closed");
+        if read > last_read {
+            last_read = read;
+            backoff = std::time::Duration::from_millis(1);
+        }
+        if read < needed {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+            continue;
+        }
         match parse_client_hello_prefix(&buffer[..read])? {
             PrefixParse::Complete(client_hello) => return Ok(client_hello),
             PrefixParse::NeedMore(size) => {
+                needed = size;
                 if buffer.len() < size {
                     buffer.resize(size, 0);
                 } else {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
                 }
             }
         }
@@ -392,14 +541,17 @@ pub fn authenticate_client_hello(
     config: &RealityServerConfig,
 ) -> Result<AuthenticatedClientHello> {
     let parsed = parse_client_hello(&client_hello.handshake)?;
+    // Trailing-dot SNI (example.com.) is the same host; a
+    // client sending it must not fall through to fallback.
+    let sni = parsed.server_name.trim_end_matches('.');
     ensure!(
         config
             .server_names
             .iter()
-            .any(|name| name == &parsed.server_name),
-        "REALITY ClientHello SNI {} does not match configured server_names {}",
-        parsed.server_name,
-        config.server_names.join(",")
+            .any(|name| name.trim_end_matches('.').eq_ignore_ascii_case(sni)),
+        // No SNI/server_names in the error: it is logged on the
+        // probe path and the SNI is attacker-controlled.
+        "REALITY ClientHello SNI does not match configured server_names"
     );
 
     let peer_public_key = parse_peer_public_key(parsed.key_share)?;
@@ -433,8 +585,8 @@ pub fn authenticate_client_hello(
     short_id.copy_from_slice(&plain[8..16]);
     ensure!(
         short_id_allowed(&config.short_ids, &short_id),
-        "REALITY ClientHello short_id {} does not match configured short_id",
-        hex::encode(short_id)
+        // Never log the short_id: it is a credential.
+        "REALITY ClientHello short_id does not match configured short_id"
     );
     if let Some(min_version) = config.min_client_version {
         ensure!(
@@ -471,31 +623,103 @@ pub fn authenticate_client_hello(
 }
 
 pub async fn proxy_fallback(stream: TcpStream, config: &RealityServerConfig) -> Result<()> {
-    let fallback = TcpStream::connect((config.server_name.as_str(), config.server_port))
+    // audit15 L-09 (masquerade L-05 shape): dest is operator
+    // configured, so an IP-literal private dest is an explicit
+    // choice; a *domain* resolving into private/reserved space
+    // is DNS rebinding and must not let unauthenticated probes
+    // relay into local services. Resolve, filter, dial the
+    // checked address, all inside the handshake timeout.
+    let host = config.server_name.trim();
+    let connect = async {
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return TcpStream::connect((host, config.server_port)).await;
+        }
+        let addrs = crate::io_util::lookup_host_timeout(host, config.server_port).await?;
+        let mut last_error = None;
+        // audit16 L05: filter private first, then cap (was
+        // take(8) first, dropping later public answers).
+        for addr in addrs
+            .into_iter()
+            .filter(|addr| {
+                !crate::routing::is_private_blocked_ip(crate::srs::canonical_ip(addr.ip()))
+            })
+            .take(8)
+        {
+            match TcpStream::connect(addr).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "REALITY fallback dest resolves to a private address",
+            )
+        }))
+    };
+    let fallback = tokio::time::timeout(REALITY_HANDSHAKE_TIMEOUT, connect)
         .await
+        .map_err(|_| anyhow::anyhow!("connect REALITY fallback timed out"))?
         .with_context(|| {
             format!(
                 "connect REALITY fallback {}:{}",
                 config.server_name, config.server_port
             )
         })?;
-    let (mut client_reader, mut client_writer) = stream.into_split();
-    let (mut fallback_reader, mut fallback_writer) = fallback.into_split();
-    let result = tokio::select! {
-        result = copy_limited(
-            &mut client_reader,
-            &mut fallback_writer,
-            &config.fallback_limit
-        ) => result,
-        result = copy_limited(
-            &mut fallback_reader,
-            &mut client_writer,
-            &config.fallback_limit
-        ) => result,
+    relay_fallback(stream, fallback, &config.fallback_limit).await
+}
+
+/// Bidirectional unauthenticated-fallback relay shared by REALITY
+/// and Trojan: each direction is copied independently (a half-close
+/// in one direction must not truncate the other, which would both
+/// break the dest site and fingerprint the fallback), rate-limited
+/// like Xray's fallback limiter, and bounded by idle + total
+/// timeouts so a probe cannot pin the connection forever.
+pub(crate) async fn relay_fallback<C, F>(
+    client: C,
+    fallback: F,
+    limit: &RealityFallbackLimit,
+) -> Result<()>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+    let (mut fallback_reader, mut fallback_writer) = tokio::io::split(fallback);
+    let deadline = Instant::now() + FALLBACK_TOTAL_TIMEOUT;
+    // Half-close in one direction still lets the other drain,
+    // but an error in either direction ends the relay instead
+    // of pinning it until the idle/total timeout (audit9 low).
+    let result = {
+        let up = copy_limited(&mut client_reader, &mut fallback_writer, limit, deadline);
+        let down = copy_limited(&mut fallback_reader, &mut client_writer, limit, deadline);
+        tokio::pin!(up);
+        tokio::pin!(down);
+        let mut up_done = false;
+        let mut down_done = false;
+        loop {
+            if up_done && down_done {
+                break Ok(());
+            }
+            tokio::select! {
+                res = &mut up, if !up_done => {
+                    up_done = true;
+                    if let Err(err) = res {
+                        break Err(err);
+                    }
+                }
+                res = &mut down, if !down_done => {
+                    down_done = true;
+                    if let Err(err) = res {
+                        break Err(err);
+                    }
+                }
+            }
+        }
     };
     let _ = fallback_writer.shutdown().await;
     let _ = client_writer.shutdown().await;
-    result.map(|_| ())
+    result
 }
 
 /// Shared REALITY server handshake state: one certificate state per
@@ -551,7 +775,9 @@ impl RealityServerAcceptor {
         {
             Ok(authenticated) => authenticated,
             Err(error) => {
-                tracing::warn!("REALITY ClientHello rejected: {error:?}");
+                // Probes hitting fallback are the normal case;
+                // warn per probe is a log flood (audit9 L-03).
+                tracing::debug!("REALITY ClientHello rejected: {error:?}");
                 proxy_fallback(stream, &self.config).await?;
                 return Ok(None);
             }
@@ -587,6 +813,7 @@ async fn copy_limited<R, W>(
     reader: &mut R,
     writer: &mut W,
     limit: &RealityFallbackLimit,
+    deadline: Instant,
 ) -> Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -597,7 +824,14 @@ where
     let mut buffer = vec![0u8; 16 * 1024];
     let started = Instant::now();
     loop {
-        let read = reader.read(&mut buffer).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "fallback relay total timeout");
+        let read = tokio::time::timeout(
+            FALLBACK_IDLE_TIMEOUT.min(remaining),
+            reader.read(&mut buffer),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("fallback relay idle/total timeout"))??;
         if read == 0 {
             writer.shutdown().await.ok();
             return Ok(copied);
@@ -611,10 +845,20 @@ where
             if projected > allowed {
                 let extra = projected - allowed;
                 let sleep = Duration::from_secs_f64(extra as f64 / limit.bytes_per_sec as f64);
-                tokio::time::sleep(sleep).await;
+                // Rate-limit sleep must not outlive the total deadline.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                ensure!(!remaining.is_zero(), "fallback relay total timeout");
+                tokio::time::sleep(sleep.min(remaining)).await;
             }
         }
-        writer.write_all(&buffer[..read]).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "fallback relay total timeout");
+        tokio::time::timeout(
+            FALLBACK_IDLE_TIMEOUT.min(remaining),
+            writer.write_all(&buffer[..read]),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("fallback relay write timeout"))??;
         copied += read as u64;
     }
 }
@@ -646,12 +890,23 @@ fn parse_client_hello_prefix(data: &[u8]) -> Result<PrefixParse> {
             record_header[0] == TLS_CONTENT_TYPE_HANDSHAKE,
             "REALITY expected initial TLS handshake record"
         );
+        // A bogus legacy record version would authenticate here
+        // and then be rejected by rustls, disconnecting instead
+        // of falling back like the dest would (audit9 low).
+        ensure!(
+            record_header[1] == 0x03 && (0x01..=0x03).contains(&record_header[2]),
+            "REALITY initial TLS record version is invalid"
+        );
         let record_len = u16::from_be_bytes([record_header[3], record_header[4]]) as usize;
         ensure!(
             record_len <= TLS_MAX_RECORD_LEN,
             "REALITY TLS record is too large"
         );
         let record_end = offset + 5 + record_len;
+        ensure!(
+            record_end <= REALITY_MAX_CLIENT_HELLO_LEN + 5,
+            "REALITY ClientHello records exceed peek cap"
+        );
         if data.len() < record_end {
             return Ok(PrefixParse::NeedMore(record_end));
         }
@@ -673,6 +928,10 @@ fn parse_client_hello_prefix(data: &[u8]) -> Result<PrefixParse> {
                     handshake.extend_from_slice(&payload[..4]);
                     payload = &payload[4..];
                     let expected_len = declared_len as usize + 4;
+                    ensure!(
+                        expected_len <= REALITY_MAX_CLIENT_HELLO_LEN,
+                        "REALITY ClientHello exceeds {REALITY_MAX_CLIENT_HELLO_LEN} bytes"
+                    );
                     expected_handshake_len = Some(expected_len);
                     expected_len
                 }
@@ -702,7 +961,7 @@ struct ParsedClientHello<'a> {
 }
 
 fn parse_client_hello(raw: &[u8]) -> Result<ParsedClientHello<'_>> {
-    ensure!(raw.len() >= 4 + 2 + 32 + 1, "truncated REALITY ClientHello");
+    ensure!(raw.len() > 4 + 2 + 32, "truncated REALITY ClientHello");
     ensure!(
         raw[0] == TLS_HANDSHAKE_TYPE_CLIENT_HELLO,
         "REALITY expected ClientHello handshake message"
@@ -714,6 +973,10 @@ fn parse_client_hello(raw: &[u8]) -> Result<ParsedClientHello<'_>> {
     );
 
     let mut offset = 4;
+    ensure!(
+        raw[offset..offset + 2] == [0x03, 0x03],
+        "REALITY ClientHello legacy_version must be TLS 1.2 (0x0303)"
+    );
     offset += 2;
     ensure!(
         offset + 32 <= raw.len(),
@@ -746,8 +1009,20 @@ fn parse_client_hello(raw: &[u8]) -> Result<ParsedClientHello<'_>> {
         read_be_u16(raw, offset, "REALITY ClientHello cipher suites length")? as usize;
     offset += 2;
     ensure!(
+        cipher_suites_len >= 2 && cipher_suites_len.is_multiple_of(2),
+        "REALITY ClientHello cipher suites length is invalid"
+    );
+    ensure!(
         offset + cipher_suites_len <= raw.len(),
         "truncated REALITY ClientHello cipher suites"
+    );
+    ensure!(
+        raw[offset..offset + cipher_suites_len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|suite| matches!(suite, [0x13, 0x01] | [0x13, 0x02] | [0x13, 0x03])),
+        "REALITY ClientHello offers no TLS 1.3 cipher suite"
     );
     offset += cipher_suites_len;
 
@@ -760,6 +1035,10 @@ fn parse_client_hello(raw: &[u8]) -> Result<ParsedClientHello<'_>> {
     ensure!(
         offset + compression_methods_len <= raw.len(),
         "truncated REALITY ClientHello compression methods"
+    );
+    ensure!(
+        compression_methods_len >= 1 && raw[offset..offset + compression_methods_len].contains(&0),
+        "REALITY ClientHello must offer null compression"
     );
     offset += compression_methods_len;
 
@@ -775,6 +1054,7 @@ fn parse_client_hello(raw: &[u8]) -> Result<ParsedClientHello<'_>> {
     let mut server_name = None;
     let mut key_share = None;
     let mut supports_tls13 = false;
+    let mut seen_extensions: Vec<u16> = Vec::new();
     while offset < extensions_end {
         let extension_type = read_be_u16(raw, offset, "REALITY ClientHello extension type")?;
         let extension_len =
@@ -786,6 +1066,14 @@ fn parse_client_hello(raw: &[u8]) -> Result<ParsedClientHello<'_>> {
             "truncated REALITY ClientHello extension"
         );
         let data = &raw[data_start..data_end];
+        // TLS forbids duplicate extensions; rustls rejects them.
+        // Accepting a later duplicate here would let authentication
+        // and the TLS handshake see different SNI/key_share values.
+        ensure!(
+            !seen_extensions.contains(&extension_type),
+            "REALITY ClientHello has duplicate extension {extension_type}"
+        );
+        seen_extensions.push(extension_type);
 
         match extension_type {
             0 => server_name = Some(parse_server_name_extension(data)?),
@@ -813,6 +1101,7 @@ fn parse_server_name_extension(bytes: &[u8]) -> Result<String> {
         "REALITY server_name list length does not match payload"
     );
     let mut offset = 2;
+    let mut host_name: Option<String> = None;
     while offset < bytes.len() {
         ensure!(
             offset + 3 <= bytes.len(),
@@ -827,17 +1116,21 @@ fn parse_server_name_extension(bytes: &[u8]) -> Result<String> {
             "truncated REALITY server_name bytes"
         );
         if name_type == 0 {
+            ensure!(
+                host_name.is_none(),
+                "REALITY ClientHello has multiple host_name SNI entries"
+            );
             let server_name = std::str::from_utf8(&bytes[name_start..name_end])
                 .context("decode REALITY server_name as UTF-8")?;
             ensure!(
-                !server_name.is_empty(),
-                "REALITY ClientHello SNI cannot be empty"
+                valid_reality_hostname(server_name),
+                "REALITY ClientHello SNI is not a valid hostname"
             );
-            return Ok(server_name.to_string());
+            host_name = Some(server_name.to_string());
         }
         offset = name_end;
     }
-    bail!("REALITY ClientHello missing host_name SNI entry")
+    host_name.context("REALITY ClientHello missing host_name SNI entry")
 }
 
 fn parse_supported_versions_extension(bytes: &[u8]) -> Result<bool> {
@@ -851,12 +1144,10 @@ fn parse_supported_versions_extension(bytes: &[u8]) -> Result<bool> {
         "REALITY supported_versions length does not match payload"
     );
     ensure!(
-        declared_len % 2 == 0,
+        declared_len.is_multiple_of(2),
         "REALITY supported_versions payload must contain whole versions"
     );
-    Ok(bytes[1..]
-        .chunks_exact(2)
-        .any(|version| version == [0x03, 0x04]))
+    Ok(bytes[1..].as_chunks::<2>().0.contains(&[0x03, 0x04]))
 }
 
 fn parse_peer_public_key(key_share: &[u8]) -> Result<&[u8]> {
@@ -867,6 +1158,8 @@ fn parse_peer_public_key(key_share: &[u8]) -> Result<&[u8]> {
     );
     let mut offset = 2;
     let mut hybrid_public_key = None;
+    let mut x25519_public_key = None;
+    let mut seen_groups: Vec<u16> = Vec::new();
     while offset < key_share.len() {
         ensure!(
             offset + 4 <= key_share.len(),
@@ -881,18 +1174,30 @@ fn parse_peer_public_key(key_share: &[u8]) -> Result<&[u8]> {
             "truncated REALITY key_share data"
         );
         let data = &key_share[data_start..data_end];
+        ensure!(
+            !seen_groups.contains(&group),
+            "REALITY key_share has duplicate group {group}"
+        );
+        seen_groups.push(group);
         if group == TLS_GROUP_X25519 && data.len() == 32 {
-            return Ok(data);
+            // Do not return early: a later duplicate group must
+            // still be rejected above.
+            x25519_public_key = Some(data);
         }
-        if group == TLS_GROUP_X25519_KYBER768_DRAFT00 && data.len() >= 32 {
+        // Hybrid shares have a fixed layout (1184-byte PQ public
+        // key + 32-byte X25519); require the exact length so the
+        // X25519 slice cannot be shifted by trailing junk.
+        if group == TLS_GROUP_X25519_KYBER768_DRAFT00 && data.len() == 1184 + 32 {
             hybrid_public_key = Some(&data[..32]);
         }
-        if group == TLS_GROUP_X25519_MLKEM768 && data.len() >= 32 {
+        if group == TLS_GROUP_X25519_MLKEM768 && data.len() == 1184 + 32 {
             hybrid_public_key = Some(&data[data.len() - 32..]);
         }
         offset = data_end;
     }
-    hybrid_public_key.context("REALITY ClientHello missing X25519 key_share")
+    x25519_public_key
+        .or(hybrid_public_key)
+        .context("REALITY ClientHello missing X25519 key_share")
 }
 
 fn derive_shared_key(private_key: [u8; 32], peer_public_key: &[u8]) -> Result<[u8; 32]> {
@@ -904,7 +1209,17 @@ fn derive_shared_key(private_key: [u8; 32], peer_public_key: &[u8]) -> Result<[u
     let public = PublicKey::from(
         <[u8; 32]>::try_from(peer_public_key).context("load REALITY X25519 peer key")?,
     );
-    Ok(secret.diffie_hellman(&public).to_bytes())
+    let shared = secret.diffie_hellman(&public);
+    // Reject low-order peer points: they force a known all-zero
+    // shared secret, which would make the REALITY auth key public
+    // knowledge and reduce authentication to the shortId alone.
+    // Returning Err here sends the connection to the fallback,
+    // preserving anti-probe behaviour.
+    ensure!(
+        shared.was_contributory(),
+        "REALITY peer X25519 key is a low-order point"
+    );
+    Ok(shared.to_bytes())
 }
 
 fn certificate_signature_offset(certificate: &[u8]) -> Result<usize> {
@@ -1003,17 +1318,39 @@ fn parse_reality_key(value: &str) -> Result<[u8; 32]> {
 
 fn parse_short_ids(values: &[String]) -> Result<Vec<[u8; 8]>> {
     ensure!(!values.is_empty(), "REALITY shortIds must not be empty");
-    let mut ids = Vec::new();
+    let mut ids: Vec<[u8; 8]> = Vec::new();
     for value in values {
-        ids.push(parse_short_id(value)?);
+        let id = parse_short_id(value)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
     }
     Ok(ids)
+}
+
+/// Hostname shape for REALITY SNI names. Underscore is allowed
+/// (seen in real SNI values); labels must be non-empty and not
+/// start/end with a hyphen; at most one trailing dot.
+fn valid_reality_hostname(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.ends_with('.')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 fn parse_short_id(value: &str) -> Result<[u8; 8]> {
     let text = value.trim();
     ensure!(
-        text.len() <= 16 && text.len() % 2 == 0,
+        text.len() <= 16 && text.len().is_multiple_of(2),
         "REALITY short_id must be 0 to 16 hex characters"
     );
     let mut id = [0u8; 8];

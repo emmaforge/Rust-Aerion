@@ -30,6 +30,7 @@ fn server_config(addr: SocketAddr, obfs: Option<String>) -> Result<HysteriaServe
     crate::tls::init_crypto();
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     Ok(HysteriaServerConfig {
+        allow_private_destinations: true,
         listen: addr,
         password: "user-a".into(),
         users: vec!["user-b".into()],
@@ -306,6 +307,7 @@ fn dummy_udp_session(
             response_handle: StdMutex::new(handle(dead)),
             send_handle: StdMutex::new(handle(false)),
             healed_at,
+            control_open: std::sync::atomic::AtomicBool::new(true),
         }),
         outbound_rx,
     )
@@ -411,4 +413,25 @@ async fn udp_session_heal_is_rate_limited() {
         .await
         .is_some()
     );
+}
+
+#[test]
+fn udp_message_rejects_trailing_bytes_and_zero_port() -> Result<()> {
+    let message = UdpMessage {
+        session_id: 1,
+        host: "example.com".into(),
+        port: 53,
+        msg_id: 2,
+        frag_id: 0,
+        frag_count: 1,
+        payload: b"abc".to_vec(),
+    };
+    let encoded = encode_udp_message(&message)?;
+    assert_eq!(decode_udp_message(&encoded)?.payload, b"abc".to_vec());
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert!(decode_udp_message(&trailing).is_err());
+    let zero_port = UdpMessage { port: 0, ..message };
+    assert!(decode_udp_message(&encode_udp_message(&zero_port)?).is_err());
+    Ok(())
 }

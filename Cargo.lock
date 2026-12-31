@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "aerion"
-version = "0.2.6"
+version = "0.2.5"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -63,6 +63,7 @@ dependencies = [
  "rand 0.9.5",
  "rcgen",
  "regex",
+ "regex-syntax",
  "ring",
  "rustls",
  "rustls-pemfile",

@@ -195,7 +195,7 @@ impl RequestOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BodyConfig {
     security: SecurityType,
     options: RequestOptions,
@@ -203,6 +203,17 @@ pub struct BodyConfig {
     payload_iv: [u8; 16],
     length_key: [u8; 16],
     length_iv: [u8; 16],
+}
+
+impl fmt::Debug for BodyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BodyConfig")
+            .field("security", &self.security)
+            .field("options", &self.options)
+            .field("payload_key", &"<redacted>")
+            .field("payload_iv", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl BodyConfig {
@@ -504,74 +515,156 @@ impl<W: AsyncWrite + Unpin> BodyWriter<W> {
         (offset, Ok(()))
     }
 
+    #[cfg(test)]
     pub async fn write_packet_plain(&mut self, data: &[u8]) -> Result<()> {
-        ensure!(!self.finished, "VMess body writer already finished");
-        ensure!(
-            !self.state.raw_mode(),
-            "VMess packet transfer requires chunk stream"
-        );
-        self.write_chunk(data).await
+        self.write_packet_plain_counted(data).await.1
+    }
+
+    /// Like `write_packet_plain`, but reports plaintext bytes
+    /// that reached the inner writer before any failure, so UDP
+    /// billing refunds exactly the undelivered remainder instead
+    /// of the whole packet on a partial write.
+    pub async fn write_packet_plain_counted(&mut self, data: &[u8]) -> (usize, Result<()>) {
+        if self.finished {
+            return (
+                0,
+                Err(anyhow::anyhow!("VMess body writer already finished")),
+            );
+        }
+        if self.state.raw_mode() {
+            return (
+                0,
+                Err(anyhow::anyhow!(
+                    "VMess packet transfer requires chunk stream"
+                )),
+            );
+        }
+        self.write_chunk_counted(data).await
     }
 
     pub async fn finish(&mut self) -> Result<()> {
         if self.finished {
             return Ok(());
         }
-        if !self.state.raw_mode() {
-            self.write_chunk(&[]).await?;
-        }
-        self.inner.shutdown().await.context("shutdown VMess body")?;
         self.finished = true;
-        Ok(())
+        // Even if the terminal chunk cannot be written (e.g. the
+        // AEAD counter limit below), still shut the inner writer
+        // down so the peer sees EOF instead of a hung connection.
+        let terminal = if self.state.raw_mode() {
+            Ok(())
+        } else {
+            self.write_chunk(&[]).await
+        };
+        let shutdown = self.inner.shutdown().await.context("shutdown VMess body");
+        terminal?;
+        shutdown
     }
 
     async fn write_chunk(&mut self, plaintext: &[u8]) -> Result<()> {
+        self.write_chunk_counted(plaintext).await.1
+    }
+
+    async fn write_chunk_counted(&mut self, plaintext: &[u8]) -> (usize, Result<()>) {
         let padding_len = self.state.next_padding_len();
         let total_len = plaintext.len() + self.state.payload_overhead() + padding_len;
-        ensure!(
-            total_len <= u16::MAX as usize,
-            "VMess chunk too large: {total_len}"
-        );
+        if total_len > u16::MAX as usize {
+            return (
+                0,
+                Err(anyhow::anyhow!("VMess chunk too large: {total_len}")),
+            );
+        }
         if self.state.config.security == SecurityType::None {
             // Raw chunked bodies can borrow the payload rather than copy it
             // into the encrypted-frame buffer. TCP supports a single writev;
             // other writers still handle partial/unvectored writes correctly.
             let mut size = [0; 2];
             self.state.payload_counter = self.state.payload_counter.wrapping_add(1);
-            self.state.encode_size(total_len as u16, &mut size)?;
+            if let Err(error) = self.state.encode_size(total_len as u16, &mut size) {
+                return (0, Err(error));
+            }
             let mut padding = [0; MAX_PADDING_LEN];
-            if padding_len > 0 {
-                getrandom::fill(&mut padding[..padding_len])
-                    .context("generate VMess chunk padding")?;
+            if padding_len > 0
+                && let Err(error) = getrandom::fill(&mut padding[..padding_len])
+            {
+                return (0, Err(error).context("generate VMess chunk padding"));
             }
             let mut buffers = [
                 std::io::IoSlice::new(&size),
                 std::io::IoSlice::new(plaintext),
                 std::io::IoSlice::new(&padding[..padding_len]),
             ];
-            return crate::io_util::write_all_vectored(&mut self.inner, &mut buffers)
-                .await
-                .context("write VMess chunk");
+            let mut slices = buffers.as_mut_slice();
+            let mut written = 0usize;
+            while !slices.is_empty() {
+                std::io::IoSlice::advance_slices(&mut slices, 0);
+                if slices.is_empty() {
+                    break;
+                }
+                match self.inner.write_vectored(slices).await {
+                    Ok(0) => {
+                        return (
+                            written.saturating_sub(2).min(plaintext.len()),
+                            Err(anyhow::anyhow!("write VMess chunk returned zero")),
+                        );
+                    }
+                    Ok(n) => {
+                        let remaining: usize = slices.iter().map(|slice| slice.len()).sum();
+                        let n = n.min(remaining);
+                        written += n;
+                        std::io::IoSlice::advance_slices(&mut slices, n);
+                    }
+                    Err(error) => {
+                        return (
+                            written.saturating_sub(2).min(plaintext.len()),
+                            Err(error).context("write VMess chunk"),
+                        );
+                    }
+                }
+            }
+            return (plaintext.len(), Ok(()));
         }
         let size_len = self.state.size_field_len();
         self.frame.clear();
         self.frame.reserve(size_len + total_len);
         self.frame.resize(size_len, 0);
         self.frame.extend_from_slice(plaintext);
-        if let Some(tag) = self.state.encrypt_payload(&mut self.frame[size_len..])? {
-            self.frame.extend_from_slice(&tag);
+        match self.state.encrypt_payload(&mut self.frame[size_len..]) {
+            Ok(Some(tag)) => self.frame.extend_from_slice(&tag),
+            Ok(None) => {}
+            Err(error) => return (0, Err(error)),
         }
-        self.state
-            .encode_size(total_len as u16, &mut self.frame[..size_len])?;
+        if let Err(error) = self
+            .state
+            .encode_size(total_len as u16, &mut self.frame[..size_len])
+        {
+            return (0, Err(error));
+        }
         if padding_len > 0 {
             let start = self.frame.len();
             self.frame.resize(start + padding_len, 0);
-            getrandom::fill(&mut self.frame[start..]).context("generate VMess chunk padding")?;
+            if let Err(error) = getrandom::fill(&mut self.frame[start..]) {
+                return (0, Err(error).context("generate VMess chunk padding"));
+            }
         }
-        self.inner
-            .write_all(&self.frame)
-            .await
-            .context("write VMess chunk")
+        let mut written = 0usize;
+        while written < self.frame.len() {
+            match self.inner.write(&self.frame[written..]).await {
+                Ok(0) => {
+                    return (
+                        written.saturating_sub(size_len).min(plaintext.len()),
+                        Err(anyhow::anyhow!("write VMess chunk returned zero")),
+                    );
+                }
+                Ok(n) => written += n.min(self.frame.len() - written),
+                Err(error) => {
+                    return (
+                        written.saturating_sub(size_len).min(plaintext.len()),
+                        Err(error).context("write VMess chunk"),
+                    );
+                }
+            }
+        }
+        (plaintext.len(), Ok(()))
     }
 }
 
@@ -583,6 +676,12 @@ struct ChunkState {
     padding_from_size_shake: bool,
     size_counter: u16,
     payload_counter: u16,
+    /// Total AEAD chunks sealed/opened under this body key. The
+    /// wire nonce is a u16 counter, so chunk 65537 would reuse
+    /// nonce 0; refuse instead of wrapping (protocol-inherent
+    /// ~64k-chunk / ~1GiB-per-direction connection cap).
+    payload_chunks: u32,
+    size_chunks: u32,
     payload_cipher: BodyCipher,
     length_cipher: Option<BodyCipher>,
 }
@@ -624,6 +723,8 @@ impl ChunkState {
             padding_from_size_shake,
             size_counter: 0,
             payload_counter: 0,
+            payload_chunks: 0,
+            size_chunks: 0,
             payload_cipher,
             length_cipher,
         }
@@ -670,6 +771,7 @@ impl ChunkState {
             encoded.len()
         );
         if self.config.options.authenticated_length() {
+            self.claim_size_chunk()?;
             let mut plain = [encoded[0], encoded[1]];
             let nonce = generate_chunk_nonce(&self.config.length_iv, self.size_counter);
             self.size_counter = self.size_counter.wrapping_add(1);
@@ -687,6 +789,7 @@ impl ChunkState {
 
     fn encode_size(&mut self, size: u16, encoded: &mut [u8]) -> Result<()> {
         if self.config.options.authenticated_length() {
+            self.claim_size_chunk()?;
             encoded[..2].copy_from_slice(&size.wrapping_sub(AEAD_TAG_LEN as u16).to_be_bytes());
             let nonce = generate_chunk_nonce(&self.config.length_iv, self.size_counter);
             self.size_counter = self.size_counter.wrapping_add(1);
@@ -707,13 +810,35 @@ impl ChunkState {
         Ok(())
     }
 
+    fn claim_payload_chunk(&mut self) -> Result<()> {
+        if self.config.security != SecurityType::None {
+            ensure!(
+                self.payload_chunks < u32::from(u16::MAX) + 1,
+                "VMess body AEAD counter exhausted; connection must be reopened"
+            );
+            self.payload_chunks += 1;
+        }
+        Ok(())
+    }
+
+    fn claim_size_chunk(&mut self) -> Result<()> {
+        ensure!(
+            self.size_chunks < u32::from(u16::MAX) + 1,
+            "VMess authenticated-length counter exhausted; connection must be reopened"
+        );
+        self.size_chunks += 1;
+        Ok(())
+    }
+
     fn decrypt_payload(&mut self, payload: &mut Vec<u8>) -> Result<()> {
+        self.claim_payload_chunk()?;
         let nonce = generate_chunk_nonce(&self.config.payload_iv, self.payload_counter);
         self.payload_counter = self.payload_counter.wrapping_add(1);
         self.payload_cipher.decrypt_in_place(&nonce, payload)
     }
 
     fn encrypt_payload(&mut self, plaintext: &mut [u8]) -> Result<Option<[u8; AEAD_TAG_LEN]>> {
+        self.claim_payload_chunk()?;
         let nonce = generate_chunk_nonce(&self.config.payload_iv, self.payload_counter);
         self.payload_counter = self.payload_counter.wrapping_add(1);
         self.payload_cipher.encrypt_detached(&nonce, plaintext)
@@ -800,7 +925,7 @@ impl BodyCipher {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Shake128 {
     state: [u64; 25],
     absorb_pos: usize,
@@ -808,22 +933,15 @@ struct Shake128 {
     finalized: bool,
 }
 
-impl Default for Shake128 {
-    fn default() -> Self {
-        Self {
-            state: [0u64; 25],
-            absorb_pos: 0,
-            squeeze_pos: 0,
-            finalized: false,
-        }
-    }
-}
-
 impl Shake128 {
     const RATE: usize = 168;
 
     fn absorb(&mut self, data: &[u8]) {
-        assert!(!self.finalized, "cannot absorb after SHAKE128 finalization");
+        // Internal invariant (only the constructor absorbs);
+        // never panic a connection task over it.
+        if self.finalized {
+            return;
+        }
         for &byte in data {
             self.xor_byte(self.absorb_pos, byte);
             self.absorb_pos += 1;

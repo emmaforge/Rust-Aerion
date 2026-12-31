@@ -109,22 +109,51 @@ where
     Ok(length)
 }
 
-pub(super) async fn write_packet_over_stream<W>(writer: &mut W, payload: &[u8]) -> Result<()>
+/// Reports payload bytes that reached the writer before any
+/// failure (frame is [0x00][len u16][payload][0xff]), so UDP
+/// billing refunds exactly the undelivered remainder. A flush
+/// failure after the whole frame was written reports full
+/// delivery (relay flush semantics).
+pub(super) async fn write_packet_over_stream_counted<W>(
+    writer: &mut W,
+    payload: &[u8],
+) -> (usize, Result<()>)
 where
     W: AsyncWrite + Unpin,
 {
-    ensure!(
-        payload.len() <= u16::MAX as usize,
-        "packet-over-stream payload is too large"
-    );
+    if payload.len() > u16::MAX as usize {
+        return (
+            0,
+            Err(anyhow::anyhow!("packet-over-stream payload is too large")),
+        );
+    }
     let mut packet = Vec::with_capacity(4 + payload.len());
     packet.push(0x00);
     packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     packet.extend_from_slice(payload);
     packet.push(0xff);
-    writer.write_all(&packet).await?;
-    writer.flush().await?;
-    Ok(())
+    let mut written = 0usize;
+    while written < packet.len() {
+        match writer.write(&packet[written..]).await {
+            Ok(0) => {
+                return (
+                    written.saturating_sub(3).min(payload.len()),
+                    Err(anyhow::anyhow!("write packet-over-stream returned zero")),
+                );
+            }
+            Ok(n) => written += n.min(packet.len() - written),
+            Err(error) => {
+                return (
+                    written.saturating_sub(3).min(payload.len()),
+                    Err(error.into()),
+                );
+            }
+        }
+    }
+    match writer.flush().await {
+        Ok(()) => (payload.len(), Ok(())),
+        Err(error) => (payload.len(), Err(error.into())),
+    }
 }
 
 fn parse_socks_request(request: Vec<u8>) -> Result<SocksRequest> {
@@ -138,7 +167,9 @@ fn parse_socks_request(request: Vec<u8>) -> Result<SocksRequest> {
 
 fn parse_socks_target_from_request(request: &[u8]) -> Result<ProxyTarget> {
     ensure!(request.len() >= 4, "SOCKS request is too short");
-    decode_target(&request[3..]).map(|(target, _)| target)
+    let (target, rest) = decode_target(&request[3..])?;
+    ensure!(rest.is_empty(), "SOCKS request has trailing bytes");
+    Ok(target)
 }
 
 async fn read_socks_address_raw<R>(reader: &mut R, atyp: u8, out: &mut Vec<u8>) -> Result<()>
@@ -171,3 +202,17 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod trailing_tests {
+    use super::*;
+
+    #[test]
+    fn trailing_bytes_after_target_are_rejected() {
+        // VER CMD RSV ATYP=ipv4 127.0.0.1:80 + junk
+        let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
+        assert!(parse_socks_target_from_request(&request).is_ok());
+        request.push(0xaa);
+        assert!(parse_socks_target_from_request(&request).is_err());
+    }
+}

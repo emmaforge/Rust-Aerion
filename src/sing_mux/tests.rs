@@ -52,7 +52,7 @@ fn stream_request(destination: SocketAddr, udp: bool, packet_addr: bool) -> Vec<
         flags |= 2;
     }
     let mut out = flags.to_be_bytes().to_vec();
-    out.extend_from_slice(&encode_socks_addr(&ProxyTarget::Ip(destination)));
+    out.extend_from_slice(&encode_socks_addr(&ProxyTarget::Ip(destination)).unwrap());
     out
 }
 
@@ -104,6 +104,7 @@ impl RawClient {
         let reader_notify = allowance_notify.clone();
         let sent_total: Arc<Mutex<HashMap<u32, i64>>> = Arc::new(Mutex::new(HashMap::new()));
         let reader_sent = sent_total.clone();
+        let reader_ctx = client_ctx(protocol);
         tokio::spawn(async move {
             loop {
                 let header = match read_frame_header(&mut reader, protocol).await {
@@ -114,7 +115,8 @@ impl RawClient {
                     && (protocol == FrameProtocol::Yamux && header.kind == 0
                         || protocol == FrameProtocol::Smux && matches!(header.kind, 2 | 4))
                 {
-                    match read_payload(&mut reader, header.length as usize).await {
+                    match read_payload(&mut reader, header.length as usize, &reader_ctx, None).await
+                    {
                         Ok(payload) => payload.to_vec(),
                         Err(_) => return,
                     }
@@ -533,7 +535,7 @@ async fn udp_streams_packet_and_addr_modes() {
         client.open(id).await;
         let mut payload = stream_request(udp_addr, true, packet_addr);
         if packet_addr {
-            payload.extend_from_slice(&encode_socks_addr(&ProxyTarget::Ip(udp_addr)));
+            payload.extend_from_slice(&encode_socks_addr(&ProxyTarget::Ip(udp_addr)).unwrap());
         }
         payload.extend_from_slice(&5u16.to_be_bytes());
         payload.extend_from_slice(b"hello");
@@ -551,10 +553,9 @@ async fn brutal_exchange_and_dial_error_status() {
     let mut client = RawClient::connect(server, FrameProtocol::Yamux, 0).await;
     client.open(1).await;
     let mut payload = 0u16.to_be_bytes().to_vec();
-    payload.extend_from_slice(&encode_socks_addr(&ProxyTarget::Domain(
-        BRUTAL_EXCHANGE_DOMAIN.into(),
-        0,
-    )));
+    payload.extend_from_slice(
+        &encode_socks_addr(&ProxyTarget::Domain(BRUTAL_EXCHANGE_DOMAIN.into(), 0)).unwrap(),
+    );
     payload.extend_from_slice(&1_000_000u64.to_be_bytes());
     client.send_data(1, &payload).await;
     let data = client.collect(1, 4).await;
@@ -570,7 +571,7 @@ async fn brutal_exchange_and_dial_error_status() {
 }
 
 #[tokio::test]
-async fn padding_roundtrip_and_required() {
+async fn padding_roundtrip_and_negotiated() {
     let echo = spawn_echo().await;
     let options = MultiplexServerOptions {
         enabled: true,
@@ -579,18 +580,35 @@ async fn padding_roundtrip_and_required() {
     };
     let server = spawn_mux_server(options).await;
     {
+        // Padding is negotiated, not required: a client that
+        // does not claim padding is served unpadded even when
+        // the server option is on (audit11 M-11).
         let mut stream = TcpStream::connect(server).await.unwrap();
         stream.write_all(&[0, PROTO_SMUX]).await.unwrap();
         stream
             .write_all(&encode_smux_frame(1, 0, 1, &[]))
             .await
             .unwrap();
-        let mut buf = [0u8; 64];
-        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        let mut payload = stream_request(echo, false, false);
+        payload.extend_from_slice(b"plain-hello");
+        stream
+            .write_all(&encode_smux_frame(1, 2, 1, &payload))
             .await
-            .expect("rejection timeout")
-            .unwrap_or(0);
-        assert_eq!(read, 0, "non-padded connection was not rejected");
+            .unwrap();
+        let mut received = Vec::new();
+        let mut header = [0u8; 8];
+        while received.len() < 1 + 11 {
+            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut header))
+                .await
+                .expect("plain response timeout")
+                .unwrap();
+            let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await.unwrap();
+            received.extend_from_slice(&body);
+        }
+        assert_eq!(received[0], 0);
+        assert_eq!(&received[1..], b"plain-hello");
     }
     let mut stream = TcpStream::connect(server).await.unwrap();
     let mut preface = vec![1u8, PROTO_SMUX, 1u8];
@@ -633,9 +651,15 @@ async fn h2mux_echo() {
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    // The real sing-mux CONNECT authority is the fixed string
+    // "localhost" with no port (captured from sing-box 1.14.11
+    // and mihomo 1.19.36 on the wire), not the mux destination.
+    // A server that validates the authority against
+    // sp.mux.sing-box.arpa:444 answers 400 to every real client
+    // stream; this test pins the real wire shape.
     let request = http::Request::builder()
         .method(http::Method::CONNECT)
-        .uri("https://localhost")
+        .uri("localhost")
         .body(())
         .unwrap();
     let (response, mut send_stream) = send_request.send_request(request, false).unwrap();
@@ -658,6 +682,64 @@ async fn h2mux_echo() {
     }
     assert_eq!(received[0], 0);
     assert_eq!(&received[1..], b"h2-hello");
+}
+
+/// The CONNECT authority carries no meaning in h2mux (the real
+/// client sends "localhost"; see h2mux_echo), so the server must
+/// not validate it: the mux destination and an arbitrary
+/// authority open streams too, while a non-CONNECT method is
+/// still a 400. An absent authority never reaches this code:
+/// the h2 layer itself resets CONNECT without `:authority`
+/// with PROTOCOL_ERROR (audit11 stage1), which is also what a
+/// real client would see, so it is not asserted here.
+#[tokio::test]
+async fn h2mux_connect_authority_is_not_validated() {
+    let echo = spawn_echo().await;
+    for uri in [
+        format!("{MUX_DESTINATION}:{MUX_PORT}"),
+        "example.com:8443".to_string(),
+    ] {
+        let server = spawn_mux_server(enabled()).await;
+        let mut stream = TcpStream::connect(server).await.unwrap();
+        stream.write_all(&[0, PROTO_H2MUX]).await.unwrap();
+        let (mut send_request, connection) = h2::client::handshake(stream).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(&uri)
+            .body(())
+            .unwrap();
+        let (response, mut send_stream) = send_request.send_request(request, false).unwrap();
+        let mut payload = stream_request(echo, false, false);
+        payload.extend_from_slice(b"h2-hello");
+        send_stream.send_data(Bytes::from(payload), false).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), response)
+            .await
+            .expect("h2 response timeout")
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK, "uri {uri}");
+    }
+    // Non-CONNECT is not an h2mux stream.
+    let server = spawn_mux_server(enabled()).await;
+    let mut stream = TcpStream::connect(server).await.unwrap();
+    stream.write_all(&[0, PROTO_H2MUX]).await.unwrap();
+    let (mut send_request, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("http://localhost/")
+        .body(())
+        .unwrap();
+    let (response, _send_stream) = send_request.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(10), response)
+        .await
+        .expect("h2 response timeout")
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -800,6 +882,7 @@ async fn sing_mux_interop_sing_box_client() {
                 let server_task = if carrier == "vless" {
                     tokio::spawn(crate::vless::run_vless_server(
                         crate::vless::VlessServerConfig {
+                            allow_private_destinations: true,
                             listen: format!("127.0.0.1:{server_port}").parse().unwrap(),
                             user_id: uuid.to_string(),
                             users: Vec::new(),
@@ -819,6 +902,7 @@ async fn sing_mux_interop_sing_box_client() {
                 } else {
                     tokio::spawn(crate::vmess::run_vmess_server(
                         crate::vmess::VmessServerConfig {
+                            allow_private_destinations: true,
                             listen: format!("127.0.0.1:{server_port}").parse().unwrap(),
                             user_id: uuid.to_string(),
                             users: Vec::new(),
@@ -958,6 +1042,7 @@ async fn sing_mux_interop_mihomo_client() {
         let server_task = match carrier {
             "vless" => tokio::spawn(crate::vless::run_vless_server(
                 crate::vless::VlessServerConfig {
+                    allow_private_destinations: true,
                     listen: format!("127.0.0.1:{server_port}").parse().unwrap(),
                     user_id: uuid.to_string(),
                     users: Vec::new(),
@@ -980,6 +1065,7 @@ async fn sing_mux_interop_mihomo_client() {
             )),
             "vmess" => tokio::spawn(crate::vmess::run_vmess_server(
                 crate::vmess::VmessServerConfig {
+                    allow_private_destinations: true,
                     listen: format!("127.0.0.1:{server_port}").parse().unwrap(),
                     user_id: uuid.to_string(),
                     users: Vec::new(),
@@ -1002,6 +1088,7 @@ async fn sing_mux_interop_mihomo_client() {
                 std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
                 tokio::spawn(crate::trojan::run_trojan_server(
                     crate::trojan::TrojanServerConfig {
+                        allow_private_destinations: true,
                         listen: format!("127.0.0.1:{server_port}").parse().unwrap(),
                         password: "test-password".to_string(),
                         users: Vec::new(),
@@ -1195,7 +1282,7 @@ async fn mux_client_udp_echo() {
 }
 
 fn client_ctx(protocol: FrameProtocol) -> Arc<FrameCtx> {
-    let (frame_tx, _frame_rx) = mpsc::channel::<Bytes>(16);
+    let (frame_tx, _frame_rx) = mpsc::channel::<QueuedFrame>(16);
     let (control_tx, _control_rx) = mpsc::channel::<Bytes>(16);
     Arc::new(FrameCtx {
         protocol,
@@ -1209,6 +1296,8 @@ fn client_ctx(protocol: FrameProtocol) -> Arc<FrameCtx> {
         queued_notify: Notify::new(),
         write_notify_arc: Arc::new(Notify::new()),
         write_waiters: Mutex::new(Vec::new()),
+        bill_session: None,
+        last_frame_secs: AtomicU64::new(monotonic_secs()),
     })
 }
 
@@ -1427,12 +1516,122 @@ async fn h2mux_oversized_header_list_is_rejected() {
     let outcome = tokio::time::timeout(Duration::from_secs(10), response)
         .await
         .expect("h2mux oversized-header response timeout");
-    match outcome {
-        Ok(response) => assert_ne!(
+    if let Ok(response) = outcome {
+        assert_ne!(
             response.status(),
             http::StatusCode::OK,
             "oversized header list must not open a mux stream"
-        ),
-        Err(_) => {}
+        )
     }
+}
+
+#[test]
+fn udp_packet_parse_waits_for_complete_packet() -> Result<()> {
+    // Partial input yields None and consumes nothing, so a
+    // select-cancelled read cannot lose half a packet.
+    let mut packet = vec![0u8, 5];
+    packet.extend_from_slice(b"hello");
+    packet.extend_from_slice(&[0, 3]);
+    packet.extend_from_slice(b"bye");
+    assert!(parse_udp_packet(&packet[..4], false)?.is_none());
+    let ((destination, payload), consumed) =
+        parse_udp_packet(&packet, false)?.expect("complete packet");
+    assert!(destination.is_none());
+    assert_eq!(payload, b"hello");
+    assert_eq!(consumed, 7);
+    let ((_, payload), consumed) =
+        parse_udp_packet(&packet[consumed..], false)?.expect("second packet");
+    assert_eq!(payload, b"bye");
+    assert_eq!(consumed, 5);
+    Ok(())
+}
+
+#[test]
+fn batch_undelivered_billed_counts_only_undelivered_payload() {
+    // Two data frames (8-byte header + 100 payload each).
+    let batch = vec![(108, 100), (108, 100)];
+    assert_eq!(batch_undelivered_billed(&batch, 0), 200);
+    assert_eq!(batch_undelivered_billed(&batch, 8), 200, "header only");
+    assert_eq!(batch_undelivered_billed(&batch, 58), 150);
+    assert_eq!(batch_undelivered_billed(&batch, 108), 100);
+    assert_eq!(batch_undelivered_billed(&batch, 216), 0);
+    // Control frames carry no billed payload.
+    let batch = vec![(12, 0), (108, 100)];
+    assert_eq!(batch_undelivered_billed(&batch, 12), 100);
+    assert_eq!(batch_undelivered_billed(&batch, 62), 58);
+}
+
+#[tokio::test]
+async fn writer_guard_refunds_queued_billed_frames_on_drop() -> Result<()> {
+    let core =
+        crate::core::ProxyCore::new(vec![crate::core::CoreUser::password("user", "secret")])?;
+    let session = core.authenticate("secret").await?;
+    session.record_download(300).await?;
+    let (tx, rx) = mpsc::channel::<QueuedFrame>(8);
+    tx.send(QueuedFrame {
+        bytes: Bytes::from(vec![0u8; 108]),
+        billed_payload: 100,
+    })
+    .await
+    .unwrap();
+    tx.send(QueuedFrame::unbilled(Bytes::from(vec![0u8; 12])))
+        .await
+        .unwrap();
+    drop(tx);
+    let guard = WriterRefundGuard {
+        session: Some(session),
+        ctx: client_ctx(FrameProtocol::Smux),
+        rx,
+        batch: vec![(108, 100)],
+        batch_written: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    drop(guard);
+    let stats = core.snapshot().await;
+    assert_eq!(
+        stats[0].download_bytes, 100,
+        "queued 100 + in-flight 100 refunded, delivered 100 stays"
+    );
+    Ok(())
+}
+
+#[test]
+fn batch_undelivered_billed_counts_partial_frame_progress() {
+    // Two frames: (len 110, billed 100), (len 60, billed 50).
+    let batch = [(110usize, 100usize), (60, 50)];
+    assert_eq!(batch_undelivered_billed(&batch, 0), 150);
+    // Inside first header: nothing delivered.
+    assert_eq!(batch_undelivered_billed(&batch, 5), 150);
+    // 40 billed bytes of frame 1 delivered.
+    assert_eq!(batch_undelivered_billed(&batch, 50), 110);
+    // Frame 1 done, inside frame 2 header.
+    assert_eq!(batch_undelivered_billed(&batch, 115), 50);
+    // All written.
+    assert_eq!(batch_undelivered_billed(&batch, 170), 0);
+}
+
+#[tokio::test]
+async fn padding_frame_deadline_not_extended_by_drip() {
+    // audit13 M-A: progress bytes must not reset the padding
+    // frame-completion deadline (1 byte / 29s drip pinned the
+    // session forever).
+    let (_peer, inner) = tokio::io::duplex(4096);
+    let mut padded = PaddingStream::new(inner);
+    padded.note_read_progress();
+    let deadline = padded
+        .read_deadline
+        .as_ref()
+        .expect("deadline armed")
+        .deadline();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    padded.note_read_progress();
+    padded.note_read_progress();
+    assert_eq!(
+        padded
+            .read_deadline
+            .as_ref()
+            .expect("deadline still armed")
+            .deadline(),
+        deadline,
+        "drip progress must not extend the frame deadline"
+    );
 }

@@ -49,9 +49,6 @@ pub fn sniff_tcp(data: &[u8]) -> (SniffOutcome, SniffResult) {
     if data[0] == 0x16 {
         return sniff_tls(data);
     }
-    if data[0] == 0x16 || (data.len() < 3 && [0x16].starts_with(data)) {
-        return (SniffOutcome::NeedMore, SniffResult::default());
-    }
     // SSH banner.
     if data.starts_with(b"SSH-") {
         return (
@@ -71,13 +68,21 @@ pub fn sniff_tcp(data: &[u8]) -> (SniffOutcome, SniffResult) {
 
 /// Sniff a single UDP packet.
 pub fn sniff_udp(data: &[u8]) -> SniffResult {
-    if is_utp(data) || is_udp_tracker(data) || is_dht(data) {
+    sniff_udp_filtered(data, true, true)
+}
+
+/// Sniff only what the caller's rules can read: with only a
+/// bittorrent protocol rule configured, parsing every packet as
+/// DNS (and allocating the query name) is pure waste, and vice
+/// versa. Semantics are unchanged for the requested parts.
+pub fn sniff_udp_filtered(data: &[u8], want_bittorrent: bool, want_dns: bool) -> SniffResult {
+    if want_bittorrent && (is_utp(data) || is_udp_tracker(data) || is_dht(data)) {
         return SniffResult {
             protocol: Some("bittorrent"),
             domain: None,
         };
     }
-    if let Some(domain) = parse_dns_query_name(data) {
+    if want_dns && let Some(domain) = parse_dns_query_name(data) {
         return SniffResult {
             protocol: Some("dns"),
             domain: Some(domain),
@@ -94,6 +99,14 @@ fn is_utp(data: &[u8]) -> bool {
     let version = data[0] & 0x0f;
     let kind = data[0] >> 4;
     if version != 1 || kind > 4 {
+        return false;
+    }
+    // WireGuard handshake initiation is `01 00 00 00` + 144 bytes:
+    // as uTP that reads type=ST_DATA, extension=0, connection_id=0.
+    // A real uTP data packet with connection_id 0 is a 1/65536
+    // coincidence; a WireGuard initiation is deterministic. Do
+    // not let the BT block rule kill WireGuard tunnels wholesale.
+    if kind == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0 {
         return false;
     }
     // The extension chain walk is what keeps random UDP (and DNS,
@@ -143,7 +156,10 @@ fn is_dht(data: &[u8]) -> bool {
             .filter(|(_, byte)| **byte == needle[0])
             .any(|(index, _)| data[index..].starts_with(needle))
     };
-    has(b"1:ad2:id20:") && has(b"1:t") && (has(b"1:q") || has(b"1:r") || has(b"1:y1:"))
+    // Require the `y` type key with its value, not bare `1:q` /
+    // `1:r` substrings that arbitrary bencode can contain.
+    has(b"1:t")
+        && ((has(b"1:ad2:id20:") && has(b"1:y1:q")) || (has(b"1:rd2:id20:") && has(b"1:y1:r")))
 }
 
 fn parse_dns_query_name(data: &[u8]) -> Option<String> {
@@ -211,14 +227,46 @@ fn sniff_tls(data: &[u8]) -> (SniffOutcome, SniffResult) {
     if data.len() < 5 {
         return (SniffOutcome::NeedMore, SniffResult::default());
     }
-    if !(0x03..=0x03).contains(&data[1]) || data[2] > 0x04 {
+    if data[1] != 0x03 || data[2] > 0x04 {
         return (SniffOutcome::Unknown, SniffResult::default());
     }
     let record_len = usize::from(u16::from_be_bytes([data[3], data[4]]));
     if record_len == 0 || record_len > 18_432 {
         return (SniffOutcome::Unknown, SniffResult::default());
     }
-    let body = &data[5..];
+    // A ClientHello may be fragmented across TLS records; strip
+    // record headers and reassemble the handshake before parsing,
+    // or the second record's header is misread as hello bytes and
+    // the SNI is lost (a trivial domain-rule bypass).
+    let reassembled;
+    let body: &[u8] = if data.len() > 5 + record_len {
+        let mut joined = Vec::with_capacity(data.len());
+        let mut offset = 0usize;
+        loop {
+            if data.len() - offset < 5 {
+                break;
+            }
+            let header = &data[offset..offset + 5];
+            if header[0] != 0x16 || header[1] != 0x03 {
+                break;
+            }
+            let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            if len == 0 || len > 18_432 {
+                break;
+            }
+            let start = offset + 5;
+            let end = (start + len).min(data.len());
+            joined.extend_from_slice(&data[start..end]);
+            offset = start + len;
+            if end < start + len || offset >= data.len() {
+                break;
+            }
+        }
+        reassembled = joined;
+        &reassembled
+    } else {
+        &data[5..]
+    };
     if body.len() < 4 {
         return (SniffOutcome::NeedMore, SniffResult::default());
     }
@@ -336,6 +384,8 @@ fn parse_client_hello_sni(hello: &[u8]) -> SniParse {
         return SniParse::NeedMore;
     };
     let extensions_end = cursor.pos + usize::from(extensions_len);
+    let mut seen_sni_extension = false;
+    let mut sni_domain: Option<String> = None;
     while cursor.pos + 4 <= extensions_end {
         let Some(kind) = cursor.u16() else {
             return SniParse::NeedMore;
@@ -345,6 +395,11 @@ fn parse_client_hello_sni(hello: &[u8]) -> SniParse {
         };
         let length = usize::from(length);
         if kind == 0x0000 {
+            if seen_sni_extension {
+                // Duplicate SNI extension: ambiguous, trust none.
+                return SniParse::NoSni;
+            }
+            seen_sni_extension = true;
             // server_name: list length(2), then entries of
             // type(1) + length(2) + name.
             let Some(list) = cursor.take(length) else {
@@ -354,6 +409,7 @@ fn parse_client_hello_sni(hello: &[u8]) -> SniParse {
             let Some(_list_len) = inner.u16() else {
                 return SniParse::NoSni;
             };
+            let mut found: Option<String> = None;
             while inner.pos + 3 <= list.len() {
                 let Some(name_type) = inner.u8() else {
                     break;
@@ -365,25 +421,37 @@ fn parse_client_hello_sni(hello: &[u8]) -> SniParse {
                     break;
                 };
                 if name_type == 0 {
-                    if let Ok(name) = std::str::from_utf8(name) {
-                        let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
-                        if is_plausible_domain(&name) {
-                            return SniParse::Domain(name);
-                        }
+                    let Ok(name) = std::str::from_utf8(name) else {
+                        return SniParse::NoSni;
+                    };
+                    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if !is_plausible_domain(&name) {
+                        return SniParse::NoSni;
                     }
-                    return SniParse::NoSni;
+                    if found.as_deref().is_some_and(|prior| prior != name) {
+                        return SniParse::NoSni;
+                    }
+                    found = Some(name);
                 }
             }
-            return SniParse::NoSni;
+            // Keep scanning the buffered extensions: a second
+            // SNI extension later in the hello makes the first
+            // ambiguous. (If the buffer ends first, the caller
+            // decides with what it has, as before.)
+            sni_domain = found;
+            continue;
         }
         if cursor.skip(length).is_none() {
             return SniParse::NeedMore;
         }
     }
-    if cursor.pos < extensions_end && hello.len() < extensions_end {
+    if cursor.pos < extensions_end && hello.len() < extensions_end && sni_domain.is_none() {
         return SniParse::NeedMore;
     }
-    SniParse::NoSni
+    match sni_domain {
+        Some(name) => SniParse::Domain(name),
+        None => SniParse::NoSni,
+    }
 }
 
 pub fn is_plausible_domain(name: &str) -> bool {
@@ -446,16 +514,37 @@ fn parse_http_host(data: &[u8]) -> (SniffOutcome, SniffResult) {
         }
     }
     if domain.is_none() {
-        for line in lines {
+        // Only trust a Host line that is CRLF-terminated: a
+        // fragmented header could otherwise route on a truncated
+        // hostname. The final line is complete only when the
+        // buffer ends with a newline.
+        let all_lines: Vec<&str> = lines.collect();
+        let complete = if text.ends_with('\n') {
+            all_lines.len()
+        } else {
+            all_lines.len().saturating_sub(1)
+        };
+        let mut ambiguous_host = false;
+        for line in all_lines.into_iter().take(complete) {
             if line.is_empty() {
                 break;
             }
-            if let Some((name, value)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("host") {
-                    domain = host_from_authority(value.trim());
-                    break;
+            if let Some((name, value)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("host")
+            {
+                let found = host_from_authority(value.trim());
+                // Duplicate Host headers with different
+                // values are a smuggling ambiguity: trust
+                // neither for routing.
+                if domain.is_some() && domain != found {
+                    ambiguous_host = true;
+                } else if domain.is_none() {
+                    domain = found;
                 }
             }
+        }
+        if ambiguous_host {
+            domain = None;
         }
     }
     match domain {
@@ -467,7 +556,7 @@ fn parse_http_host(data: &[u8]) -> (SniffOutcome, SniffResult) {
             },
         ),
         None => {
-            if data.windows(4).any(|w| w == b"\r\n\r\n") || data.len() >= 8192 {
+            if data.windows(4).any(|w| w == b"\r\n\r\n") || data.len() >= 16_384 {
                 (
                     SniffOutcome::Identified,
                     SniffResult {

@@ -99,6 +99,28 @@ async fn quota_rejects_over_limit() -> Result<()> {
 }
 
 #[tokio::test]
+async fn quota_exhausted_chunk_rejects_before_rate_limit_wait() -> Result<()> {
+    // Quota exactly one burst; speed limit 64 KiB/s. The first
+    // chunk drains quota and burst together. The next chunk is
+    // quota-doomed: it must reject immediately instead of first
+    // sleeping ~1s in the limiter and consuming shared tokens.
+    let mut user = CoreUser::password("u1", "secret");
+    user.quota_bytes = Some(64 * 1024);
+    user.speed_limit_bps = Some(64 * 1024);
+    let core = ProxyCore::new(vec![user])?;
+    let session = core.authenticate("secret").await?;
+    session.record_upload(64 * 1024).await?;
+    let rejected = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        session.record_download(64 * 1024),
+    )
+    .await
+    .expect("quota rejection must not wait on the limiter");
+    assert!(rejected.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_directions_cannot_overrun_quota_after_rate_wait() -> Result<()> {
     let mut user = CoreUser::password("u1", "secret");
     user.quota_bytes = Some(100);
@@ -121,6 +143,44 @@ async fn concurrent_directions_cannot_overrun_quota_after_rate_wait() -> Result<
     let stats = core.snapshot().await;
     assert_eq!(stats[0].upload_bytes + stats[0].download_bytes, 100);
     assert_eq!(stats[0].quota_remaining_bytes, Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn quota_cas_failure_after_rate_wait_refunds_limiter() -> Result<()> {
+    // M-01: three 64 KiB chunks race a 128 KiB quota at
+    // 64 KiB/s. Two record; the third waits in the limiter,
+    // then loses the quota CAS. Its limiter debt must be
+    // refunded: after a top-up the next small chunk is fast,
+    // not throttled ~1s by the rejected chunk.
+    let mut user = CoreUser::password("u1", "secret");
+    user.quota_bytes = Some(128 * 1024);
+    user.speed_limit_bps = Some(64 * 1024);
+    let core = ProxyCore::new(vec![user])?;
+    let session = core.authenticate("secret").await?;
+    let results = tokio::join!(
+        session.record_upload(64 * 1024),
+        session.record_download(64 * 1024),
+        session.record_upload(64 * 1024)
+    );
+    assert_eq!(
+        [results.0, results.1, results.2]
+            .iter()
+            .filter(|result| result.is_ok())
+            .count(),
+        2
+    );
+    let mut topped = CoreUser::password("u1", "secret");
+    topped.quota_bytes = Some(1024 * 1024);
+    topped.speed_limit_bps = Some(64 * 1024);
+    core.replace_users(vec![topped])?;
+    let started = std::time::Instant::now();
+    session.record_upload(1024).await?;
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(400),
+        "rejected chunk left limiter debt: {:?}",
+        started.elapsed()
+    );
     Ok(())
 }
 
@@ -433,8 +493,12 @@ async fn quota_reach_cancels_idle_sessions_and_rejects_new_auth() -> Result<()> 
     let idle = core.authenticate("secret").await?;
     active.record_upload(10).await?;
     assert!(
-        active.is_cancelled(),
-        "quota reach cancels the recording session"
+        !active.is_cancelled(),
+        "recording session gets a grace window to deliver the final chunk"
+    );
+    assert!(
+        active.record_upload(1).await.is_err(),
+        "further records fail the quota reservation"
     );
     assert!(idle.is_cancelled(), "quota reach cancels idle sessions too");
     assert!(
@@ -447,6 +511,44 @@ async fn quota_reach_cancels_idle_sessions_and_rejects_new_auth() -> Result<()> 
     core.replace_users(vec![user])?;
     let session = core.authenticate("secret").await?;
     session.record_upload(5).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn quota_grace_extension_defers_delayed_cancel() -> Result<()> {
+    // A later exhausted chunk extends the grace deadline; the
+    // already-running delayed-cancel task must observe the new
+    // deadline and defer, not cancel on the old schedule (the
+    // claim race: registration between claim and cancel used to
+    // spawn a fresh task whose grace the old cancel ate).
+    let mut user = CoreUser::password("u1", "secret");
+    user.quota_bytes = Some(10);
+    let core = ProxyCore::new(vec![user])?;
+    let keeper = core.authenticate("secret").await?;
+    keeper.record_upload(10).await?;
+    assert!(!keeper.is_cancelled());
+    // Pull the deadline in so the task wakes soon.
+    {
+        let state = &keeper.inner.as_ref().expect("active session").user;
+        let mut deadline = state
+            .quota_cancel_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Refund + re-record reaches the quota again: this exhausted
+    // chunk extends the deadline a full grace from now.
+    keeper.unrecord_upload(5);
+    keeper.record_upload(5).await?;
+    // Past the pulled-in deadline: the task woke, saw the
+    // extended deadline, and must have deferred.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !keeper.is_cancelled(),
+        "extended grace must not be eaten by the earlier deadline"
+    );
+    core.replace_users(Vec::new())?;
     Ok(())
 }
 
@@ -465,12 +567,78 @@ async fn retired_user_final_counters_reported_once() -> Result<()> {
     core.replace_users(Vec::new())?;
     let retired = core.take_traffic_snapshot().await;
     assert_eq!(retired.len(), 1, "removed user reported once as retired");
+    assert!(retired[0].retired, "final counters carry the retired mark");
+    assert_ne!(retired[0].generation, 0);
     assert_eq!(retired[0].user_id, "alice");
     assert_eq!(retired[0].upload_bytes, 132);
     assert_eq!(retired[0].download_bytes, 50);
     assert_eq!(retired[0].online_sessions, 0);
     let after = core.take_traffic_snapshot().await;
     assert!(after.is_empty(), "retired state drained after one snapshot");
+    Ok(())
+}
+
+#[tokio::test]
+async fn readded_user_gets_fresh_generation_retired_sorts_first() -> Result<()> {
+    // H3 wiring: remove + re-add before a flush yields the
+    // retired final and the fresh state in one snapshot,
+    // retired first, with distinct generations so the billing
+    // consumer never guesses from counter magnitudes.
+    let core = ProxyCore::new(vec![CoreUser::password("alice", "alice-secret")])?;
+    let session = core.authenticate("alice-secret").await?;
+    session.record_upload(100).await?;
+    drop(session);
+    core.replace_users(Vec::new())?;
+    core.replace_users(vec![CoreUser::password("alice", "alice-secret")])?;
+    let session = core.authenticate("alice-secret").await?;
+    session.record_upload(1_500).await?;
+    drop(session);
+    let snapshots = core.take_traffic_snapshot().await;
+    assert_eq!(snapshots.len(), 2);
+    assert!(snapshots[0].retired);
+    assert_eq!(snapshots[0].upload_bytes, 100);
+    assert!(!snapshots[1].retired);
+    assert_eq!(snapshots[1].upload_bytes, 1_500);
+    assert_ne!(snapshots[0].generation, snapshots[1].generation);
+    Ok(())
+}
+
+#[tokio::test]
+async fn quota_of_u64_max_is_finite_not_unlimited() -> Result<()> {
+    // The atomic quota mirror used u64::MAX as the unlimited
+    // sentinel, so a configured quota of exactly u64::MAX was
+    // silently unlimited. It must now be enforced (as
+    // u64::MAX - 1, the encoding's one indistinguishable pair).
+    assert_eq!(encode_quota(None), 0);
+    assert_eq!(decode_quota(encode_quota(None)), None);
+    assert_eq!(decode_quota(encode_quota(Some(0))), Some(0));
+    assert_eq!(decode_quota(encode_quota(Some(60))), Some(60));
+    assert_eq!(
+        decode_quota(encode_quota(Some(u64::MAX))),
+        Some(u64::MAX - 1)
+    );
+
+    let mut user = CoreUser::password("u1", "secret");
+    user.quota_bytes = Some(u64::MAX);
+    let core = ProxyCore::new(vec![user])?;
+    let session = core.authenticate("secret").await?;
+    // Park the total one byte below the effective quota: the
+    // next byte reaches it and the byte after must be refused,
+    // which an unlimited sentinel would have allowed.
+    let state = core
+        .inner
+        .users
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get("u1")
+        .cloned()
+        .expect("u1 state");
+    state.total.store(u64::MAX - 2, Ordering::Relaxed);
+    session.record_upload(1).await?;
+    assert!(
+        session.record_upload(1).await.is_err(),
+        "quota u64::MAX must reject past the effective limit"
+    );
     Ok(())
 }
 
@@ -568,7 +736,7 @@ async fn registration_after_rotation_rejects_old_credential() -> Result<()> {
         .inner
         .users
         .read()
-        .expect("core users lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .get("alice")
         .cloned()
         .expect("alice state");
@@ -655,11 +823,16 @@ async fn password_hash_and_derived_maps_cover_many_users_and_rotation() -> Resul
         core.validate_password_hash(&crate::protocol::password_hash("wrong"))
             .is_err()
     );
-    // Derived maps resolve each credential and only those.
-    let uuids = core.uuid_credentials();
-    assert!(
-        uuids.is_err(),
-        "non-UUID credential keeps VLESS failing closed"
+    // Derived maps resolve each credential and only those. The
+    // non-UUID credential is simply absent from the VLESS table;
+    // it must not disable VLESS for the UUID users.
+    let uuids = core.uuid_credentials()?;
+    assert_eq!(uuids.len(), 2);
+    assert_eq!(
+        uuids
+            .get(&crate::protocol::parse_uuid(uuid_a)?)
+            .map(|c| &**c),
+        Some(uuid_a)
     );
     let trojan = core.trojan_credentials();
     assert_eq!(
@@ -702,4 +875,80 @@ async fn password_hash_and_derived_maps_cover_many_users_and_rotation() -> Resul
             .is_none()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn non_uuid_credential_does_not_disable_vless_uuid_table() -> Result<()> {
+    let uuid = "11111111-2222-3333-4444-555555555555";
+    let core = ProxyCore::new(vec![
+        CoreUser::password("uuid-user", uuid),
+        CoreUser::password("password-user", "plain-secret"),
+    ])?;
+    let table = core.uuid_credentials()?;
+    assert_eq!(table.len(), 1);
+    assert!(table.values().any(|credential| &**credential == uuid));
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_uuid_variants_are_excluded_from_vless_table() -> Result<()> {
+    // Same UUID bytes, different hyphen placement: mapping either
+    // credential would mis-bill the other user.
+    let core = ProxyCore::new(vec![
+        CoreUser::password("a", "11111111-2222-3333-4444-555555555555"),
+        CoreUser::password("b", "11111111222233334444555555555555"),
+        CoreUser::password("c", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+    ])?;
+    let table = core.uuid_credentials()?;
+    assert_eq!(table.len(), 1, "only the unambiguous UUID remains");
+    Ok(())
+}
+
+#[tokio::test]
+async fn credential_whitespace_stored_raw_with_trimmed_alias() -> Result<()> {
+    // Stored raw (Trojan hashes the exact bytes), but the clean
+    // form still authenticates through the trimmed alias, and
+    // the exact padded form authenticates as itself.
+    let core = ProxyCore::new(vec![CoreUser::password("u1", "  secret  ")])?;
+    assert_eq!(core.authenticate("secret").await?.user_id(), "u1");
+    assert_eq!(core.authenticate("  secret  ").await?.user_id(), "u1");
+    // Credentials differing only in padding are distinct users:
+    // exact forms bill their own user, and the clean form is
+    // ambiguous between the two padded ones, so it fails closed
+    // rather than mis-billing either.
+    let core = ProxyCore::new(vec![
+        CoreUser::password("u1", " secret"),
+        CoreUser::password("u2", "secret "),
+    ])?;
+    assert_eq!(core.authenticate(" secret").await?.user_id(), "u1");
+    assert_eq!(core.authenticate("secret ").await?.user_id(), "u2");
+    assert!(core.authenticate("secret").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn filtered_subscription_skips_traffic_events() -> Result<()> {
+    let core = ProxyCore::new(vec![CoreUser::password("u1", "secret")])?;
+    let mut events = core.subscribe_events_filtered(EVENT_FILTER_SESSIONS);
+    let session = core.authenticate("secret").await?;
+    session.record_upload(7).await?;
+    drop(session);
+    // Open then close, with no TrafficRecorded in between.
+    assert!(matches!(
+        events.recv().await,
+        Some(CoreEvent::SessionOpened { .. })
+    ));
+    assert!(matches!(
+        events.recv().await,
+        Some(CoreEvent::SessionClosed { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn credential_user_id_is_128_bit() {
+    let id = credential_user_id("some-credential");
+    assert_eq!(id.len(), 37);
+    assert!(id.starts_with("cred-"));
+    assert_ne!(id, credential_user_id("other-credential"));
 }

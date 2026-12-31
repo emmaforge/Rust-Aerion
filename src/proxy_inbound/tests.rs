@@ -28,6 +28,7 @@ async fn spawn_socks(users: Vec<String>) -> Result<(SocketAddr, ProxyCore)> {
     let addr = listener.local_addr()?;
     let core = core_from_credentials("", &users, false)?;
     let config = SocksServerConfig {
+        allow_private_destinations: true,
         listen: addr,
         password: String::new(),
         users,
@@ -172,6 +173,7 @@ async fn spawn_http(users: Vec<String>) -> Result<(SocketAddr, ProxyCore)> {
     let addr = listener.local_addr()?;
     let core = core_from_credentials("", &users, false)?;
     let config = HttpServerConfig {
+        allow_private_destinations: true,
         listen: addr,
         password: String::new(),
         users,
@@ -361,6 +363,7 @@ async fn socks_server_arbitrary_user_password_pair() -> Result<()> {
     let pairs = vec![("alice".to_string(), "s3cret".to_string())];
     let core = core_from_pairs(&pairs, false)?;
     let config = SocksServerConfig {
+        allow_private_destinations: true,
         listen: addr,
         password: String::new(),
         users: vec![],
@@ -386,5 +389,175 @@ async fn socks_server_arbitrary_user_password_pair() -> Result<()> {
         .find(|s| s.upload_bytes == 4)
         .expect("pair user billed");
     assert_eq!(billed.download_bytes, 4);
+    Ok(())
+}
+
+/// M5 regression: after a domain-target packet, a forged UDP
+/// reply from an uncontacted source must be dropped (not
+/// forwarded, not billed). The old `domain_flow` flag accepted
+/// every direct reply for the rest of the association once any
+/// domain target had been seen.
+#[tokio::test]
+async fn socks_udp_domain_flow_does_not_accept_forged_replies() -> Result<()> {
+    // UDP echo target that also reports the association's
+    // outbound ephemeral address (what an injector would need).
+    let echo = UdpSocket::bind("127.0.0.1:0").await?;
+    let echo_addr = echo.local_addr()?;
+    // "localhost" may resolve ::1 first (staging does); echo on
+    // both families at the same port like the Sudoku test.
+    let echo_v6 = UdpSocket::bind(("::1", echo_addr.port())).await.ok();
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel::<SocketAddr>(4);
+    for echo in std::iter::once(echo).chain(echo_v6) {
+        let peer_tx = peer_tx.clone();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            while let Ok((read, from)) = echo.recv_from(&mut buffer).await {
+                let _ = peer_tx.try_send(from);
+                let _ = echo.send_to(&buffer[..read], from).await;
+            }
+        });
+    }
+    let (server, core) = spawn_socks(vec!["user-a".into()]).await?;
+    let mut control = TcpStream::connect(server).await?;
+    control.write_all(&[0x05, 0x01, 0x02]).await?;
+    let mut reply = [0u8; 2];
+    control.read_exact(&mut reply).await?;
+    control.write_all(b"\x01\x06user-a\x06user-a").await?;
+    control.read_exact(&mut reply).await?;
+    assert_eq!(reply, [0x01, 0x00]);
+    control
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+    let mut head = [0u8; 10];
+    control.read_exact(&mut head).await?;
+    assert_eq!(head[1], 0x00);
+    let bind = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(head[4], head[5], head[6], head[7])),
+        u16::from_be_bytes([head[8], head[9]]),
+    );
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    // Domain target (resolves to the echo on loopback).
+    let packet = uot::encode_socks_udp_packet(
+        &ProxyTarget::Domain("localhost".into(), echo_addr.port()),
+        b"ping-udp",
+    )?;
+    udp.send_to(&packet, bind).await?;
+    let mut buffer = [0u8; 2048];
+    let (read, _) = timeout(Duration::from_secs(5), udp.recv_from(&mut buffer)).await??;
+    let (_source, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+    assert_eq!(payload, b"ping-udp");
+    let outbound_peer = timeout(Duration::from_secs(5), peer_rx.recv())
+        .await?
+        .expect("echo saw the outbound packet");
+
+    // Forged reply from an uncontacted source straight to the
+    // association's outbound port.
+    // Attacker socket must match the outbound peer's family
+    // (dual-stack outbound to ::1 reports a v6 peer; a v4
+    // attacker socket cannot even address it).
+    let attacker = match outbound_peer {
+        SocketAddr::V4(_) => UdpSocket::bind("127.0.0.1:0").await?,
+        SocketAddr::V6(_) => UdpSocket::bind("[::1]:0").await?,
+    };
+    attacker.send_to(b"forged!!", outbound_peer).await?;
+    // The client must receive nothing for it.
+    let forged = timeout(Duration::from_millis(500), udp.recv_from(&mut buffer)).await;
+    assert!(forged.is_err(), "forged reply must not be forwarded");
+
+    // And it must not be billed: only the real echo counts.
+    let snapshot = core.snapshot().await;
+    let a = snapshot
+        .iter()
+        .find(|s| s.user_id == "user-a")
+        .expect("snapshot");
+    assert_eq!(a.upload_bytes, 8);
+    assert_eq!(a.download_bytes, 8);
+    Ok(())
+}
+
+#[test]
+fn allow_no_auth_conflicts_fail_loud() {
+    // Both credential shapes at once: previously user_pairs
+    // silently won and password/users were ignored.
+    assert!(effective_pairs("pw", &[], &[("u".into(), "p".into())]).is_err());
+    assert!(effective_pairs("", &["x".into()], &[("u".into(), "p".into())]).is_err());
+    // allow_no_auth with credentials must refuse to start.
+    let core = ProxyCore::from_credentials("", &[]);
+    let pairs = vec![("u".to_string(), "p".to_string())];
+    assert!(validate_no_auth_conflict(true, &pairs, &core).is_err());
+    assert!(validate_no_auth_conflict(true, &[], &core).is_ok());
+    assert!(validate_no_auth_conflict(false, &pairs, &core).is_ok());
+}
+
+#[tokio::test]
+async fn no_auth_socks_http_cannot_reach_private_destinations() -> Result<()> {
+    // audit13 M-C: the disabled (no-auth) session used to
+    // carry no router, so private-destination blocking was
+    // bypassed entirely on the open-proxy shape.
+    let echo = spawn_echo().await?;
+
+    // SOCKS, no users, private destinations blocked.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let socks_addr = listener.local_addr()?;
+    let core = core_from_credentials("", &[], true)?;
+    let config = SocksServerConfig {
+        allow_private_destinations: false,
+        listen: socks_addr,
+        password: String::new(),
+        users: vec![],
+        user_pairs: vec![],
+        tcp: true,
+        udp: true,
+        allow_no_auth: true,
+    };
+    tokio::spawn(run_socks_server_listener_with_core(listener, config, core));
+    let mut stream = TcpStream::connect(socks_addr).await?;
+    stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).await?;
+    assert_eq!(reply, [0x05, 0x00]);
+    let mut request = vec![0x05, 0x01, 0x00, 0x01];
+    let IpAddr::V4(ip) = echo.ip() else {
+        bail!("v4")
+    };
+    request.extend_from_slice(&ip.octets());
+    request.extend_from_slice(&echo.port().to_be_bytes());
+    stream.write_all(&request).await?;
+    let mut head = [0u8; 10];
+    stream.read_exact(&mut head).await?;
+    assert_ne!(
+        head[1], 0x00,
+        "no-auth SOCKS CONNECT to loopback must be refused"
+    );
+
+    // HTTP, no users, private destinations blocked.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let http_addr = listener.local_addr()?;
+    let core = core_from_credentials("", &[], true)?;
+    let config = HttpServerConfig {
+        allow_private_destinations: false,
+        listen: http_addr,
+        password: String::new(),
+        users: vec![],
+        user_pairs: vec![],
+        allow_no_auth: true,
+        tls: false,
+        cert_path: std::path::PathBuf::new(),
+        key_path: std::path::PathBuf::new(),
+        certificates: vec![],
+        key: None,
+    };
+    tokio::spawn(run_http_server_listener_with_core(listener, config, core));
+    let mut stream = TcpStream::connect(http_addr).await?;
+    stream
+        .write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n").as_bytes())
+        .await?;
+    let mut response = [0u8; 64];
+    let read = timeout(Duration::from_secs(5), stream.read(&mut response)).await??;
+    let text = String::from_utf8_lossy(&response[..read]);
+    assert!(
+        !text.contains("200"),
+        "no-auth HTTP CONNECT to loopback must be refused, got: {text}"
+    );
     Ok(())
 }

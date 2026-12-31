@@ -14,6 +14,7 @@ async fn malformed_udp_packets_do_not_stop_the_server() -> Result<()> {
     });
     let addr = unused_udp_addr()?;
     let server = tokio::spawn(aerion::run_shadowsocks_server(ShadowsocksServerConfig {
+        allow_private_destinations: true,
         listen: addr,
         method: "aes-128-gcm".into(),
         password: "secret".into(),
@@ -81,6 +82,7 @@ async fn shadowsocks_server_with_core_records_tcp_traffic() -> Result<()> {
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_shadowsocks_server_with_core(
         ShadowsocksServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             method: "aes-128-gcm".to_string(),
             password: "test-password".to_string(),
@@ -208,6 +210,7 @@ async fn ss2022_multi_user_tcp_udp_and_uot_accounting() -> Result<()> {
             let core = ProxyCore::new(users.clone())?;
             let addr = unused_tcp_addr()?;
             let config = ShadowsocksServerConfig {
+                allow_private_destinations: true,
                 listen: addr,
                 method: method.into(),
                 password: server_key.clone(),
@@ -283,7 +286,7 @@ async fn ss2022_multi_user_tcp_udp_and_uot_accounting() -> Result<()> {
                     client.key(),
                     &mut buffer[..read],
                 )?;
-                anyhow::ensure!(&buffer[..read] == payload, "SS2022 UDP payload mismatch");
+                anyhow::ensure!(buffer[..read] == payload, "SS2022 UDP payload mismatch");
 
                 let mut uot = ProxyClientStream::connect(
                     context,
@@ -419,6 +422,7 @@ async fn ss_multi_user_case(
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_shadowsocks_server_with_core(
         ShadowsocksServerConfig {
+            allow_private_destinations: true,
             listen: server_addr,
             method: method.to_string(),
             password: server_password,
@@ -546,6 +550,7 @@ async fn ss2022_chacha_multi_user_tcp_udp_billing() -> Result<()> {
 #[tokio::test]
 async fn ss_none_multi_user_is_explicitly_rejected() -> Result<()> {
     let result = aerion::run_shadowsocks_server(ShadowsocksServerConfig {
+        allow_private_destinations: true,
         listen: unused_tcp_addr()?,
         method: "none".into(),
         password: String::new(),

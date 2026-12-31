@@ -56,6 +56,7 @@ async fn spawn_server(
     let addr = unused_tcp_addr()?;
     let task = tokio::spawn(run_vless_server_with_core(
         VlessServerConfig {
+            allow_private_destinations: true,
             listen: addr,
             user_id: ALICE.to_string(),
             users: vec![BOB.to_string()],

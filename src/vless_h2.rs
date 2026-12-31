@@ -1,5 +1,5 @@
 use crate::vless_transport::VlessTransportConfig;
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bytes::{Buf as _, Bytes};
 use std::future::poll_fn;
 use std::pin::Pin;
@@ -10,7 +10,7 @@ use tokio::io::{
 
 const PIPE_CAPACITY: usize = 64 * 1024;
 const COPY_BUFFER_LEN: usize = 16 * 1024;
-const MAX_GRPC_FRAME: usize = 16 * 1024 * 1024;
+const MAX_GRPC_FRAME: usize = 4 * 1024 * 1024;
 /// Bound on the decoded header list a peer may send us, server
 /// and client side alike (the `h2` default is 16 MiB). Legit
 /// VLESS/gRPC requests and responses carry a handful of small
@@ -21,12 +21,49 @@ const MAX_HEADER_LIST_SIZE: u32 = 1024 * 1024;
 fn h2_client_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder.max_header_list_size(MAX_HEADER_LIST_SIZE);
+    // 1 MiB stream / 4 MiB connection windows (h2 defaults are
+    // 64 KiB): WAN BDP otherwise caps single-stream throughput.
+    builder.initial_window_size(1024 * 1024);
+    builder.initial_connection_window_size(4 * 1024 * 1024);
     builder
 }
 
 pub struct H2TransportStream {
     reader: DuplexStream,
     writer: DuplexStream,
+    /// Client connection driver (audit13 M-E): previously a
+    /// bare spawn with a discarded handle, so dropping the
+    /// stream (drain abort) left the h2 driver answering
+    /// pings forever on the old configuration. Drop aborts
+    /// it. Body pumps register in the task tree but flush
+    /// via pipe closure instead of abort-on-drop.
+    tasks: Vec<tokio::task::AbortHandle>,
+    /// Body pumps: not abort-on-drop (buffered echo must
+    /// flush), but grace-aborted 10s after drop (audit14
+    /// L-10) so a silent/slow peer cannot pin pumps and h2
+    /// stream state forever after the handler ended.
+    pump_tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl Drop for H2TransportStream {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        if !self.pump_tasks.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let pumps = std::mem::take(&mut self.pump_tasks);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    for pump in pumps {
+                        pump.abort();
+                    }
+                });
+            }));
+        }
+    }
 }
 
 impl AsyncRead for H2TransportStream {
@@ -68,22 +105,37 @@ pub async fn client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut client, connection) = h2_client_builder()
-        .handshake(stream)
-        .await
-        .context("start VLESS HTTP/2 client connection")?;
-    tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            tracing::warn!("VLESS HTTP/2 client connection failed: {error:?}");
-        }
-    });
-
+    // audit16 L15: build the request before spawning the
+    // driver, and abort the driver if send_request fails --
+    // a deterministic bad host/header must not leak a driver
+    // + connection per dial attempt.
     let host = transport.request_host(default_host);
     let request = build_client_request("POST", &host, transport, false)?;
-    let (response, request_body) = client
-        .send_request(request, false)
-        .context("send VLESS HTTP/2 request")?;
-    Ok(stream_from_client_parts(response, request_body, false))
+    let (mut client, connection) = tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        h2_client_builder().handshake(stream),
+    )
+    .await
+    .context("start VLESS HTTP/2 client connection timed out")?
+    .context("start VLESS HTTP/2 client connection")?;
+    let driver = crate::client_tasks::spawn_client_task(async move {
+        if let Err(error) = connection.await {
+            crate::gated_warn!("VLESS HTTP/2 client connection failed: {error:?}");
+        }
+    });
+    let (response, request_body) = match client.send_request(request, false) {
+        Ok(parts) => parts,
+        Err(error) => {
+            driver.abort();
+            return Err(error).context("send VLESS HTTP/2 request");
+        }
+    };
+    Ok(stream_from_client_parts(
+        response,
+        request_body,
+        false,
+        driver.abort_handle(),
+    ))
 }
 
 pub async fn grpc_client<S>(
@@ -94,22 +146,37 @@ pub async fn grpc_client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut client, connection) = h2_client_builder()
-        .handshake(stream)
-        .await
-        .context("start VLESS gRPC client connection")?;
-    tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            tracing::warn!("VLESS gRPC client connection failed: {error:?}");
-        }
-    });
-
+    // audit16 L15: build the request before spawning the
+    // driver, and abort the driver if send_request fails --
+    // a deterministic bad host/header must not leak a driver
+    // + connection per dial attempt.
     let host = transport.request_host(default_host);
     let request = build_client_request("POST", &host, transport, true)?;
-    let (response, request_body) = client
-        .send_request(request, false)
-        .context("send VLESS gRPC request")?;
-    Ok(stream_from_client_parts(response, request_body, true))
+    let (mut client, connection) = tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        h2_client_builder().handshake(stream),
+    )
+    .await
+    .context("start VLESS gRPC client connection timed out")?
+    .context("start VLESS gRPC client connection")?;
+    let driver = crate::client_tasks::spawn_client_task(async move {
+        if let Err(error) = connection.await {
+            crate::gated_warn!("VLESS gRPC client connection failed: {error:?}");
+        }
+    });
+    let (response, request_body) = match client.send_request(request, false) {
+        Ok(parts) => parts,
+        Err(error) => {
+            driver.abort();
+            return Err(error).context("send VLESS gRPC request");
+        }
+    };
+    Ok(stream_from_client_parts(
+        response,
+        request_body,
+        true,
+        driver.abort_handle(),
+    ))
 }
 
 pub async fn serve<S, F, Fut>(
@@ -131,6 +198,8 @@ where
         h2::server::Builder::new()
             .max_concurrent_streams(128)
             .max_header_list_size(MAX_HEADER_LIST_SIZE)
+            .initial_window_size(1024 * 1024)
+            .initial_connection_window_size(4 * 1024 * 1024)
             .handshake(stream),
     )
     .await
@@ -150,9 +219,26 @@ where
                 };
                 if let Err(error) = valid {
                     tracing::debug!("reject proxy h2 request: {error:?}");
-                    respond.send_response(http::Response::builder().status(404).body(())?, true)?;
+                    // A single stream's respond failure (RST)
+                    // must not kill the whole connection.
+                    if let Ok(response) =
+                        http::Response::builder().status(404).body(())
+                    {
+                        let _ = respond.send_response(response, true);
+                    }
                     continue;
                 }
+                let Some(stream_permit) = crate::admission::try_acquire_stream() else {
+                    tracing::warn!(
+                        "global stream budget exhausted; refusing proxy h2 stream"
+                    );
+                    if let Ok(response) =
+                        http::Response::builder().status(503).body(())
+                    {
+                        let _ = respond.send_response(response, true);
+                    }
+                    continue;
+                };
                 let mut response = http::Response::builder().status(200);
                 if grpc {
                     response = response.header("content-type", "application/grpc")
@@ -160,8 +246,24 @@ where
                 } else {
                     response = response.header("cache-control", "no-store");
                 }
-                let sender = respond.send_response(response.body(())?, false)?;
-                tasks.spawn(handler(stream_from_h2_parts(body, sender, grpc)));
+                let sender = match response.body(()) {
+                    Ok(response) => match respond.send_response(response, false) {
+                        Ok(sender) => sender,
+                        Err(error) => {
+                            tracing::debug!("proxy h2 respond failed for one stream: {error:?}");
+                            continue;
+                        }
+                    },
+                    Err(error) => {
+                        tracing::debug!("proxy h2 response build failed: {error:?}");
+                        continue;
+                    }
+                };
+                let handler_future = handler(stream_from_h2_parts(body, sender, grpc));
+                tasks.spawn(async move {
+                    let _stream_permit = stream_permit;
+                    handler_future.await
+                });
             }
             result = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(result) = result {
@@ -206,10 +308,24 @@ fn build_client_request(
             .header(http::header::CONTENT_TYPE, "application/grpc")
             .header("te", "trailers");
     }
+    let mut seen: Vec<String> = Vec::new();
     for (key, value) in &transport.headers {
-        if !key.eq_ignore_ascii_case("host") {
-            builder = builder.header(key.as_str(), value.as_str());
+        if key.eq_ignore_ascii_case("host") {
+            continue;
         }
+        let lower = key.to_ascii_lowercase();
+        ensure!(
+            !seen.contains(&lower),
+            "VLESS HTTP/2 transport header {key} is duplicated"
+        );
+        seen.push(lower.clone());
+        if grpc {
+            ensure!(
+                !matches!(lower.as_str(), "content-type" | "te"),
+                "VLESS gRPC transport header {key} duplicates a built-in header"
+            );
+        }
+        builder = builder.header(key.as_str(), value.as_str());
     }
     builder.body(()).context("build VLESS HTTP/2 request")
 }
@@ -218,6 +334,10 @@ fn ensure_http2_request(
     parts: &http::request::Parts,
     transport: &VlessTransportConfig,
 ) -> Result<()> {
+    ensure!(
+        parts.method == http::Method::POST || parts.method == http::Method::PUT,
+        "VLESS HTTP/2 method must be POST or PUT"
+    );
     let path = parts.uri.path();
     ensure!(
         path == transport.path,
@@ -240,6 +360,15 @@ fn ensure_grpc_request(
         path == transport.path,
         "unexpected gRPC path {path}, expected {}",
         transport.path
+    );
+    ensure!(
+        parts
+            .headers
+            .get_all(http::header::CONTENT_TYPE)
+            .iter()
+            .count()
+            <= 1,
+        "gRPC request duplicates Content-Type"
     );
     let content_type = parts
         .headers
@@ -269,17 +398,18 @@ fn ensure_request_host(
     else {
         return Ok(());
     };
-    let host = parts
-        .uri
-        .authority()
-        .map(|authority| authority.as_str())
-        .or_else(|| {
-            parts
-                .headers
-                .get(http::header::HOST)
-                .and_then(|value| value.to_str().ok())
-        })
-        .unwrap_or_default();
+    let authority = parts.uri.authority().map(|authority| authority.as_str());
+    let host_header = parts
+        .headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok());
+    if let (Some(authority), Some(host_header)) = (authority, host_header) {
+        ensure!(
+            normalize_host(authority) == normalize_host(host_header),
+            "{name} :authority {authority} and Host {host_header} disagree"
+        );
+    }
+    let host = authority.or(host_header).unwrap_or_default();
     ensure!(
         normalize_host(host) == normalize_host(expected),
         "unexpected {name} host {host}, expected {expected}"
@@ -295,9 +425,9 @@ fn stream_from_h2_parts(
     let (body_sink, reader) = duplex(PIPE_CAPACITY);
     let (writer, body_source) = duplex(PIPE_CAPACITY);
 
-    tokio::spawn(async move {
+    let response_pump = crate::client_tasks::spawn_client_task(async move {
         let result = if grpc {
-            pump_grpc_body_to_pipe(H2BodyReader::new(body), body_sink).await
+            pump_grpc_body_to_pipe(&mut H2BodyReader::new(body), body_sink).await
         } else {
             pump_h2_body_to_pipe(H2BodyReader::new(body), body_sink).await
         };
@@ -305,7 +435,7 @@ fn stream_from_h2_parts(
             tracing::warn!("VLESS h2 response body pump failed: {error:?}");
         }
     });
-    tokio::spawn(async move {
+    let request_pump = crate::client_tasks::spawn_client_task(async move {
         let result = if grpc {
             pump_pipe_to_grpc_body(body_source, sender).await
         } else {
@@ -316,24 +446,36 @@ fn stream_from_h2_parts(
         }
     });
 
-    H2TransportStream { reader, writer }
+    // Pumps are registered in the client-task tree but NOT
+    // abort-on-drop: when the handler finishes, the request
+    // pump must still flush buffered echo bytes to the peer
+    // (aborting it here truncated responses, audit13 M-E
+    // regression). Drop grace-aborts them after 10s
+    // (audit14 L-10).
+    H2TransportStream {
+        reader,
+        writer,
+        tasks: Vec::new(),
+        pump_tasks: vec![response_pump.abort_handle(), request_pump.abort_handle()],
+    }
 }
 
 fn stream_from_client_parts(
     response: h2::client::ResponseFuture,
     sender: h2::SendStream<Bytes>,
     grpc: bool,
+    driver: tokio::task::AbortHandle,
 ) -> H2TransportStream {
     let (body_sink, reader) = duplex(PIPE_CAPACITY);
     let (writer, body_source) = duplex(PIPE_CAPACITY);
 
-    tokio::spawn(async move {
+    let response_pump = crate::client_tasks::spawn_client_task(async move {
         let result = pump_client_response(response, body_sink, grpc).await;
         if let Err(error) = result {
             tracing::warn!("VLESS h2 client response pump failed: {error:?}");
         }
     });
-    tokio::spawn(async move {
+    let request_pump = crate::client_tasks::spawn_client_task(async move {
         let result = if grpc {
             pump_pipe_to_grpc_body(body_source, sender).await
         } else {
@@ -344,7 +486,16 @@ fn stream_from_client_parts(
         }
     });
 
-    H2TransportStream { reader, writer }
+    // Only the connection driver is abort-on-drop (one
+    // connection per client stream in production); pumps
+    // flush-and-end via pipe closure, grace-aborted like
+    // the server side.
+    H2TransportStream {
+        reader,
+        writer,
+        tasks: vec![driver],
+        pump_tasks: vec![response_pump.abort_handle(), request_pump.abort_handle()],
+    }
 }
 
 async fn pump_client_response(
@@ -359,6 +510,15 @@ async fn pump_client_response(
         response.status()
     );
     if grpc {
+        ensure!(
+            response
+                .headers()
+                .get_all(http::header::CONTENT_TYPE)
+                .iter()
+                .count()
+                <= 1,
+            "VLESS gRPC response duplicates Content-Type"
+        );
         let content_type = response
             .headers()
             .get(http::header::CONTENT_TYPE)
@@ -371,7 +531,29 @@ async fn pump_client_response(
                     .starts_with("application/grpc+"),
             "VLESS gRPC response has invalid content-type {content_type}"
         );
-        return pump_grpc_body_to_pipe(H2BodyReader::new(response.into_body()), sink).await;
+        if let Some(status) = response
+            .headers()
+            .get("grpc-status")
+            .and_then(|value| value.to_str().ok())
+        {
+            ensure!(
+                status == "0",
+                "VLESS gRPC server returned grpc-status {status}"
+            );
+        }
+        let mut reader = H2BodyReader::new(response.into_body());
+        pump_grpc_body_to_pipe(&mut reader, sink).await?;
+        if let Ok(Some(trailers)) = reader.body.trailers().await
+            && let Some(status) = trailers
+                .get("grpc-status")
+                .and_then(|value| value.to_str().ok())
+        {
+            ensure!(
+                status == "0",
+                "VLESS gRPC server returned grpc-status {status}"
+            );
+        }
+        return Ok(());
     }
     pump_h2_body_to_pipe(H2BodyReader::new(response.into_body()), sink).await
 }
@@ -387,12 +569,12 @@ where
     Ok(())
 }
 
-async fn pump_grpc_body_to_pipe<R>(mut reader: R, mut sink: DuplexStream) -> Result<()>
+async fn pump_grpc_body_to_pipe<R>(reader: &mut R, mut sink: DuplexStream) -> Result<()>
 where
     R: AsyncRead + Unpin,
 {
     loop {
-        let Some(payload) = read_grpc_frame(&mut reader).await? else {
+        let Some(payload) = read_grpc_frame(reader).await? else {
             sink.shutdown().await.ok();
             return Ok(());
         };
@@ -465,7 +647,9 @@ async fn send_h2_data(
             .ok_or_else(|| anyhow!("VLESS h2 stream closed"))?
             .context("reserve VLESS h2 capacity")?;
         if capacity == 0 {
-            tokio::task::yield_now().await;
+            // poll_capacity normally pends until the window
+            // opens; a 0 return would busy-yield, so back off.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             continue;
         }
         let take = capacity.min(data.len() - offset);
@@ -505,11 +689,20 @@ where
     R: AsyncRead + Unpin,
 {
     let mut header = [0u8; 5];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error).context("read gRPC frame header"),
+    // Read the first byte separately: EOF there is a clean end,
+    // EOF inside the header is truncation, not end-of-stream.
+    if reader
+        .read(&mut header[..1])
+        .await
+        .context("read gRPC frame header")?
+        == 0
+    {
+        return Ok(None);
     }
+    reader
+        .read_exact(&mut header[1..])
+        .await
+        .context("read gRPC frame header (truncated)")?;
     ensure!(header[0] == 0, "compressed gRPC messages are not supported");
     let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     ensure!(
@@ -522,16 +715,48 @@ where
     let message = crate::io_util::read_exact_incremental(reader, length)
         .await
         .context("read gRPC frame payload")?;
+    // Protobuf Hunk { bytes data = 1 }: unknown fields are
+    // skipped by wire type (forward compatibility), field 1
+    // must appear exactly once.
     let mut cursor = 0usize;
-    let key = read_varint(&message, &mut cursor).context("read gRPC hunk field key")?;
-    ensure!(key == 0x0a, "unsupported gRPC hunk field key {key:#x}");
-    let data_len = read_varint(&message, &mut cursor).context("read gRPC hunk length")?;
-    let data_len = usize::try_from(data_len).context("gRPC hunk length does not fit usize")?;
-    ensure!(
-        cursor + data_len == message.len(),
-        "invalid gRPC hunk payload length"
-    );
-    Ok(Some(message[cursor..cursor + data_len].to_vec()))
+    let mut data: Option<Vec<u8>> = None;
+    while cursor < message.len() {
+        let key = read_varint(&message, &mut cursor).context("read gRPC hunk field key")?;
+        let field = key >> 3;
+        let wire = key & 0x07;
+        ensure!(field > 0, "gRPC hunk field number 0 is invalid");
+        match wire {
+            0 => {
+                read_varint(&message, &mut cursor).context("skip gRPC varint field")?;
+            }
+            1 => {
+                ensure!(cursor + 8 <= message.len(), "truncated gRPC 64-bit field");
+                cursor += 8;
+            }
+            2 => {
+                let len = read_varint(&message, &mut cursor).context("read gRPC field length")?;
+                let len = usize::try_from(len).context("gRPC field length does not fit usize")?;
+                ensure!(
+                    cursor
+                        .checked_add(len)
+                        .is_some_and(|end| end <= message.len()),
+                    "invalid gRPC field payload length"
+                );
+                if field == 1 {
+                    ensure!(data.is_none(), "gRPC hunk duplicates data field");
+                    data = Some(message[cursor..cursor + len].to_vec());
+                }
+                cursor += len;
+            }
+            5 => {
+                ensure!(cursor + 4 <= message.len(), "truncated gRPC 32-bit field");
+                cursor += 4;
+            }
+            other => bail!("unsupported gRPC hunk wire type {other}"),
+        }
+    }
+    let data = data.context("gRPC hunk is missing data field")?;
+    Ok(Some(data))
 }
 
 fn encode_grpc_frame(payload: &[u8]) -> Bytes {
@@ -554,6 +779,7 @@ fn read_varint(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
         ensure!(*cursor < bytes.len(), "truncated gRPC varint");
         let byte = bytes[*cursor];
         *cursor += 1;
+        ensure!(shift < 63 || byte & 0x7f <= 1, "gRPC varint overflows u64");
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Ok(value);
@@ -622,12 +848,30 @@ impl AsyncRead for H2BodyReader {
 }
 
 fn normalize_host(host: &str) -> String {
-    host.trim()
-        .trim_end_matches('.')
-        .split_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or_else(|| host.trim().trim_end_matches('.'))
-        .to_ascii_lowercase()
+    let host = host.trim().trim_end_matches('.');
+    // [v6]:port -> v6; host:port -> host; bare v6 (multiple
+    // colons, no brackets) is the host itself, not host:port —
+    // splitting at the first colon truncated it to one group.
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            // [v6], [v6]:port only; [v6]garbage must not
+            // normalize to the bare v6 and match an expected host.
+            Some((host, tail))
+                if tail.is_empty()
+                    || tail.strip_prefix(':').is_some_and(|port| {
+                        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                    }) =>
+            {
+                host
+            }
+            _ => return host.to_ascii_lowercase(),
+        }
+    } else if host.matches(':').count() == 1 {
+        host.split_once(':').map(|(host, _)| host).unwrap_or(host)
+    } else {
+        host
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 #[cfg(test)]

@@ -99,9 +99,11 @@ fn bittorrent_handshake_and_near_misses() {
 
 #[test]
 fn udp_bittorrent_variants_and_dns() {
-    // uTP: type=ST_DATA(0) version=1, no extensions, 20-byte header.
-    let mut utp = vec![0x01, 0];
-    utp.extend_from_slice(&[0u8; 18]);
+    // uTP: type=ST_DATA(0) version=1, no extensions, nonzero
+    // connection_id (0 would read as a WireGuard initiation),
+    // 20-byte header.
+    let mut utp = vec![0x01, 0, 0x12, 0x34];
+    utp.extend_from_slice(&[0u8; 16]);
     utp.extend_from_slice(b"payload");
     assert_eq!(sniff_udp(&utp).protocol, Some("bittorrent"));
 
@@ -135,4 +137,35 @@ fn ssh_banner() {
     let (outcome, result) = sniff_tcp(b"SSH-2.0-OpenSSH_9.6\r\n");
     assert_eq!(outcome, SniffOutcome::Identified);
     assert_eq!(result.protocol, Some("ssh"));
+}
+
+#[test]
+fn wireguard_initiation_is_not_utp() {
+    // WireGuard handshake initiation: type 1 + reserved, 148 bytes.
+    let mut packet = vec![0u8; 148];
+    packet[0] = 0x01;
+    packet[4..8].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    assert_eq!(sniff_udp(&packet).protocol, None);
+    // A real uTP data packet (nonzero connection id) still matches.
+    let mut utp = vec![0u8; 64];
+    utp[0] = 0x01; // ST_DATA, version 1
+    utp[2..4].copy_from_slice(&0x1234u16.to_be_bytes());
+    assert_eq!(sniff_udp(&utp).protocol, Some("bittorrent"));
+}
+
+#[test]
+fn tls_sni_survives_record_fragmentation() {
+    let hello = client_hello("frag.example.com");
+    // Split the handshake body across two TLS records.
+    let body = &hello[5..];
+    let split = body.len() / 2;
+    let mut fragmented = vec![0x16, 0x03, 0x01];
+    fragmented.extend_from_slice(&(split as u16).to_be_bytes());
+    fragmented.extend_from_slice(&body[..split]);
+    fragmented.extend_from_slice(&[0x16, 0x03, 0x03]);
+    fragmented.extend_from_slice(&((body.len() - split) as u16).to_be_bytes());
+    fragmented.extend_from_slice(&body[split..]);
+    let (outcome, result) = sniff_tcp(&fragmented);
+    assert_eq!(outcome, SniffOutcome::Identified);
+    assert_eq!(result.domain.as_deref(), Some("frag.example.com"));
 }

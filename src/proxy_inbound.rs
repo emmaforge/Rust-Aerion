@@ -11,17 +11,19 @@
 //! [`crate::server_routing`] (sniffing included for TCP, UDP gates
 //! for SOCKS UDP ASSOCIATE).
 
-use crate::core::{CoreSession, ProxyCore, relay_bidirectional_counted};
+use crate::core::{CoreSession, ProxyCore};
 use crate::listener;
 use crate::protocol::{ProxyTarget, constant_time_eq, target_name};
-use crate::relay::relay_bidirectional_half_closed_counted;
+use crate::relay::{relay_bidirectional_half_closed_counted, relay_tcp_counted};
 use crate::{socks, tls, uot};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -31,9 +33,13 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEAD_LEN: usize = 16 * 1024;
 const SOCKS_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SocksServerConfig {
     pub listen: SocketAddr,
+    /// Standalone servers block private/reserved destinations
+    /// (SSRF guard) unless this is set. Ignored when an embedder
+    /// installs its own router on the core (NodeRS path).
+    pub allow_private_destinations: bool,
     /// Primary credential (username == password). Empty only when
     /// `users` carries every credential or `allow_no_auth` is set.
     pub password: String,
@@ -50,10 +56,20 @@ pub struct SocksServerConfig {
     /// user set must fail closed, not become an open proxy.
     pub allow_no_auth: bool,
 }
+impl std::fmt::Debug for SocksServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SocksServerConfig").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpServerConfig {
     pub listen: SocketAddr,
+    /// Standalone servers block private/reserved destinations
+    /// (SSRF guard) unless this is set. Ignored when an embedder
+    /// installs its own router on the core (NodeRS path).
+    pub allow_private_destinations: bool,
     pub password: String,
     pub users: Vec<String>,
     /// See `SocksServerConfig::user_pairs`.
@@ -66,6 +82,12 @@ pub struct HttpServerConfig {
     pub certificates: Vec<String>,
     pub key: Option<String>,
 }
+impl std::fmt::Debug for HttpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("HttpServerConfig").finish_non_exhaustive()
+    }
+}
 
 /// Effective (username, password) pairs for a config. Billing
 /// credential is the password; duplicate passwords across pairs
@@ -77,6 +99,14 @@ fn effective_pairs(
 ) -> Result<Vec<(String, String)>> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     if !user_pairs.is_empty() {
+        // Fail loud instead of silently ignoring the other
+        // credential shape: an operator who set both expects
+        // both to work, and the ignored set would be a surprise
+        // auth failure (or, with allow_no_auth, an open proxy).
+        ensure!(
+            password.is_empty() && users.is_empty(),
+            "proxy inbound sets both user_pairs and password/users; configure only one credential shape"
+        );
         for (username, pair_password) in user_pairs {
             ensure!(
                 !username.is_empty() && !pair_password.is_empty(),
@@ -88,7 +118,7 @@ fn effective_pairs(
             );
             ensure!(
                 !pairs.iter().any(|(existing, _)| existing == username),
-                "proxy inbound duplicate username {username:?}"
+                "proxy inbound duplicate username"
             );
             pairs.push((username.clone(), pair_password.clone()));
         }
@@ -109,6 +139,7 @@ fn effective_pairs(
     Ok(pairs)
 }
 
+#[cfg(test)]
 fn core_from_credentials(
     password: &str,
     users: &[String],
@@ -148,12 +179,29 @@ async fn authenticate_pair(
     peer: SocketAddr,
 ) -> Result<CoreSession> {
     if allow_no_auth && core.known_credentials().is_empty() {
-        return Ok(CoreSession::disabled());
+        return Ok(CoreSession::disabled_with_core(core));
     }
-    let matched = pairs.iter().any(|(expected_user, expected_password)| {
-        constant_time_eq(username.as_bytes(), expected_user.as_bytes())
-            && constant_time_eq(password.as_bytes(), expected_password.as_bytes())
-    });
+    // Panel with_core shape: config pairs empty but the core
+    // carries credentials; derive (credential, credential).
+    let derived;
+    let pairs = if pairs.is_empty() && !core.known_credentials().is_empty() {
+        derived = core
+            .known_credentials()
+            .iter()
+            .map(|credential| (credential.clone(), credential.clone()))
+            .collect::<Vec<_>>();
+        &derived
+    } else {
+        pairs
+    };
+    // Constant-time over every pair, both compares always
+    // evaluated: no early exit revealing which pair matched.
+    let mut matched = false;
+    for (expected_user, expected_password) in pairs {
+        let user_ok = constant_time_eq(username.as_bytes(), expected_user.as_bytes());
+        let password_ok = constant_time_eq(password.as_bytes(), expected_password.as_bytes());
+        matched |= user_ok & password_ok;
+    }
     ensure!(matched, "proxy inbound username/password pair mismatch");
     core.authenticate_from(password, peer).await
 }
@@ -162,11 +210,31 @@ fn auth_required(core: &ProxyCore, allow_no_auth: bool) -> bool {
     !(allow_no_auth && core.known_credentials().is_empty())
 }
 
+/// allow_no_auth combined with configured credentials is a
+/// misconfiguration, not a mode: previously pairs were ignored
+/// and (with an empty core) the inbound silently became an
+/// open proxy. Refuse to start.
+fn validate_no_auth_conflict(
+    allow_no_auth: bool,
+    pairs: &[(String, String)],
+    core: &ProxyCore,
+) -> Result<()> {
+    ensure!(
+        !allow_no_auth || (pairs.is_empty() && core.known_credentials().is_empty()),
+        "proxy inbound allow_no_auth conflicts with configured credentials; remove allow_no_auth or the credentials"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------- SOCKS
 
 pub async fn run_socks_server(config: SocksServerConfig) -> Result<()> {
     let pairs = effective_pairs(&config.password, &config.users, &config.user_pairs)?;
     let core = core_from_pairs(&pairs, config.allow_no_auth)?;
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     run_socks_server_with_core(config, core).await
 }
 
@@ -182,11 +250,20 @@ pub async fn run_socks_server_listener_with_core(
     config: SocksServerConfig,
     core: ProxyCore,
 ) -> Result<()> {
-    effective_pairs(&config.password, &config.users, &config.user_pairs)?;
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
+    let pairs = Arc::new(effective_pairs(
+        &config.password,
+        &config.users,
+        &config.user_pairs,
+    )?);
     ensure!(
         config.tcp || config.udp,
         "SOCKS server must enable TCP CONNECT or UDP ASSOCIATE"
     );
+    validate_no_auth_conflict(config.allow_no_auth, &pairs, &core)?;
     if !auth_required(&core, config.allow_no_auth) {
         tracing::warn!(
             "SOCKS server on {} runs without authentication",
@@ -210,10 +287,12 @@ pub async fn run_socks_server_listener_with_core(
         };
         let config = config.clone();
         let core = core.clone();
+        let pairs = pairs.clone();
         tokio::spawn(async move {
             let _admission = admission;
-            if let Err(error) = handle_socks_server_client(stream, config, core, peer).await {
-                tracing::warn!("SOCKS server client {peer} failed: {error:?}");
+            if let Err(error) = handle_socks_server_client(stream, config, core, peer, pairs).await
+            {
+                crate::gated_warn!("SOCKS server client {peer} failed: {error:?}");
             }
         });
     }
@@ -224,10 +303,11 @@ async fn handle_socks_server_client(
     config: SocksServerConfig,
     core: ProxyCore,
     peer: SocketAddr,
+    pairs: Arc<Vec<(String, String)>>,
 ) -> Result<()> {
     let session = timeout(
         HANDSHAKE_TIMEOUT,
-        socks_server_handshake(&mut stream, &config, &core, peer),
+        socks_server_handshake(&mut stream, &config, &core, peer, &pairs),
     )
     .await
     .context("SOCKS server handshake timed out")??;
@@ -240,7 +320,7 @@ async fn handle_socks_server_client(
                 let _ = socks::write_reply(&mut stream, socks::REPLY_COMMAND_NOT_SUPPORTED).await;
                 bail!("SOCKS server CONNECT is disabled by config (network=udp)");
             }
-            let mut remote = match crate::server_routing::dial_tcp_routed(
+            let remote = match crate::server_routing::dial_tcp_routed(
                 &session,
                 &target,
                 &mut stream,
@@ -257,7 +337,23 @@ async fn handle_socks_server_client(
             };
             socks::write_reply(&mut stream, socks::REPLY_SUCCEEDED).await?;
             tracing::debug!("SOCKS server proxying {}", target_name(&target));
-            relay_bidirectional_counted(&mut stream, &mut remote, session, "SOCKS server").await
+            // Half-close draining relay: a client FIN must not
+            // truncate the response still in flight. Bare-TCP
+            // remotes take the splice relay, which now drains
+            // the sibling direction on EOF the same way;
+            // wrapped remotes use the generic half-close relay.
+            match crate::server_routing::into_tcp_stream(remote) {
+                Ok(remote) => relay_tcp_counted(stream, remote, session, "SOCKS server").await,
+                Err(mut remote) => {
+                    relay_bidirectional_half_closed_counted(
+                        &mut stream,
+                        &mut remote,
+                        session,
+                        "SOCKS server",
+                    )
+                    .await
+                }
+            }
         }
         SocksCommand::UdpAssociate => {
             if !config.udp {
@@ -279,6 +375,7 @@ async fn socks_server_handshake(
     config: &SocksServerConfig,
     core: &ProxyCore,
     peer: SocketAddr,
+    pairs: &[(String, String)],
 ) -> Result<CoreSession> {
     let mut header = [0u8; 2];
     stream
@@ -307,7 +404,7 @@ async fn socks_server_handshake(
             .write_all(&[0x05, 0x00])
             .await
             .context("write SOCKS method response")?;
-        return Ok(CoreSession::disabled());
+        return Ok(CoreSession::disabled_with_core(core));
     } else if methods.contains(&0x02) {
         // No-auth server, client insists on user/pass: accept and
         // ignore the presented pair (sing-box no-user behaviour).
@@ -334,10 +431,9 @@ async fn socks_server_handshake(
     let password = read_len_prefixed(stream, "SOCKS password").await?;
     let username = String::from_utf8(username).context("decode SOCKS username")?;
     let password = String::from_utf8(password).context("decode SOCKS password")?;
-    let pairs = effective_pairs(&config.password, &config.users, &config.user_pairs)?;
     match authenticate_pair(
         core,
-        &pairs,
+        pairs,
         config.allow_no_auth,
         &username,
         &password,
@@ -465,30 +561,35 @@ async fn handle_socks_udp_associate(
     socks::write_reply_with_bind(&mut control, socks::REPLY_SUCCEEDED, udp.local_addr()?).await?;
 
     let client_addr = Arc::new(tokio::sync::Mutex::new(None::<SocketAddr>));
+    // Downlink source filtering lives in RoutedUdpSocket: it
+    // records every destination actually sent to (for domain
+    // targets, the full resolution set; for proxy-routed
+    // targets, the forwarded target) and drops replies from
+    // anywhere else before they reach this loop, so they are
+    // neither forwarded nor billed. The old per-association
+    // allow-list here could not represent domain targets and
+    // degraded to "accept everything once any domain flow was
+    // seen, forever" — that bypass is gone.
+    // Monotonic: a wall-clock step must not kill (or immortalize)
+    // the association.
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
     let uplink = {
         let udp = udp.clone();
         let outbound = outbound.clone();
         let client_addr = client_addr.clone();
         let session = session.clone();
+        let last_activity = last_activity.clone();
         async move {
             let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
-                let (read, from) = timeout(SOCKS_UDP_IDLE_TIMEOUT, udp.recv_from(&mut buffer))
+                let (read, from) = udp
+                    .recv_from(&mut buffer)
                     .await
-                    .context("SOCKS UDP associate idle timeout")?
                     .context("receive SOCKS UDP packet")?;
                 // Only the authenticated control peer may use the
                 // association; the first datagram locks its address.
-                if from.ip() != peer.ip() {
+                if !crate::protocol::udp_peer_allowed(Some(peer.ip()), from.ip()) {
                     continue;
-                }
-                {
-                    let mut locked = client_addr.lock().await;
-                    match *locked {
-                        None => *locked = Some(from),
-                        Some(addr) if addr != from => continue,
-                        _ => {}
-                    }
                 }
                 let (target, payload) = match uot::parse_socks_udp_packet(&buffer[..read]) {
                     Ok(parsed) => parsed,
@@ -497,6 +598,15 @@ async fn handle_socks_udp_associate(
                         continue;
                     }
                 };
+                {
+                    let mut locked = client_addr.lock().await;
+                    match *locked {
+                        None => *locked = Some(from),
+                        Some(addr) if addr != from => continue,
+                        _ => {}
+                    }
+                }
+                *last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 if let Err(error) = outbound
                     .send_routed_counted(&session, &target, payload)
                     .await
@@ -511,11 +621,14 @@ async fn handle_socks_udp_associate(
         let outbound = outbound.clone();
         let client_addr = client_addr.clone();
         let session = session.clone();
+        let last_activity = last_activity.clone();
         async move {
             loop {
-                let (source, payload) = timeout(SOCKS_UDP_IDLE_TIMEOUT, outbound.recv())
+                // Already source-filtered by RoutedUdpSocket
+                // (see above); via_proxy is informational here.
+                let (source, payload, _via_proxy) = outbound
+                    .recv_tagged()
                     .await
-                    .context("SOCKS UDP associate idle timeout")?
                     .context("receive SOCKS UDP response")?;
                 let Some(client) = *client_addr.lock().await else {
                     continue;
@@ -526,6 +639,7 @@ async fn handle_socks_udp_associate(
                     }
                     domain => domain,
                 };
+                *last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 let packet = uot::encode_socks_udp_packet(&source, &payload)?;
                 session.record_download(payload.len()).await?;
                 if let Err(error) = udp.send_to(&packet, client).await {
@@ -545,11 +659,27 @@ async fn handle_socks_udp_associate(
             }
         }
     };
+    // Idle only when BOTH directions are quiet: per-direction
+    // receive timeouts killed associations with one-way traffic.
+    let idle_expired = async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if last_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed()
+                > SOCKS_UDP_IDLE_TIMEOUT
+            {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    };
     tokio::select! {
         _ = session.cancelled() => bail!("core session cancelled"),
         result = uplink => result,
         result = downlink => result,
         result = control_closed => result,
+        result = idle_expired => result,
     }
 }
 
@@ -558,6 +688,10 @@ async fn handle_socks_udp_associate(
 pub async fn run_http_server(config: HttpServerConfig) -> Result<()> {
     let pairs = effective_pairs(&config.password, &config.users, &config.user_pairs)?;
     let core = core_from_pairs(&pairs, config.allow_no_auth)?;
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     run_http_server_with_core(config, core).await
 }
 
@@ -573,6 +707,10 @@ pub async fn run_http_server_listener_with_core(
     config: HttpServerConfig,
     core: ProxyCore,
 ) -> Result<()> {
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     let acceptor = if config.tls {
         let (certs, key) = tls::server_identity(
             tls::present_path(&config.cert_path),
@@ -590,7 +728,12 @@ pub async fn run_http_server_listener_with_core(
     } else {
         None
     };
-    effective_pairs(&config.password, &config.users, &config.user_pairs)?;
+    let pairs = Arc::new(effective_pairs(
+        &config.password,
+        &config.users,
+        &config.user_pairs,
+    )?);
+    validate_no_auth_conflict(config.allow_no_auth, &pairs, &core)?;
     if !auth_required(&core, config.allow_no_auth) {
         tracing::warn!(
             "HTTP proxy server on {} runs without authentication",
@@ -616,18 +759,21 @@ pub async fn run_http_server_listener_with_core(
         let config = config.clone();
         let core = core.clone();
         let acceptor = acceptor.clone();
+        let pairs = pairs.clone();
         tokio::spawn(async move {
             let _admission = admission;
             let result = match acceptor {
                 Some(acceptor) => match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                    Ok(Ok(stream)) => handle_http_server_client(stream, config, core, peer).await,
+                    Ok(Ok(stream)) => {
+                        handle_http_server_client(stream, config, core, peer, pairs).await
+                    }
                     Ok(Err(error)) => Err(error).context("HTTP proxy TLS handshake"),
                     Err(_) => Err(anyhow::anyhow!("HTTP proxy TLS handshake timed out")),
                 },
-                None => handle_http_server_client(stream, config, core, peer).await,
+                None => handle_http_server_client(stream, config, core, peer, pairs).await,
             };
             if let Err(error) = result {
-                tracing::warn!("HTTP proxy client {peer} failed: {error:?}");
+                crate::gated_warn!("HTTP proxy client {peer} failed: {error:?}");
             }
         });
     }
@@ -655,6 +801,7 @@ async fn handle_http_server_client<S>(
     config: HttpServerConfig,
     core: ProxyCore,
     peer: SocketAddr,
+    pairs: Arc<Vec<(String, String)>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -668,7 +815,7 @@ where
         Err(_) => bail!("HTTP proxy request head timed out"),
     };
     // Authentication first: never dial for unauthenticated clients.
-    let session = match http_authenticate(&head, &config, &core, peer).await {
+    let session = match http_authenticate(&head, &config, &core, peer, &pairs).await {
         Ok(session) => session,
         Err(error) => {
             let _ = write_http_status(
@@ -715,15 +862,8 @@ where
         let (reader, writer) = tokio::io::split(stream);
         let reader = std::io::Cursor::new(head.pending).chain(reader);
         let (remote_reader, remote_writer) = tokio::io::split(&mut remote);
-        return crate::core::relay_split_counted(
-            reader,
-            writer,
-            remote_reader,
-            remote_writer,
-            session,
-            "HTTP proxy CONNECT",
-        )
-        .await;
+        return relay_split_half_closed(reader, writer, remote_reader, remote_writer, session)
+            .await;
     }
     // Plain HTTP forwarding: absolute-form target required.
     let (target, origin_form) = match parse_absolute_form(&head.target) {
@@ -754,11 +894,29 @@ where
     // single request/response exchange delimits the relay (no
     // cross-target keep-alive reuse through one dial).
     let mut forwarded = format!("{} {} {}\r\n", head.method, origin_form, head.version);
+    // Strip hop-by-hop headers, including any header named by
+    // the Connection header's token list. Transfer-Encoding is
+    // kept deliberately: the chunked body is relayed raw, and
+    // stripping it would corrupt framing; single-request +
+    // Connection: close bounds smuggling.
+    let connection_tokens: Vec<String> = head
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| {
+            value
+                .split(',')
+                .map(|token| token.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let mut has_host = false;
     for (name, value) in &head.headers {
-        if name.eq_ignore_ascii_case("proxy-authorization")
-            || name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("connection")
+        let lower = name.to_ascii_lowercase();
+        if lower == "connection"
+            || lower == "keep-alive"
+            || lower.starts_with("proxy-")
+            || connection_tokens.contains(&lower)
         {
             continue;
         }
@@ -811,9 +969,10 @@ async fn http_authenticate(
     config: &HttpServerConfig,
     core: &ProxyCore,
     peer: SocketAddr,
+    pairs: &[(String, String)],
 ) -> Result<CoreSession> {
     if !auth_required(core, config.allow_no_auth) {
-        return Ok(CoreSession::disabled());
+        return Ok(CoreSession::disabled_with_core(core));
     }
     let header = head
         .header("proxy-authorization")
@@ -831,8 +990,7 @@ async fn http_authenticate(
     let (username, password) = decoded
         .split_once(':')
         .context("HTTP proxy credentials must be username:password")?;
-    let pairs = effective_pairs(&config.password, &config.users, &config.user_pairs)?;
-    authenticate_pair(core, &pairs, config.allow_no_auth, username, password, peer).await
+    authenticate_pair(core, pairs, config.allow_no_auth, username, password, peer).await
 }
 
 async fn read_http_head<S>(stream: &mut S) -> Result<HttpRequestHead>
@@ -891,7 +1049,7 @@ where
         "invalid HTTP proxy target"
     );
     ensure!(
-        version.starts_with("HTTP/1.") && version.bytes().all(|b| b.is_ascii_graphic()),
+        matches!(version.as_str(), "HTTP/1.0" | "HTTP/1.1"),
         "unsupported HTTP proxy version {version}"
     );
     let mut headers = Vec::new();
@@ -903,16 +1061,51 @@ where
             .split_once(':')
             .with_context(|| format!("invalid HTTP proxy header line: {line}"))?;
         let name = name.trim();
+        // RFC 9110 token; graphic-but-separator names (a(b, a@b)
+        // are parsed differently by origins.
         ensure!(
-            !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && b != b':'),
+            !name.is_empty()
+                && name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(
+                            b,
+                            b'!' | b'#'
+                                | b'$'
+                                | b'%'
+                                | b'&'
+                                | b'\''
+                                | b'*'
+                                | b'+'
+                                | b'-'
+                                | b'.'
+                                | b'^'
+                                | b'_'
+                                | b'`'
+                                | b'|'
+                                | b'~'
+                        )
+                }),
             "invalid HTTP proxy header name"
         );
-        // A bare CR inside a line would survive into the forwarded
-        // head and inject extra headers at the origin.
+        // Control bytes (tab excepted) would survive into the
+        // forwarded head and inject/split headers at the origin.
         ensure!(
-            !value.contains('\r') && !value.contains('\0'),
+            value
+                .bytes()
+                .all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80),
             "invalid HTTP proxy header value"
         );
+        // Singleton headers: duplicates are smuggling shapes
+        // (which copy auth/routing honours is undefined).
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "host" | "proxy-authorization" | "content-length"
+        ) && headers
+            .iter()
+            .any(|(existing, _): &(String, String)| existing.eq_ignore_ascii_case(name))
+        {
+            bail!("duplicate HTTP proxy {name} header");
+        }
         headers.push((name.to_string(), value.trim().to_string()));
     }
     Ok(HttpRequestHead {
@@ -946,6 +1139,10 @@ fn parse_authority(authority: &str) -> Result<ProxyTarget> {
         (host, port)
     };
     ensure!(!host.trim().is_empty(), "CONNECT authority host is empty");
+    ensure!(
+        !authority.contains('@'),
+        "CONNECT authority must not contain userinfo"
+    );
     let port = port
         .parse::<u16>()
         .with_context(|| format!("parse CONNECT authority port: {authority}"))?;
@@ -953,7 +1150,9 @@ fn parse_authority(authority: &str) -> Result<ProxyTarget> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ProxyTarget::Ip(SocketAddr::new(ip, port)));
     }
-    Ok(ProxyTarget::Domain(host.to_string(), port))
+    let target = ProxyTarget::Domain(host.to_string(), port);
+    target.validate()?;
+    Ok(target)
 }
 
 /// Parse `http://host[:port][/path?query]` into dial target +
@@ -980,6 +1179,9 @@ fn parse_absolute_form(target: &str) -> Result<(ProxyTarget, String)> {
             Err(_) => ProxyTarget::Domain(authority.to_string(), 80),
         }
     };
+    target.validate()?;
+    // Fragments are client-side only; never forward one.
+    let path = path.split('#').next().unwrap_or("/");
     Ok((target, path.to_string()))
 }
 

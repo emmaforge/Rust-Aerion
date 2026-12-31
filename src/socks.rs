@@ -220,7 +220,8 @@ fn reply_code_from_message(raw: &str) -> u8 {
         || text.contains("temporary failure in name resolution")
         || text.contains("resolved to no addresses")
         || text.contains("resolve tcp peer")
-        || text.contains("lookup ")
+        || text.contains("lookup host")
+        || text.contains("failed to lookup")
     {
         return REPLY_HOST_UNREACHABLE;
     }
@@ -237,7 +238,7 @@ fn reply_code_from_message(raw: &str) -> u8 {
     REPLY_GENERAL_FAILURE
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SocksProxyClientConfig {
     pub listen: SocketAddr,
     pub server_host: String,
@@ -245,6 +246,13 @@ pub struct SocksProxyClientConfig {
     pub username: String,
     pub password: String,
     pub udp: bool,
+}
+impl std::fmt::Debug for SocksProxyClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("SocksProxyClientConfig")
+            .finish_non_exhaustive()
+    }
 }
 
 pub enum SocksRequest {
@@ -275,14 +283,22 @@ pub async fn run_socks_proxy_client_listener(
     config: SocksProxyClientConfig,
 ) -> Result<()> {
     tracing::info!("SOCKS proxy client listening on socks5://{}", config.listen);
+    if let Ok(addr) = listener.local_addr() {
+        crate::listener::warn_if_non_loopback_client_listener("SOCKS proxy", addr);
+    }
+    let admission = crate::listener::LocalClientAdmission::new();
     loop {
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept SOCKS client")?;
+        let Some(permit) = admission.try_admit() else {
+            continue;
+        };
         let config = config.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
+            let _permit = permit;
             if let Err(error) = handle_socks_proxy_client(stream, config).await {
-                tracing::warn!("SOCKS proxy client {peer} failed: {error:?}");
+                crate::gated_warn!("SOCKS proxy client {peer} failed: {error:?}");
             }
         });
     }
@@ -326,6 +342,17 @@ async fn handle_socks_proxy_client(
 }
 
 pub async fn read_request(stream: &mut TcpStream) -> Result<SocksRequest> {
+    // Every local client listener using this greeting gets the
+    // slowloris bound, not just the ones that remembered to wrap.
+    tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        read_request_inner(stream),
+    )
+    .await
+    .context("SOCKS greeting timed out")?
+}
+
+async fn read_request_inner(stream: &mut TcpStream) -> Result<SocksRequest> {
     let mut header = [0u8; 2];
     stream
         .read_exact(&mut header)
@@ -353,6 +380,17 @@ pub async fn read_request(stream: &mut TcpStream) -> Result<SocksRequest> {
         .context("read SOCKS request")?;
     ensure!(request[0] == 0x05, "invalid SOCKS version");
     ensure!(request[2] == 0x00, "invalid SOCKS reserved byte");
+    // Validate command/address type before reading the target.
+    ensure!(
+        matches!(request[1], 0x01 | 0x03),
+        "unsupported SOCKS command: {}",
+        request[1]
+    );
+    ensure!(
+        matches!(request[3], 0x01 | 0x03 | 0x04),
+        "unsupported SOCKS address type: {}",
+        request[3]
+    );
     let target = match request[3] {
         0x01 => {
             let mut ip = [0u8; 4];
@@ -392,7 +430,11 @@ pub async fn read_request(stream: &mut TcpStream) -> Result<SocksRequest> {
         other => bail!("unsupported SOCKS address type: {other}"),
     };
     match request[1] {
-        0x01 => Ok(SocksRequest::Connect(target)),
+        0x01 => {
+            target.validate()?;
+            ensure!(target_port(&target) != 0, "SOCKS target port must not be 0");
+            Ok(SocksRequest::Connect(target))
+        }
         0x03 => Ok(SocksRequest::UdpAssociate),
         other => bail!("unsupported SOCKS command: {other}"),
     }
@@ -408,6 +450,17 @@ pub async fn write_reply(stream: &mut TcpStream, code: u8) -> Result<()> {
 }
 
 pub async fn connect_tcp(upstream: SocketAddr, target: &ProxyTarget) -> Result<TcpStream> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connect_tcp_inner(upstream, target),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect_tcp timed out"))?
+}
+
+pub async fn connect_tcp_inner(upstream: SocketAddr, target: &ProxyTarget) -> Result<TcpStream> {
     if upstream.ip().is_loopback() {
         let mut stream = connect_loopback_pipelined(upstream, 0x01, target).await?;
         read_proxy_reply(&mut stream, upstream).await?;
@@ -423,6 +476,20 @@ async fn connect_proxy_tcp(
     config: &SocksProxyClientConfig,
     target: &ProxyTarget,
 ) -> Result<TcpStream> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connect_proxy_tcp_inner(config, target),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect_proxy_tcp timed out"))?
+}
+
+async fn connect_proxy_tcp_inner(
+    config: &SocksProxyClientConfig,
+    target: &ProxyTarget,
+) -> Result<TcpStream> {
     let mut stream = connect_proxy_server(config).await?;
     let upstream = stream
         .peer_addr()
@@ -433,6 +500,17 @@ async fn connect_proxy_tcp(
 }
 
 pub async fn udp_associate(upstream: SocketAddr) -> Result<SocksUdpAssociation> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        udp_associate_inner(upstream),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("udp_associate timed out"))?
+}
+
+pub async fn udp_associate_inner(upstream: SocketAddr) -> Result<SocksUdpAssociation> {
     let bind_request = if upstream.is_ipv4() {
         ProxyTarget::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
     } else {
@@ -460,6 +538,19 @@ pub async fn udp_associate(upstream: SocketAddr) -> Result<SocksUdpAssociation> 
 async fn connect_proxy_udp_associate(
     config: &SocksProxyClientConfig,
 ) -> Result<SocksUdpAssociation> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connect_proxy_udp_associate_inner(config),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect_proxy_udp_associate timed out"))?
+}
+
+async fn connect_proxy_udp_associate_inner(
+    config: &SocksProxyClientConfig,
+) -> Result<SocksUdpAssociation> {
     let mut control = connect_proxy_server(config).await?;
     let upstream = control
         .peer_addr()
@@ -482,6 +573,17 @@ async fn connect_proxy_udp_associate(
 }
 
 async fn connect_proxy_server(config: &SocksProxyClientConfig) -> Result<TcpStream> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connect_proxy_server_inner(config),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect_proxy_server timed out"))?
+}
+
+async fn connect_proxy_server_inner(config: &SocksProxyClientConfig) -> Result<TcpStream> {
     let mut stream = socket_protect::connect_tcp_host_port(&config.server_host, config.server_port)
         .await
         .with_context(|| {
@@ -574,10 +676,7 @@ async fn handle_socks_proxy_udp_associate(
     let _upstream_control = association.control;
     let upstream_udp = association.udp;
     let upstream_bind = association.bind;
-    let bind_ip = match control.local_addr()?.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        ip => ip,
-    };
+    let bind_ip = crate::protocol::associate_bind_ip(control.local_addr()?.ip());
     let client_udp = Arc::new({
         let u = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
             .await
@@ -594,28 +693,69 @@ async fn handle_socks_proxy_udp_associate(
     );
 
     let mut peer = None;
+    let mut last_activity = tokio::time::Instant::now();
+    let control_ip = control.peer_addr().ok().map(|addr| addr.ip());
     let mut local_packet = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
     let mut upstream_packet = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 512);
     let mut control_probe = [0u8; 1];
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(last_activity + std::time::Duration::from_secs(300)) => {
+                return Ok(());
+            }
             received = client_udp.recv_from(&mut local_packet) => {
-                let (read, client_peer) = received.context("receive SOCKS proxy UDP packet")?;
-                let (target, payload) = uot::parse_socks_udp_packet(&local_packet[..read])?;
+                let (read, client_peer) = match received {
+                    Ok(received) => received,
+                    Err(_) => continue,
+                };
+                // Lock to the first sender from the control
+                // connection's IP; others cannot steal the
+                // association or its downlink.
+                match peer {
+                    None => {
+                        if !crate::protocol::udp_peer_allowed(control_ip, client_peer.ip()) {
+                            continue;
+                        }
+                    }
+                    Some(existing) if existing != client_peer => continue,
+                    _ => {}
+                }
+                let Ok((target, payload)) =
+                    uot::parse_socks_udp_packet(&local_packet[..read])
+                else {
+                    continue;
+                };
                 peer = Some(client_peer);
-                let packet = uot::encode_socks_udp_packet(&target, payload)?;
-                upstream_udp.send_to(&packet, upstream_bind)
-                    .await
-                    .with_context(|| format!("send SOCKS proxy UDP {}", target_name(&target)))?;
+                last_activity = tokio::time::Instant::now();
+                let Ok(packet) = uot::encode_socks_udp_packet(&target, payload) else {
+                    continue;
+                };
+                let _ = upstream_udp.send_to(&packet, upstream_bind).await;
             }
             received = upstream_udp.recv_from(&mut upstream_packet) => {
-                let (read, _) = received.context("receive SOCKS proxy UDP response")?;
-                let (source, payload) = uot::parse_socks_udp_packet(&upstream_packet[..read])?;
-                let response = uot::encode_socks_udp_packet(&source, payload)?;
-                let peer = peer.context("SOCKS proxy UDP client peer is not known yet")?;
-                client_udp.send_to(&response, peer)
-                    .await
-                    .with_context(|| format!("send SOCKS proxy UDP response to {peer}"))?;
+                let (read, from) = match received {
+                    Ok(received) => received,
+                    Err(_) => continue,
+                };
+                // Downlink only from the upstream bind address.
+                if crate::protocol::canonicalize_socket_addr(from)
+                    != crate::protocol::canonicalize_socket_addr(upstream_bind)
+                {
+                    continue;
+                }
+                let Ok((source, payload)) =
+                    uot::parse_socks_udp_packet(&upstream_packet[..read])
+                else {
+                    continue;
+                };
+                let Ok(response) = uot::encode_socks_udp_packet(&source, payload) else {
+                    continue;
+                };
+                let Some(peer) = peer else {
+                    continue;
+                };
+                last_activity = tokio::time::Instant::now();
+                let _ = client_udp.send_to(&response, peer).await;
             }
             read = control.read(&mut control_probe) => {
                 if read.context("read SOCKS proxy UDP control connection")? == 0 {
@@ -680,7 +820,13 @@ fn encode_proxy_request_into(
     command: u8,
     target: &ProxyTarget,
 ) -> Result<()> {
-    target.validate()?;
+    // UDP-associate (0x03) carries a placeholder bind target
+    // (0.0.0.0:0); CONNECT targets must have a real port.
+    if command == 0x03 {
+        target.validate_host()?;
+    } else {
+        target.validate()?;
+    }
     request.extend_from_slice(&[0x05, command, 0x00]);
     match target {
         ProxyTarget::Ip(addr) => match addr.ip() {

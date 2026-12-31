@@ -5,6 +5,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod admission;
 pub mod client;
 pub mod client_hello;
+pub mod client_tasks;
 pub mod config;
 pub mod config_compat;
 pub mod core;
@@ -63,7 +64,10 @@ pub mod vmess;
 mod vmess_body;
 pub mod wireguard;
 
-pub use client::{ClientConfig, run_client, run_client_listener};
+pub use client::{
+    AnyTlsMultiplexOptions, ClientConfig, run_client, run_client_listener,
+    run_client_listener_until, run_client_until, run_client_with_core_until,
+};
 pub use client_hello::{BuiltClientHello, ClientHelloParams, build_client_hello};
 pub use config_compat::mihomo::{
     MihomoClientConfig, MihomoConfig, MihomoProxy, load_mihomo_route_assets,
@@ -147,8 +151,10 @@ pub use shadowsocks::{
 };
 pub use sing_mux::MultiplexServerOptions;
 pub use socket_protect::{
-    OutboundInterface, clear_outbound_interface, detect_default_outbound_interface,
-    disable_windows_udp_connreset, is_fake_ip, resolve_host_non_fakeip, set_outbound_interface,
+    OutboundInterface, clear_outbound_interface, clear_protected_dns_servers,
+    detect_default_outbound_interface, disable_windows_udp_connreset, is_fake_ip,
+    resolve_host_non_fakeip, set_outbound_interface, set_protected_dns_servers,
+    set_public_dns_fallback_allowed,
 };
 pub use socks::{SocksProxyClientConfig, run_socks_proxy_client, run_socks_proxy_client_listener};
 pub use sudoku::{

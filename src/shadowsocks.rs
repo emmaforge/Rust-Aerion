@@ -22,7 +22,7 @@ use shadowsocks::relay::tcprelay::ProxyServerStream;
 use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use shadowsocks::relay::udprelay::proxy_socket::{ProxySocketError, UdpSocketType};
 use shadowsocks::relay::udprelay::{MAXIMUM_UDP_PAYLOAD_SIZE, ProxySocket};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -35,10 +35,14 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::timeout;
 
 const SHADOWSOCKS_UDP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on reading the UOT v2 request header: an authenticated
+/// client that stalls here must not pin the stream forever.
+const SHADOWSOCKS_UOT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const SHADOWSOCKS_UOT_REQUEST_MAX_PENDING: usize = 4096;
 
-type SsUdpNatTable = Arc<Mutex<HashMap<(String, SocketAddr, u64), Arc<SsUdpNat>>>>;
+type SsUdpNatTable = Arc<Mutex<HashMap<(SocketAddr, u64), Arc<SsUdpNat>>>>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ShadowsocksClientConfig {
     pub listen: SocketAddr,
     pub server_host: String,
@@ -51,15 +55,42 @@ pub struct ShadowsocksClientConfig {
     pub mux_pool: Option<Arc<crate::sing_mux::MuxClientPool>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ShadowsocksServerConfig {
     pub listen: SocketAddr,
+    /// Standalone servers block private/reserved destinations
+    /// (SSRF guard) unless this is set. Ignored when an embedder
+    /// installs its own router on the core (NodeRS path).
+    pub allow_private_destinations: bool,
     pub method: String,
     pub password: String,
     pub users: Vec<String>,
     pub tcp: bool,
     pub udp: bool,
     pub udp_over_tcp: bool,
+}
+
+impl std::fmt::Debug for ShadowsocksClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowsocksClientConfig")
+            .field("listen", &self.listen)
+            .field("server_host", &self.server_host)
+            .field("server_port", &self.server_port)
+            .field("method", &self.method)
+            .field("password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ShadowsocksServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowsocksServerConfig")
+            .field("listen", &self.listen)
+            .field("method", &self.method)
+            .field("password", &"<redacted>")
+            .field("users", &self.users.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -100,6 +131,16 @@ struct ShadowsocksServerRuntime {
 }
 
 struct SsUdpNat {
+    /// Session opened once at NAT creation and reused per
+    /// packet: opening a CoreSession per packet cost ~6 locks
+    /// plus atomics + registry insert/remove and inflated the
+    /// online count. Revocation/credential rotation cancels
+    /// the cached session, and the receive loop re-authenticates
+    /// when it observes cancellation; quota/limiter gates run
+    /// in record_* on every packet as before. The packet has
+    /// already been decrypted (key proof / EIH identity) before
+    /// the lookup, so reuse does not weaken authentication.
+    session: CoreSession,
     socket: Arc<crate::server_routing::RoutedUdpSocket>,
     server_session_id: u64,
     packet_id: AtomicU64,
@@ -128,12 +169,35 @@ struct SsUdpNat {
     uplink: crate::io_util::RestartableQueue<SsUdpUplink>,
     queued_bytes: Arc<AtomicUsize>,
     drops: crate::io_util::DropCounter,
+    /// Monotonic millis of last uplink or downlink activity. The idle
+    /// reaper must consider both directions (mirroring multi):
+    /// an uplink-only flow must not lose its NAT mapping every
+    /// 60s just because the peer never replies.
+    last_seen_ms: AtomicU64,
+}
+
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+impl SsUdpNat {
+    fn touch(&self) {
+        self.last_seen_ms.store(monotonic_ms(), Ordering::Relaxed);
+    }
+
+    fn idle_expired(&self) -> bool {
+        monotonic_ms().saturating_sub(self.last_seen_ms.load(Ordering::Relaxed))
+            >= SHADOWSOCKS_UDP_SESSION_TIMEOUT.as_millis() as u64
+    }
 }
 
 struct SsUdpUplink {
     target: ShadowsocksAddress,
     payload: Vec<u8>,
-    session: CoreSession,
     /// Dual (per-session + runtime-global) byte reservation;
     /// released on worker dequeue, or on drop if the packet
     /// never gets sent (try_send failure, dead worker's queue).
@@ -175,15 +239,23 @@ pub async fn run_shadowsocks_client_listener_with_core(
         "Shadowsocks client listening on socks5://{}",
         listener.local_addr()?
     );
+    if let Ok(addr) = listener.local_addr() {
+        crate::listener::warn_if_non_loopback_client_listener("Shadowsocks", addr);
+    }
+    let admission = crate::listener::LocalClientAdmission::new();
     loop {
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept SOCKS client")?;
+        let Some(permit) = admission.try_admit() else {
+            continue;
+        };
         let runtime = runtime.clone();
         let core = core.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
+            let _permit = permit;
             if let Err(error) = handle_shadowsocks_socks(stream, runtime, core, peer).await {
-                tracing::warn!("Shadowsocks SOCKS client {peer} failed: {error:?}");
+                crate::gated_warn!("Shadowsocks SOCKS client {peer} failed: {error:?}");
             }
         });
     }
@@ -398,6 +470,10 @@ pub async fn run_shadowsocks_server(config: ShadowsocksServerConfig) -> Result<(
             .collect::<Result<Vec<_>>>()?;
         ProxyCore::new(users)?
     };
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     run_shadowsocks_server_with_core(config, core).await
 }
 
@@ -405,6 +481,10 @@ pub async fn run_shadowsocks_server_with_core(
     config: ShadowsocksServerConfig,
     core: ProxyCore,
 ) -> Result<()> {
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     let runtime = ShadowsocksServerRuntime::from_config(config, core)?;
     ensure!(
         runtime.tcp || runtime.udp,
@@ -427,7 +507,28 @@ pub async fn run_shadowsocks_server_with_core(
     }
     loop {
         let (stream, peer) = tokio::select! {
-            accepted = listener.accept() => accepted.context("accept Shadowsocks client")?,
+            // ProxyListener::accept cannot go through accept_tcp
+            // (it yields the crate's decrypted stream), so apply
+            // the same transient-error backoff inline: a single
+            // aborted handshake (ECONNABORTED) or a momentary FD
+            // exhaustion (EMFILE) must not kill the listener
+            // until respawn. Non-transient errors still return.
+            accepted = async {
+                let mut backoff = std::time::Duration::from_millis(5);
+                loop {
+                    match listener.accept().await {
+                        Ok(accepted) => break Ok(accepted),
+                        Err(error) if crate::listener::is_transient_accept_error(&error) => {
+                            tracing::debug!(
+                                "transient Shadowsocks accept error, retrying: {error}"
+                            );
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(std::time::Duration::from_secs(1));
+                        }
+                        Err(error) => break Err(error),
+                    }
+                }
+            } => accepted.context("accept Shadowsocks client")?,
             result = udp_task.join_next(), if !udp_task.is_empty() => {
                 return result.context("Shadowsocks UDP task missing")?.context("Shadowsocks UDP task panicked")?;
             }
@@ -436,10 +537,10 @@ pub async fn run_shadowsocks_server_with_core(
             continue;
         };
         let runtime = runtime.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             let _admission = admission;
             if let Err(error) = handle_shadowsocks_tcp_client(stream, runtime, peer).await {
-                tracing::warn!("Shadowsocks TCP client {peer} failed: {error:?}");
+                crate::gated_warn!("Shadowsocks TCP client {peer} failed: {error:?}");
             }
         });
     }
@@ -480,10 +581,10 @@ async fn run_shadowsocks_multi_server(runtime: ShadowsocksServerRuntime) -> Resu
             continue;
         };
         let runtime = runtime.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             let _admission = admission;
             if let Err(error) = handle_multi_tcp_client(stream, runtime, peer).await {
-                tracing::warn!("Shadowsocks multi-user TCP client {peer} failed: {error:?}");
+                crate::gated_warn!("Shadowsocks multi-user TCP client {peer} failed: {error:?}");
             }
         });
     }
@@ -646,13 +747,6 @@ async fn run_shadowsocks_udp_server(runtime: ShadowsocksServerRuntime) -> Result
             }
         };
         let proxy = proxy.clone();
-        let session = match shadowsocks_udp_core_session(&runtime, peer, control.as_ref()).await {
-            Ok(session) => session,
-            Err(error) => {
-                tracing::debug!(?error, %peer, "discard unauthorized Shadowsocks UDP packet");
-                continue;
-            }
-        };
         let payload = buffer[..read].to_vec();
         // NAT lookup/creation inline: it is a table hit or one
         // socket bind per session, never a network wait, and
@@ -662,22 +756,60 @@ async fn run_shadowsocks_udp_server(runtime: ShadowsocksServerRuntime) -> Result
             .as_ref()
             .map(|control| control.client_session_id)
             .unwrap_or(0);
-        let entry = match get_or_create_ss_udp_nat(
-            runtime.udp_nat.clone(),
-            proxy.clone(),
-            peer,
-            client_session_id,
-            control,
-            session.clone(),
-        )
-        .await
-        {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::debug!("Shadowsocks UDP packet from {peer} failed: {error:?}");
-                continue;
+        // Fast path: live NAT entry with a non-cancelled cached
+        // session for the same identity skips per-packet session
+        // open. Identity: EIH user name when present, otherwise
+        // the runtime's single credential (implicit).
+        let identity = control
+            .as_ref()
+            .and_then(|control| control.user.as_ref())
+            .map(|user| user.name().to_string());
+        let cached = {
+            let table = runtime.udp_nat.lock().await;
+            table
+                .get(&(peer, client_session_id))
+                .filter(|entry| {
+                    !entry.session.is_cancelled()
+                        && identity
+                            .as_deref()
+                            .is_none_or(|name| name == entry.session.user_id())
+                })
+                .cloned()
+        };
+        let entry = match cached {
+            Some(entry) => entry,
+            None => {
+                let session =
+                    match shadowsocks_udp_core_session(&runtime, peer, control.as_ref()).await {
+                        Ok(session) => session,
+                        Err(error) => {
+                            tracing::debug!(
+                                ?error,
+                                %peer,
+                                "discard unauthorized Shadowsocks UDP packet"
+                            );
+                            continue;
+                        }
+                    };
+                match get_or_create_ss_udp_nat(
+                    runtime.udp_nat.clone(),
+                    proxy.clone(),
+                    peer,
+                    client_session_id,
+                    control,
+                    session,
+                )
+                .await
+                {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        tracing::debug!("Shadowsocks UDP packet from {peer} failed: {error:?}");
+                        continue;
+                    }
+                }
             }
         };
+        entry.touch();
         let payload_len = payload.len();
         // Dual reserve (session + runtime-global) with rollback;
         // on try_send failure the packet in the error is dropped
@@ -699,7 +831,6 @@ async fn run_shadowsocks_udp_server(runtime: ShadowsocksServerRuntime) -> Result
                 .try_send(SsUdpUplink {
                     target,
                     payload,
-                    session,
                     reservation,
                 })
                 .is_ok()
@@ -717,15 +848,16 @@ async fn run_shadowsocks_udp_server(runtime: ShadowsocksServerRuntime) -> Result
 /// path's `ensure_nat_capacity`. The per-user count scans the
 /// table, but only on session creation (table <=1024), never
 /// per packet.
-fn ensure_ss_nat_capacity<V>(
-    table: &HashMap<(String, SocketAddr, u64), V>,
+fn ensure_ss_nat_capacity<'a>(
+    table_len: usize,
+    user_ids: impl Iterator<Item = &'a str>,
     user_id: &str,
 ) -> Result<()> {
     ensure!(
-        table.len() < MAX_SS_UDP_NAT,
+        table_len < MAX_SS_UDP_NAT,
         "Shadowsocks UDP NAT table exceeds {MAX_SS_UDP_NAT} sessions"
     );
-    let user_sessions = table.keys().filter(|(user, _, _)| user == user_id).count();
+    let user_sessions = user_ids.filter(|id| *id == user_id).count();
     ensure!(
         user_sessions < MAX_SS_UDP_NAT_PER_USER,
         "Shadowsocks UDP NAT per-user limit exceeds {MAX_SS_UDP_NAT_PER_USER} sessions"
@@ -741,13 +873,22 @@ async fn get_or_create_ss_udp_nat(
     control: Option<UdpSocketControlData>,
     session: CoreSession,
 ) -> Result<Arc<SsUdpNat>> {
-    let key = (session.user_id().to_string(), peer, client_session_id);
+    let key = (peer, client_session_id);
     {
-        let table = nat.lock().await;
-        if let Some(entry) = table.get(&key) {
+        let mut table = nat.lock().await;
+        // Cancelled entries must not occupy capacity until their
+        // downlink task notices; prune before counting.
+        table.retain(|_, entry| !entry.session.is_cancelled());
+        if let Some(entry) = table.get(&key)
+            && entry.session.user_id() == session.user_id()
+        {
             return Ok(entry.clone());
         }
-        ensure_ss_nat_capacity(&table, &key.0)?;
+        ensure_ss_nat_capacity(
+            table.len(),
+            table.values().map(|e| e.session.user_id()),
+            session.user_id(),
+        )?;
     }
     let outbound = Arc::new(
         crate::server_routing::RoutedUdpSocket::bind_dual_stack()
@@ -764,16 +905,17 @@ async fn get_or_create_ss_udp_nat(
     // If it panics, the next packet restarts it in place (see
     // RestartableQueue), preserving socket/downlink/session id.
     let uplink_socket = outbound.clone();
+    let uplink_session = session.clone();
     let uplink = crate::io_util::RestartableQueue::new(
         SS_UDP_UPLINK_QUEUE,
         move |mut uplink_rx: mpsc::Receiver<SsUdpUplink>| {
             let uplink_socket = uplink_socket.clone();
-            tokio::spawn(async move {
+            let session = uplink_session.clone();
+            crate::client_tasks::spawn_client_task(async move {
                 while let Some(packet) = uplink_rx.recv().await {
                     let SsUdpUplink {
                         target,
                         payload,
-                        session,
                         reservation,
                     } = packet;
                     reservation.release();
@@ -788,34 +930,51 @@ async fn get_or_create_ss_udp_nat(
         },
     );
     let entry = Arc::new(SsUdpNat {
+        session: session.clone(),
         socket: outbound,
         server_session_id: u64::from_be_bytes(server_session_id_buf),
         packet_id: AtomicU64::new(0),
         uplink,
         queued_bytes: Arc::new(AtomicUsize::new(0)),
         drops: crate::io_util::DropCounter::new(),
+        last_seen_ms: AtomicU64::new(monotonic_ms()),
     });
     {
         let mut table = nat.lock().await;
-        if let Some(existing) = table.get(&key) {
+        table.retain(|_, entry| !entry.session.is_cancelled());
+        if let Some(existing) = table.get(&key)
+            && existing.session.user_id() == session.user_id()
+        {
             return Ok(existing.clone());
         }
         // Re-check under the insert lock: concurrent creators
         // all passed the pre-bind check while the table was
         // below the cap, so without this the cap is advisory.
         // Dropping `entry` closes its uplink channel and the
-        // worker exits.
-        ensure_ss_nat_capacity(&table, &key.0)?;
-        table.insert(key.clone(), entry.clone());
+        // worker exits. A cancelled/mismatched predecessor is
+        // replaced (its downlink task removes only if it is
+        // still the table entry — see below).
+        ensure_ss_nat_capacity(
+            table.len(),
+            table.values().map(|e| e.session.user_id()),
+            session.user_id(),
+        )?;
+        table.insert(key, entry.clone());
     }
     let recv_entry = entry.clone();
-    tokio::spawn(async move {
+    crate::client_tasks::spawn_client_task(async move {
         if let Err(error) =
-            relay_shadowsocks_udp_responses(proxy, peer, control, session, recv_entry).await
+            relay_shadowsocks_udp_responses(proxy, peer, control, session, recv_entry.clone()).await
         {
             tracing::debug!("Shadowsocks UDP NAT {peer} closed: {error:?}");
         }
-        nat.lock().await.remove(&key);
+        let mut table = nat.lock().await;
+        if table
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &recv_entry))
+        {
+            table.remove(&key);
+        }
     });
     Ok(entry)
 }
@@ -832,7 +991,18 @@ async fn relay_shadowsocks_udp_responses(
             _ = session.cancelled() => break,
             received = timeout(SHADOWSOCKS_UDP_SESSION_TIMEOUT, entry.socket.recv()) => received,
         };
-        let Ok(received) = received else { break };
+        let received = match received {
+            Ok(received) => received,
+            Err(_) => {
+                // Downlink timed out, but recent uplink activity
+                // keeps the NAT mapping alive.
+                if entry.idle_expired() {
+                    break;
+                }
+                continue;
+            }
+        };
+        entry.touch();
         let (source, payload) = received.context("receive Shadowsocks UDP response")?;
         let read = payload.len();
         let buffer = payload;
@@ -848,10 +1018,10 @@ async fn relay_shadowsocks_udp_responses(
         } else {
             proxy.send_to(peer, &source, &buffer[..read]).await
         };
-        if sent.is_err() {
+        if let Err(error) = sent {
             session.unrecord_download(read);
+            tracing::debug!(?error, %peer, "send Shadowsocks UDP response failed; dropping packet");
         }
-        sent.with_context(|| format!("send Shadowsocks UDP response to {peer}"))?;
     }
     Ok(())
 }
@@ -951,9 +1121,9 @@ async fn handle_shadowsocks_socks(
                 return crate::sing_mux::serve_socks_udp_associate(local, pool, session).await;
             }
             if runtime.udp_over_tcp {
-                return handle_shadowsocks_uot_associate(local, runtime).await;
+                return handle_shadowsocks_uot_associate(local, runtime, session, peer.ip()).await;
             }
-            handle_shadowsocks_udp_associate(local, runtime).await
+            handle_shadowsocks_udp_associate(local, runtime, session, peer.ip()).await
         }
     }
 }
@@ -961,11 +1131,10 @@ async fn handle_shadowsocks_socks(
 async fn handle_shadowsocks_udp_associate(
     mut control: TcpStream,
     runtime: ShadowsocksRuntime,
+    session: CoreSession,
+    control_ip: IpAddr,
 ) -> Result<()> {
-    let bind_ip = match control.local_addr()?.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        ip => ip,
-    };
+    let bind_ip = crate::protocol::associate_bind_ip(control.local_addr()?.ip());
     let udp = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
         .await
         .with_context(|| format!("bind Shadowsocks SOCKS UDP associate socket on {bind_ip}:0"))?;
@@ -973,6 +1142,12 @@ async fn handle_shadowsocks_udp_associate(
 
     let proxy = connect_shadowsocks_udp_server(&runtime).await?;
     let mut peers = HashMap::<ShadowsocksAddress, SocketAddr>::new();
+    // Insertion order for FIFO eviction (HashMap iteration
+    // order evicted arbitrary, possibly hot, peers). Same
+    // target from two local peers: last sender wins the reply
+    // route — inherent to target-keyed NAT.
+    let mut peer_order = VecDeque::<ShadowsocksAddress>::new();
+    let mut last_activity = tokio::time::Instant::now();
     let udp_buffer_len = MAXIMUM_UDP_PAYLOAD_SIZE + ShadowsocksAddress::max_serialized_len() + 3;
     let mut local_buffer = vec![0u8; udp_buffer_len];
     let mut remote_buffer = vec![0u8; udp_buffer_len];
@@ -982,29 +1157,68 @@ async fn handle_shadowsocks_udp_associate(
         tokio::select! {
             read = udp.recv_from(&mut local_buffer) => {
                 let (read, peer) = read.context("receive SOCKS UDP packet")?;
-                let (target, payload) = uot::parse_socks_udp_packet(&local_buffer[..read])?;
+                if !crate::protocol::udp_peer_allowed(Some(control_ip), peer.ip()) {
+                    continue;
+                }
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&local_buffer[..read])
+                else {
+                    continue;
+                };
                 let target = shadowsocks_address(&target);
-                proxy.send(&target, payload).await.context("send Shadowsocks UDP packet")?;
-                peers.insert(canonicalize_ss_address(target), peer);
+                session.record_upload(payload.len()).await?;
+                if let Err(error) = proxy.send(&target, payload).await {
+                    session.unrecord_upload(payload.len());
+                    tracing::debug!(?error, "send Shadowsocks UDP packet failed; dropping");
+                    continue;
+                }
+                last_activity = tokio::time::Instant::now();
+                let key = canonicalize_ss_address(target);
+                if peers.contains_key(&key) {
+                    // Hot peer: refresh FIFO position so eviction
+                    // takes genuinely idle targets first.
+                    if let Some(position) = peer_order.iter().position(|existing| existing == &key)
+                    {
+                        peer_order.remove(position);
+                    }
+                    peer_order.push_back(key.clone());
+                } else {
+                    while peers.len() >= 1024 {
+                        let Some(oldest) = peer_order.pop_front() else { break };
+                        peers.remove(&oldest);
+                    }
+                    peer_order.push_back(key.clone());
+                }
+                peers.insert(key, peer);
             }
             read = proxy.recv(&mut remote_buffer) => {
                 let (read, target, _) = read.context("receive Shadowsocks UDP packet")?;
                 let target = canonicalize_ss_address(target);
-                let peer = peers
-                    .get(&target)
-                    .with_context(|| format!("SOCKS UDP peer for {target} is not known"))?;
-                let packet = uot::encode_socks_udp_packet(
+                let Some(peer) = peers.get(&target).copied() else {
+                    continue;
+                };
+                last_activity = tokio::time::Instant::now();
+                session.record_download(read).await?;
+                let packet = match uot::encode_socks_udp_packet(
                     &proxy_target(&target),
                     &remote_buffer[..read],
-                )?;
-                udp.send_to(&packet, peer)
-                    .await
-                    .with_context(|| format!("send SOCKS UDP response to {peer}"))?;
+                ) {
+                    Ok(packet) => packet,
+                    Err(_) => {
+                        session.unrecord_download(read);
+                        continue;
+                    }
+                };
+                if udp.send_to(&packet, peer).await.is_err() {
+                    session.unrecord_download(read);
+                }
             }
             read = control.read(&mut control_buffer) => {
                 if read.context("read SOCKS UDP control connection")? == 0 {
                     return Ok(());
                 }
+            }
+            _ = tokio::time::sleep_until(last_activity + Duration::from_secs(300)) => {
+                return Ok(());
             }
         }
     }
@@ -1013,11 +1227,10 @@ async fn handle_shadowsocks_udp_associate(
 async fn handle_shadowsocks_uot_associate(
     mut control: TcpStream,
     runtime: ShadowsocksRuntime,
+    session: CoreSession,
+    control_ip: IpAddr,
 ) -> Result<()> {
-    let bind_ip = match control.local_addr()?.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        ip => ip,
-    };
+    let bind_ip = crate::protocol::associate_bind_ip(control.local_addr()?.ip());
     let udp = Arc::new(
         UdpSocket::bind(SocketAddr::new(bind_ip, 0))
             .await
@@ -1053,6 +1266,7 @@ async fn handle_shadowsocks_uot_associate(
     let udp_to_stream = {
         let udp = udp.clone();
         let peer = peer.clone();
+        let session = session.clone();
         async move {
             let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
             loop {
@@ -1060,31 +1274,65 @@ async fn handle_shadowsocks_uot_associate(
                     .recv_from(&mut buffer)
                     .await
                     .context("receive Shadowsocks UOT SOCKS UDP packet")?;
-                *peer.lock().await = Some(next_peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
-                let packet = uot::encode_associate_packet(&target, payload)?;
-                remote_writer
-                    .write_all(&packet)
-                    .await
-                    .context("write Shadowsocks UOT packet")?;
+                if !crate::protocol::udp_peer_allowed(Some(control_ip), next_peer.ip()) {
+                    continue;
+                }
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&buffer[..read]) else {
+                    continue;
+                };
+                {
+                    let mut locked = peer.lock().await;
+                    match *locked {
+                        None => *locked = Some(next_peer),
+                        Some(existing) if existing != next_peer => continue,
+                        _ => {}
+                    }
+                }
+                session.record_upload(payload.len()).await?;
+                let packet = match uot::encode_associate_packet(&target, payload) {
+                    Ok(packet) => packet,
+                    Err(error) => {
+                        session.unrecord_upload(payload.len());
+                        return Err(error);
+                    }
+                };
+                crate::relay::write_frame_counted(
+                    &mut remote_writer,
+                    &packet,
+                    payload.len(),
+                    &session,
+                    true,
+                )
+                .await
+                .context("write Shadowsocks UOT packet")?;
             }
         }
     };
     let stream_to_udp = {
         let udp = udp.clone();
+        let session = session.clone();
         async move {
             let request = uot::legacy_associate_request();
-            let mut pending = Vec::new();
+            let mut pending = bytes::BytesMut::new();
             let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
             loop {
                 while let Some((source, payload, _)) =
                     uot::take_stream_packet(&request, &mut pending)?
                 {
-                    let peer = (*peer.lock().await).context("SOCKS UDP peer is not known yet")?;
-                    let response = uot::encode_socks_udp_packet(&source, &payload)?;
-                    udp.send_to(&response, peer)
-                        .await
-                        .with_context(|| format!("send Shadowsocks UOT response to {peer}"))?;
+                    let Some(peer) = *peer.lock().await else {
+                        continue;
+                    };
+                    session.record_download(payload.len()).await?;
+                    let response = match uot::encode_socks_udp_packet(&source, &payload) {
+                        Ok(response) => response,
+                        Err(_) => {
+                            session.unrecord_download(payload.len());
+                            continue;
+                        }
+                    };
+                    if udp.send_to(&response, peer).await.is_err() {
+                        session.unrecord_download(payload.len());
+                    }
                 }
                 let read = remote_reader
                     .read(&mut buffer)
@@ -1094,6 +1342,10 @@ async fn handle_shadowsocks_uot_associate(
                     return Ok::<(), anyhow::Error>(());
                 }
                 pending.extend_from_slice(&buffer[..read]);
+                ensure!(
+                    pending.len() <= uot::MAX_STREAM_PENDING,
+                    "Shadowsocks UOT pending buffer exceeds limit"
+                );
             }
         }
     };
@@ -1126,22 +1378,30 @@ async fn relay_shadowsocks_uot_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut pending = Vec::new();
+    let mut pending = bytes::BytesMut::new();
     let request = if uot::is_legacy_magic_target(&target) {
         uot::legacy_associate_request()
     } else {
         let mut buffer = [0u8; 1024];
-        loop {
-            let read = inbound
-                .read(&mut buffer)
-                .await
-                .context("read Shadowsocks UOT request")?;
-            ensure!(read > 0, "Shadowsocks UOT stream closed before request");
-            pending.extend_from_slice(&buffer[..read]);
-            if let Some(request) = uot::take_v2_request(&mut pending)? {
-                break request;
+        tokio::time::timeout(SHADOWSOCKS_UOT_REQUEST_TIMEOUT, async {
+            loop {
+                let read = inbound
+                    .read(&mut buffer)
+                    .await
+                    .context("read Shadowsocks UOT request")?;
+                ensure!(read > 0, "Shadowsocks UOT stream closed before request");
+                pending.extend_from_slice(&buffer[..read]);
+                ensure!(
+                    pending.len() <= SHADOWSOCKS_UOT_REQUEST_MAX_PENDING,
+                    "Shadowsocks UOT request exceeds pending limit"
+                );
+                if let Some(request) = uot::take_v2_request(&mut pending)? {
+                    break Ok::<_, anyhow::Error>(request);
+                }
             }
-        }
+        })
+        .await
+        .context("Shadowsocks UOT request timed out")??
     };
     let udp = Arc::new(
         crate::server_routing::RoutedUdpSocket::bind_dual_stack()
@@ -1156,7 +1416,6 @@ where
 
     let uplink = {
         let udp = udp.clone();
-        let request = request;
         let uplink_session = session.clone();
         async move {
             let mut buffer = crate::relay::RelayBuffer::acquire_sized(32 * 1024);
@@ -1169,9 +1428,12 @@ where
                     } else {
                         &destination
                     };
-                    udp.send_routed_counted(&uplink_session, target, &payload)
+                    if let Err(error) = udp
+                        .send_routed_counted(&uplink_session, target, &payload)
                         .await
-                        .context("send Shadowsocks UOT payload")?;
+                    {
+                        tracing::debug!(?error, "send Shadowsocks UOT payload failed; dropping");
+                    }
                 }
                 let read = reader
                     .read(&mut buffer)
@@ -1181,6 +1443,10 @@ where
                     return Ok::<(), anyhow::Error>(());
                 }
                 pending.extend_from_slice(&buffer[..read]);
+                ensure!(
+                    pending.len() <= uot::MAX_STREAM_PENDING,
+                    "Shadowsocks UOT pending buffer exceeds limit"
+                );
             }
         }
     };
@@ -1190,7 +1456,7 @@ where
             // not bill an undelivered packet.
             let (payload_len, packet) = if downlink_is_connect {
                 let (_source, payload) = udp
-                    .recv_from_expected(&downlink_destination)
+                    .recv_from_expected(&downlink_destination, &session)
                     .await
                     .context("receive connected Shadowsocks UOT payload")?;
                 (payload.len(), uot::encode_connect_packet(&payload)?)
@@ -1205,11 +1471,9 @@ where
                 )
             };
             session.record_download(payload_len).await?;
-            let written = writer.write_all(&packet).await;
-            if written.is_err() {
-                session.unrecord_download(payload_len);
-            }
-            written.context("write Shadowsocks UOT response packet")?;
+            crate::relay::write_frame_counted(&mut writer, &packet, payload_len, &session, false)
+                .await
+                .context("write Shadowsocks UOT response packet")?;
         }
     };
 
@@ -1223,21 +1487,23 @@ where
 async fn connect_shadowsocks_udp_server(
     runtime: &ShadowsocksRuntime,
 ) -> Result<ProxySocket<ShadowsocksUdpSocket>> {
-    let server_addr = tokio::net::lookup_host((runtime.server_host.as_str(), runtime.server_port))
-        .await
-        .with_context(|| {
-            format!(
-                "resolve Shadowsocks UDP server {}:{}",
-                runtime.server_host, runtime.server_port
-            )
-        })?
-        .next()
-        .with_context(|| {
-            format!(
-                "Shadowsocks UDP server resolved to no addresses: {}:{}",
-                runtime.server_host, runtime.server_port
-            )
-        })?;
+    let server_addr =
+        crate::io_util::lookup_host_timeout(runtime.server_host.as_str(), runtime.server_port)
+            .await
+            .with_context(|| {
+                format!(
+                    "resolve Shadowsocks UDP server {}:{}",
+                    runtime.server_host, runtime.server_port
+                )
+            })?
+            .into_iter()
+            .next()
+            .with_context(|| {
+                format!(
+                    "Shadowsocks UDP server resolved to no addresses: {}:{}",
+                    runtime.server_host, runtime.server_port
+                )
+            })?;
     let bind_addr = if server_addr.is_ipv6() {
         SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
     } else {
@@ -1255,21 +1521,6 @@ async fn connect_shadowsocks_udp_server(
         &runtime.server,
         ShadowsocksUdpSocket::from(udp),
     ))
-}
-
-async fn resolve_shadowsocks_address(target: &ShadowsocksAddress) -> Result<SocketAddr> {
-    match target {
-        ShadowsocksAddress::SocketAddress(addr) => Ok(*addr),
-        ShadowsocksAddress::DomainNameAddress(host, port) => {
-            tokio::net::lookup_host((host.as_str(), *port))
-                .await
-                .with_context(|| format!("resolve Shadowsocks UDP target {host}:{port}"))?
-                .next()
-                .with_context(|| {
-                    format!("Shadowsocks UDP target resolved to no addresses: {host}:{port}")
-                })
-        }
-    }
 }
 
 fn shadowsocks_address(target: &ProxyTarget) -> ShadowsocksAddress {
@@ -1307,19 +1558,23 @@ mod tests {
 
     #[test]
     fn ss_nat_capacity_enforces_global_and_per_user_caps() {
-        let peer: SocketAddr = "127.0.0.1:53".parse().unwrap();
-        let mut table: HashMap<(String, SocketAddr, u64), ()> = HashMap::new();
-        for id in 0..MAX_SS_UDP_NAT_PER_USER as u64 {
-            table.insert(("alice".to_string(), peer, id), ());
-        }
+        let mut users: Vec<String> = (0..MAX_SS_UDP_NAT_PER_USER)
+            .map(|_| "alice".to_string())
+            .collect();
         // Alice is at her per-user cap; bob is unaffected.
-        assert!(ensure_ss_nat_capacity(&table, "alice").is_err());
-        assert!(ensure_ss_nat_capacity(&table, "bob").is_ok());
+        assert!(
+            ensure_ss_nat_capacity(users.len(), users.iter().map(String::as_str), "alice").is_err()
+        );
+        assert!(
+            ensure_ss_nat_capacity(users.len(), users.iter().map(String::as_str), "bob").is_ok()
+        );
         // Fill the table to the global cap: everyone is refused.
-        for id in 0..(MAX_SS_UDP_NAT - MAX_SS_UDP_NAT_PER_USER) as u64 {
-            table.insert((format!("user{id}"), peer, id), ());
+        for id in 0..(MAX_SS_UDP_NAT - MAX_SS_UDP_NAT_PER_USER) {
+            users.push(format!("user{id}"));
         }
-        assert_eq!(table.len(), MAX_SS_UDP_NAT);
-        assert!(ensure_ss_nat_capacity(&table, "bob").is_err());
+        assert_eq!(users.len(), MAX_SS_UDP_NAT);
+        assert!(
+            ensure_ss_nat_capacity(users.len(), users.iter().map(String::as_str), "bob").is_err()
+        );
     }
 }

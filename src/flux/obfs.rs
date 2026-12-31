@@ -1,4 +1,3 @@
-use crate::replay_cache::{ReplayCache, ReplayError};
 use crate::vless_transport::BoxedTransportStream;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::BytesMut;
@@ -12,14 +11,15 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, IoSliceMut};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, ready};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -49,8 +49,19 @@ struct FastPadRng(u64);
 impl FastPadRng {
     fn from_os_seed() -> Self {
         let mut seed = [0u8; 8];
-        let _ = getrandom::fill(&mut seed);
-        let s = u64::from_le_bytes(seed);
+        // Padding shape only, but a failed getrandom must not
+        // collapse every process to the same constant sequence:
+        // fall back to time/pid entropy.
+        let s = match getrandom::fill(&mut seed) {
+            Ok(()) => u64::from_le_bytes(seed),
+            Err(_) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                splitmix64(now ^ (std::process::id() as u64).rotate_left(32))
+            }
+        };
         Self(if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s })
     }
 
@@ -92,6 +103,11 @@ impl fmt::Debug for FluxObfsUdpSocket {
 
 impl FluxObfsUdpSocket {
     pub fn new(socket: std::net::UdpSocket, server_public_key: &[u8; 32]) -> Result<Self> {
+        // NOTE (audit9 L-16): this key derives from the server
+        // *public* key, so anyone who knows it can decrypt or
+        // forge this layer. It is traffic-shape obfuscation
+        // only, never an authentication/confidentiality
+        // boundary; the inner QUIC TLS provides both.
         let hkdf = Hkdf::<Sha256>::new(Some(b"flux-obfs-udp-v2"), server_public_key);
         let mut udp_key = [0u8; 32];
         hkdf.expand(b"xchacha20poly1305", &mut udp_key)
@@ -202,13 +218,12 @@ impl AsyncUdpSocket for FluxObfsUdpSocket {
                 let mut src_off = 0usize;
                 let mut dst_off = 0usize;
                 let mut segs = 0usize;
-                let mut valid = true;
+                let valid = true;
                 {
                     let slot_buf = &mut bufs[idx][..m.len];
                     while src_off < m.len {
                         let seg_len = (m.len - src_off).min(seg_stride);
                         if seg_len <= OBFS_UDP_OVERHEAD {
-                            valid = false;
                             break;
                         }
                         let mut nonce_bytes = [0u8; OBFS_UDP_NONCE_LEN];
@@ -227,7 +242,9 @@ impl AsyncUdpSocket for FluxObfsUdpSocket {
                             )
                             .is_err()
                         {
-                            valid = false;
+                            // Keep segments already decrypted;
+                            // only the bad segment (and the rest
+                            // of this GRO batch) is dropped.
                             break;
                         }
                         if dst_off != src_off + OBFS_UDP_NONCE_LEN {
@@ -238,7 +255,8 @@ impl AsyncUdpSocket for FluxObfsUdpSocket {
                         segs += 1;
                     }
                 }
-                if !valid || dst_off == 0 {
+                let _ = valid;
+                if dst_off == 0 {
                     continue;
                 }
                 if write_idx < idx {
@@ -411,6 +429,12 @@ impl ObfsStream {
                     })?;
                 let payload_len = usize::from(u16::from_be_bytes([hdr_plain[0], hdr_plain[1]]));
                 let pad_len = usize::from(hdr_plain[2]);
+                if hdr_plain[3] != 0 || pad_len > 64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid Flux obfs record header",
+                    ));
+                }
                 if payload_len > OBFS_MAX_CHUNK {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -536,12 +560,24 @@ impl AsyncWrite for ObfsStream {
             return Poll::Ready(Ok(0));
         }
         let this = &mut *self;
+        if this.write_eof_queued {
+            // Writing after shutdown would queue plaintext
+            // behind the EOF record, where the peer has stopped
+            // reading: report it instead of silently losing it
+            // (audit9 L-15).
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Flux obfs write after shutdown",
+            )));
+        }
         ready!(this.flush_pending_write_buf(cx))?;
         let chunk = buf.len().min(OBFS_MAX_CHUNK);
         this.encode_record(&buf[..chunk])?;
-        if let Poll::Ready(Err(err)) = this.flush_pending_write_buf(cx) {
-            return Poll::Ready(Err(err));
-        }
+        // The record is queued; reporting Err now would make the
+        // caller retry the same plaintext and duplicate it on
+        // the wire. Flush errors surface on the next
+        // poll_write/poll_flush via flush_pending_write_buf.
+        let _ = this.flush_pending_write_buf(cx);
         Poll::Ready(Ok(chunk))
     }
 
@@ -634,6 +670,20 @@ fn derive_stream_keys(
 }
 
 pub async fn client_obfs_handshake(
+    stream: BoxedTransportStream,
+    server_public_key: [u8; 32],
+) -> Result<(BoxedTransportStream, [u8; 32])> {
+    // Whole-hello deadline: write, server hello read and pad
+    // read are each stallable by a blackhole peer.
+    tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        client_obfs_handshake_inner(stream, server_public_key),
+    )
+    .await
+    .context("Flux obfs client handshake timed out")?
+}
+
+async fn client_obfs_handshake_inner(
     mut stream: BoxedTransportStream,
     server_public_key: [u8; 32],
 ) -> Result<(BoxedTransportStream, [u8; 32])> {
@@ -748,10 +798,158 @@ pub async fn client_obfs_handshake(
     ))
 }
 
+/// Replay cache for obfs client ephemeral keys.
+///
+/// The hello is authenticated only by knowledge of the server
+/// public key (public), so anyone can mint valid hellos and fill
+/// a plain global cache, after which every legitimate handshake
+/// was rejected for the TTL. Partition by source IP: one source
+/// can only exhaust its own quota. When the global table is full
+/// of fresh entries, evict the oldest batch instead of rejecting
+/// everyone: a replayed obfs hello alone cannot authenticate
+/// (the attacker lacks the client ephemeral secret, and the
+/// inner SessionHello has its own replay cache and proof), so
+/// eviction risk is far below the denial-of-service it prevents.
+pub(crate) struct ObfsReplayCache {
+    ttl: Duration,
+    global_cap: usize,
+    per_ip_cap: usize,
+    inner: Mutex<ObfsReplayInner>,
+}
+
+#[derive(Default)]
+struct ObfsReplayInner {
+    entries: HashMap<[u8; 32], (IpAddr, Instant)>,
+    per_ip: HashMap<IpAddr, usize>,
+    /// Last expired-entry prune; bounds the O(n) retain/recount
+    /// to once a second even under a flood at the quota cap.
+    last_prune: Option<Instant>,
+}
+
+/// Decrement a per-owner count, dropping the map entry at zero
+/// so distinct owners cannot accumulate without bound.
+fn decrement_owner<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, owner: &K) {
+    if let Some(count) = counts.get_mut(owner) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(owner);
+        }
+    }
+}
+
+pub(crate) enum ObfsReplayError {
+    Replayed,
+    SourceQuota,
+}
+
+impl ObfsReplayCache {
+    pub(crate) fn new(ttl: Duration, global_cap: usize, per_ip_cap: usize) -> Self {
+        Self {
+            ttl,
+            global_cap,
+            per_ip_cap,
+            inner: Mutex::new(ObfsReplayInner::default()),
+        }
+    }
+
+    pub(crate) fn check_and_store(
+        &self,
+        source: IpAddr,
+        key: [u8; 32],
+    ) -> Result<(), ObfsReplayError> {
+        // Per-source quota key: IPv6 sources rotate freely
+        // inside their /64, so quota by /64 prefix.
+        let source = match source {
+            IpAddr::V6(v6) => {
+                let mut octets = v6.octets();
+                octets[8..].fill(0);
+                IpAddr::V6(std::net::Ipv6Addr::from(octets))
+            }
+            v4 => v4,
+        };
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, stored_at)) = inner.entries.get(&key)
+            && now.saturating_duration_since(*stored_at) < self.ttl
+        {
+            return Err(ObfsReplayError::Replayed);
+        }
+        // Prune expired entries (and recount per-IP from what
+        // remains) not only when the global table is full but
+        // also when this source is at its quota: otherwise a
+        // long-lived NAT address whose entries all expired long
+        // ago stays quota-blocked until the global table fills.
+        let at_quota = inner
+            .per_ip
+            .get(&source)
+            .is_some_and(|count| *count >= self.per_ip_cap);
+        let prune_due = inner
+            .last_prune
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+        if (inner.entries.len() >= self.global_cap || at_quota) && prune_due {
+            inner.last_prune = Some(now);
+            let ttl = self.ttl;
+            inner
+                .entries
+                .retain(|_, (_, at)| now.saturating_duration_since(*at) < ttl);
+            inner.per_ip.clear();
+            let ips: Vec<_> = inner.entries.values().map(|(ip, _)| *ip).collect();
+            for ip in ips {
+                *inner.per_ip.entry(ip).or_default() += 1;
+            }
+        }
+        if inner.entries.len() >= self.global_cap {
+            // Evict the oldest eighth rather than rejecting all
+            // new handshakes (see type doc).
+            let evict = (self.global_cap / 8).max(1);
+            let mut by_age: Vec<([u8; 32], Instant)> =
+                inner.entries.iter().map(|(k, (_, at))| (*k, *at)).collect();
+            // Partial select instead of sorting the whole table
+            // on every insert while full.
+            if evict < by_age.len() {
+                by_age.select_nth_unstable_by_key(evict, |(_, at)| *at);
+                by_age.truncate(evict);
+            }
+            for (old, _) in by_age.into_iter().take(evict) {
+                if let Some((ip, _)) = inner.entries.remove(&old) {
+                    decrement_owner(&mut inner.per_ip, &ip);
+                }
+            }
+        }
+        let count = inner.per_ip.entry(source).or_default();
+        if *count >= self.per_ip_cap {
+            return Err(ObfsReplayError::SourceQuota);
+        }
+        *count += 1;
+        // Replacing an expired entry must not double-count:
+        // decrement the previous owner (which may be this same
+        // source reusing its ephemeral key after the TTL).
+        if let Some((old_ip, _)) = inner.entries.insert(key, (source, now)) {
+            decrement_owner(&mut inner.per_ip, &old_ip);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn server_obfs_handshake(
+    stream: BoxedTransportStream,
+    server_private_key: [u8; 32],
+    replay: &ObfsReplayCache,
+    source: IpAddr,
+) -> Result<(BoxedTransportStream, [u8; 32])> {
+    tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        server_obfs_handshake_inner(stream, server_private_key, replay, source),
+    )
+    .await
+    .context("Flux obfs server handshake timed out")?
+}
+
+async fn server_obfs_handshake_inner(
     mut stream: BoxedTransportStream,
     server_private_key: [u8; 32],
-    replay: &ReplayCache<[u8; 32]>,
+    replay: &ObfsReplayCache,
+    source: IpAddr,
 ) -> Result<(BoxedTransportStream, [u8; 32])> {
     let static_secret = StaticSecret::from(server_private_key);
     let static_public = PublicKey::from(&static_secret).to_bytes();
@@ -793,10 +991,12 @@ pub(crate) async fn server_obfs_handshake(
         pad_len <= OBFS_MAX_HELLO_PAD,
         "invalid Flux obfs client padding"
     );
-    match replay.check_and_store(client_pub) {
+    match replay.check_and_store(source, client_pub) {
         Ok(()) => {}
-        Err(ReplayError::Replayed) => bail!("replayed Flux obfs handshake"),
-        Err(ReplayError::Full) => bail!("Flux obfs replay cache full"),
+        Err(ObfsReplayError::Replayed) => bail!("replayed Flux obfs handshake"),
+        Err(ObfsReplayError::SourceQuota) => {
+            bail!("Flux obfs handshake source quota exceeded")
+        }
     }
     if pad_len > 0 {
         let mut pad = vec![0u8; pad_len];
@@ -1072,5 +1272,90 @@ mod tests {
         client.read_exact(&mut tail).await?;
         assert_eq!(tail, second);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn per_ip_quota_does_not_block_other_sources() {
+        let cache = ObfsReplayCache::new(Duration::from_secs(240), 64, 4);
+        let attacker: IpAddr = "203.0.113.1".parse().unwrap();
+        let legit: IpAddr = "198.51.100.2".parse().unwrap();
+        for i in 0..4u8 {
+            assert!(cache.check_and_store(attacker, [i; 32]).is_ok());
+        }
+        assert!(matches!(
+            cache.check_and_store(attacker, [9; 32]),
+            Err(ObfsReplayError::SourceQuota)
+        ));
+        assert!(cache.check_and_store(legit, [9; 32]).is_ok());
+        assert!(matches!(
+            cache.check_and_store(legit, [9; 32]),
+            Err(ObfsReplayError::Replayed)
+        ));
+    }
+
+    #[test]
+    fn global_full_evicts_oldest_instead_of_rejecting_all() {
+        let cache = ObfsReplayCache::new(Duration::from_secs(240), 16, 16);
+        for i in 0..16u8 {
+            let ip: IpAddr = format!("203.0.113.{i}").parse().unwrap();
+            assert!(cache.check_and_store(ip, [i; 32]).is_ok());
+        }
+        let ip: IpAddr = "198.51.100.9".parse().unwrap();
+        assert!(cache.check_and_store(ip, [99; 32]).is_ok());
+    }
+
+    #[test]
+    fn expired_entries_do_not_block_long_term_reconnects() {
+        // A NAT address reconnecting over days: every entry has
+        // expired, so hitting the per-IP quota must prune and
+        // recount instead of rejecting until the global table
+        // happens to fill.
+        let cache = ObfsReplayCache::new(Duration::from_secs(240), 64, 4);
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        for i in 0..4u8 {
+            assert!(cache.check_and_store(ip, [i; 32]).is_ok());
+        }
+        assert!(matches!(
+            cache.check_and_store(ip, [9; 32]),
+            Err(ObfsReplayError::SourceQuota)
+        ));
+        // Age every entry past the TTL.
+        {
+            let mut inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let old = Instant::now() - Duration::from_secs(300);
+            for (_, at) in inner.entries.values_mut() {
+                *at = old;
+            }
+            inner.last_prune = None;
+        }
+        assert!(cache.check_and_store(ip, [9; 32]).is_ok());
+        let inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(inner.per_ip.get(&ip), Some(&1));
+        assert_eq!(inner.entries.len(), 1);
+    }
+
+    #[test]
+    fn replacing_expired_entry_does_not_double_count() {
+        let cache = ObfsReplayCache::new(Duration::from_secs(240), 64, 4);
+        let ip: IpAddr = "203.0.113.8".parse().unwrap();
+        assert!(cache.check_and_store(ip, [1; 32]).is_ok());
+        for _ in 0..3 {
+            {
+                let mut inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let old = Instant::now() - Duration::from_secs(300);
+                for (_, at) in inner.entries.values_mut() {
+                    *at = old;
+                }
+            }
+            // Same key, same source, after expiry: count stays 1.
+            assert!(cache.check_and_store(ip, [1; 32]).is_ok());
+            let inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.per_ip.get(&ip), Some(&1));
+        }
     }
 }

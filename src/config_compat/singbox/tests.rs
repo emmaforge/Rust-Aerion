@@ -24,6 +24,22 @@ fn parses_singbox_inbound_string_ports() -> Result<()> {
 }
 
 #[test]
+fn local_socks_without_listen_defaults_loopback() -> Result<()> {
+    // R1: no listen -> 127.0.0.1; explicit 0.0.0.0 unchanged.
+    let config: SingBoxConfig =
+        serde_json::from_str(r#"{"inbounds":[{"type":"socks","listen_port":7890}]}"#)?;
+    assert_eq!(
+        config.local_socks_listen()?,
+        Some("127.0.0.1:7890".parse()?)
+    );
+    let config: SingBoxConfig = serde_json::from_str(
+        r#"{"inbounds":[{"type":"mixed","listen":"0.0.0.0","listen_port":7890}]}"#,
+    )?;
+    assert_eq!(config.local_socks_listen()?, Some("0.0.0.0:7890".parse()?));
+    Ok(())
+}
+
+#[test]
 fn rejects_singbox_unsupported_local_socks_inbound_fields() -> Result<()> {
     let json = r#"
 {
@@ -497,6 +513,7 @@ fn rejects_singbox_metadata_route_matchers() -> Result<()> {
     let json = r#"
 {
   "route": {
+    "final": "direct",
     "rules": [
       { "source_ip_cidr": ["10.0.0.0/8"], "outbound": "direct" }
     ]
@@ -510,6 +527,7 @@ fn rejects_singbox_metadata_route_matchers() -> Result<()> {
     let json = r#"
 {
   "route": {
+    "final": "direct",
     "rules": [
       { "process_name": ["curl"], "outbound": "direct" }
     ]
@@ -525,6 +543,7 @@ fn rejects_singbox_metadata_route_matchers() -> Result<()> {
     let json = r#"
 {
   "route": {
+    "final": "direct",
     "rules": [
       { "inbound": ["mixed-in"], "outbound": "direct" }
     ]
@@ -1297,6 +1316,44 @@ fn parses_vless_raw_outbound() -> Result<()> {
     assert!(!vless.tls);
     assert!(vless.reality.is_none());
     assert_eq!(vless.server_port, 80);
+    Ok(())
+}
+
+#[test]
+fn converts_anytls_multiplex_to_native_options() -> Result<()> {
+    // Panel multiplex switch on AnyTLS maps to native frame
+    // multiplexing on both outbound (client pool) and inbound
+    // (per-connection stream cap).
+    let json = r#"
+{
+  "inbounds": [{
+    "type": "anytls", "tag": "in", "listen": "127.0.0.1", "listen_port": 8444,
+    "users": [{ "password": "pass" }],
+    "tls": { "enabled": true, "certificate_path": "server.crt", "key_path": "server.key" },
+    "multiplex": { "enabled": true, "protocol": "yamux", "max_streams": 32 }
+  }],
+  "outbounds": [{
+    "type": "anytls", "tag": "out", "server": "example.com", "server_port": 443,
+    "password": "pass",
+    "tls": { "enabled": true },
+    "multiplex": { "enabled": true, "protocol": "yamux", "max_connections": 2, "max_streams": 16 }
+  }]
+}
+"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let SingBoxServerConfig::AnyTls(server) = config.inbounds[0].to_server_config()? else {
+        bail!("expected AnyTLS inbound")
+    };
+    assert!(server.multiplex.enabled);
+    assert_eq!(server.multiplex.max_streams, 32);
+    let SingBoxClientConfig::AnyTls(client) =
+        config.outbounds[0].to_client_config("127.0.0.1:1080".parse()?)?
+    else {
+        bail!("expected AnyTLS outbound")
+    };
+    assert!(client.multiplex.enabled);
+    assert_eq!(client.multiplex.max_connections, 2);
+    assert_eq!(client.multiplex.max_streams, 16);
     Ok(())
 }
 
@@ -2369,7 +2426,7 @@ fn rejects_selector_runtime_policy_fields() -> Result<()> {
       "type": "selector",
       "tag": "select",
       "outbounds": ["direct-out"],
-      "interrupt_exist_connections": false
+      "interrupt_exist_connections": true
     },
     { "type": "direct", "tag": "direct-out" }
   ]
@@ -2750,5 +2807,508 @@ fn reality_max_time_difference_parses_compound_durations() -> Result<()> {
     assert_eq!(parse(serde_json::json!(45))?, 45);
     assert!(parse(serde_json::json!("1x")).is_err());
     assert!(parse(serde_json::json!("-5s")).is_err());
+    Ok(())
+}
+
+#[test]
+fn rejects_naive_inbound_mtls_and_unknown_user_fields() -> Result<()> {
+    // 高-1: Naive must run the same TLS unsupported-field checks
+    // as every other inbound; client_authentication used to be
+    // silently dropped.
+    let json = r#"
+{
+  "inbounds": [{
+    "type": "naive",
+    "tag": "naive-mtls",
+    "listen": "127.0.0.1",
+    "listen_port": 8443,
+    "users": [{ "username": "user", "password": "pass" }],
+    "tls": {
+      "enabled": true,
+      "certificate_path": "server.crt",
+      "key_path": "server.key",
+      "client_authentication": "require-and-verify"
+    }
+  }]
+}
+"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let error = config.inbounds[0]
+        .to_server_config()
+        .expect_err("Naive mTLS must not be silently dropped");
+    assert!(
+        error.to_string().contains("client_authentication"),
+        "{error}"
+    );
+
+    // 中-3: unknown fields inside users[] are explicit errors.
+    let json = r#"
+{
+  "inbounds": [{
+    "type": "vless",
+    "tag": "vless-in",
+    "listen": "127.0.0.1",
+    "listen_port": 8443,
+    "users": [{ "uuid": "a3482e88-686a-4a58-8126-99c9df64b7bf", "speed_limit": 10 }]
+  }]
+}
+"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let error = config.inbounds[0]
+        .to_server_config()
+        .expect_err("unknown user field must be explicit");
+    assert!(error.to_string().contains("speed_limit"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn merges_top_level_and_user_credentials() -> Result<()> {
+    // 中-4: top-level password plus users[] keeps both sources.
+    let json = r#"
+{
+  "inbounds": [{
+    "type": "hysteria2",
+    "tag": "hy2",
+    "listen": "127.0.0.1",
+    "listen_port": 8445,
+    "password": "top-pass",
+    "users": [{ "password": "alice-pass" }],
+    "tls": {
+      "enabled": true,
+      "certificate_path": "server.crt",
+      "key_path": "server.key",
+      "alpn": ["h3"]
+    }
+  }]
+}
+"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let SingBoxServerConfig::Hysteria2(hy2) = config.inbounds[0].to_server_config()? else {
+        bail!("expected Hysteria2")
+    };
+    let mut credentials = vec![hy2.password.clone()];
+    credentials.extend(hy2.users.iter().cloned());
+    credentials.sort();
+    assert_eq!(credentials, vec!["alice-pass", "top-pass"]);
+    assert_eq!(hy2.alpn_protocols, vec!["h3".to_string()]);
+    Ok(())
+}
+
+#[test]
+fn rejects_tuic_quic_udp_relay_mode_and_empty_credentials() -> Result<()> {
+    let json = r#"
+{
+  "inbounds": [{
+    "type": "tuic",
+    "tag": "tuic",
+    "listen": "127.0.0.1",
+    "listen_port": 9445,
+    "users": [{ "uuid": "a3482e88-686a-4a58-8126-99c9df64b7bf", "password": "pass" }],
+    "tls": {
+      "enabled": true,
+      "certificate_path": "server.crt",
+      "key_path": "server.key",
+      "alpn": ["h3"]
+    },
+    "udp_relay_mode": "quic"
+  }]
+}
+"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let error = config.inbounds[0]
+        .to_server_config()
+        .expect_err("TUIC quic relay mode must be explicit");
+    assert!(error.to_string().contains("udp_relay_mode"), "{error}");
+
+    let json = r#"
+{
+  "inbounds": [{
+    "type": "trojan",
+    "tag": "trojan-in",
+    "listen": "127.0.0.1",
+    "listen_port": 8443,
+    "users": [{ "password": "" }],
+    "tls": {
+      "enabled": true,
+      "certificate_path": "server.crt",
+      "key_path": "server.key"
+    }
+  }]
+}
+"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    assert!(config.inbounds[0].to_server_config().is_err());
+    Ok(())
+}
+
+#[test]
+fn route_without_final_or_outbounds_is_explicit() -> Result<()> {
+    // 中-2: zero outbounds must not silently default to Direct.
+    let json = r#"{ "route": { "rules": [] } }"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let error = config
+        .route_table()
+        .expect_err("zero outbounds must not default to Direct");
+    assert!(error.to_string().contains("route.final"), "{error}");
+
+    let json = r#"{ "route": { "final": "direct", "rules": [] } }"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    assert_eq!(config.route_table()?.default, RouteDecision::Direct);
+    Ok(())
+}
+
+#[test]
+fn domain_regex_keeps_commas_and_listen_port_zero_is_rejected() -> Result<()> {
+    let json = r#"
+{
+  "route": {
+    "final": "direct",
+    "rules": [{ "domain_regex": ["^a{1,3}\\.example\\.com$"], "outbound": "block" }]
+  }
+}
+"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let routes = config.route_table()?;
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("aa.example.com".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Block
+    );
+
+    // 低-1: listen_port 0 / garbage is an explicit parse error.
+    let json = r#"
+{ "inbounds": [{ "type": "mixed", "listen": "127.0.0.1", "listen_port": 0 }] }
+"#;
+    assert!(serde_json::from_str::<SingBoxConfig>(json).is_err());
+    let json = r#"
+{ "inbounds": [{ "type": "mixed", "listen": "127.0.0.1", "listen_port": "abc" }] }
+"#;
+    assert!(serde_json::from_str::<SingBoxConfig>(json).is_err());
+    Ok(())
+}
+
+#[test]
+fn rejects_reality_insecure_and_irrelevant_transport_fields() -> Result<()> {
+    // 中-10: REALITY plus insecure is explicit, not passed down.
+    let json = r#"
+{
+  "outbounds": [{
+    "type": "vless",
+    "tag": "vless-reality",
+    "server": "example.com",
+    "server_port": 443,
+    "uuid": "a3482e88-686a-4a58-8126-99c9df64b7bf",
+    "tls": {
+      "enabled": true,
+      "server_name": "www.example.com",
+      "insecure": true,
+      "reality": {
+        "enabled": true,
+        "public_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "short_id": "a1b2"
+      }
+    }
+  }]
+}
+"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let error = config.outbounds[0]
+        .to_client_config("127.0.0.1:1080".parse()?)
+        .expect_err("REALITY insecure must be explicit");
+    assert!(error.to_string().contains("REALITY"), "{error}");
+
+    // 中-1: transport fields for another kind are explicit.
+    let json = r#"
+{
+  "inbounds": [{
+    "type": "vless",
+    "tag": "vless-in",
+    "listen": "127.0.0.1",
+    "listen_port": 8443,
+    "users": [{ "uuid": "a3482e88-686a-4a58-8126-99c9df64b7bf" }],
+    "transport": { "type": "ws", "path": "/ws", "service_name": "grpc-svc" }
+  }]
+}
+"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let error = config.inbounds[0]
+        .to_server_config()
+        .expect_err("ws transport with service_name must be explicit");
+    assert!(error.to_string().contains("service_name"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn singbox_network_is_tcp_udp_selection_not_transport() -> Result<()> {
+    // audit13 M-F: network:"ws" used to be accepted as the
+    // transport kind; network:"udp" failed the whole config;
+    // transport+network:"udp" silently kept UDP+TCP.
+    let listen = "127.0.0.1:1080".parse()?;
+    let base = |network: &str, transport: &str| -> String {
+        format!(
+            r#"{{"outbounds":[{{"type":"vless","tag":"v","server":"example.com","server_port":443,"uuid":"a3482e88-686a-4a58-8126-99c9df64b7bf","network":{network}{transport}}}]}}"#
+        )
+    };
+    // network tcp: UDP off, transport raw.
+    let config: SingBoxConfig = serde_json::from_str(&base(r#""tcp""#, ""))?;
+    let SingBoxClientConfig::Vless(vless) = config.outbounds[0].to_client_config(listen)? else {
+        bail!("expected VLESS")
+    };
+    assert!(!vless.udp);
+    // Omitted network: dual.
+    let config: SingBoxConfig = serde_json::from_str(
+        r#"{"outbounds":[{"type":"vless","tag":"v","server":"example.com","server_port":443,"uuid":"a3482e88-686a-4a58-8126-99c9df64b7bf"}]}"#,
+    )?;
+    let SingBoxClientConfig::Vless(vless) = config.outbounds[0].to_client_config(listen)? else {
+        bail!("expected VLESS")
+    };
+    assert!(vless.udp);
+    // Transport kind comes from transport.type only.
+    let config: SingBoxConfig = serde_json::from_str(&base(
+        r#""tcp""#,
+        r#","transport":{"type":"ws","path":"/ws"}"#,
+    ))?;
+    let SingBoxClientConfig::Vless(vless) = config.outbounds[0].to_client_config(listen)? else {
+        bail!("expected VLESS")
+    };
+    assert_eq!(vless.transport.kind, VlessTransportKind::WebSocket);
+    assert!(!vless.udp);
+    // Illegal / transport-shaped / udp-only values fail loudly.
+    for network in [r#""ws""#, r#""grpc""#, r#""udp""#, r#""foo""#] {
+        let config: SingBoxConfig = serde_json::from_str(&base(network, ""))?;
+        assert!(
+            config.outbounds[0].to_client_config(listen).is_err(),
+            "network {network} must be rejected"
+        );
+    }
+    // AnyTLS network tcp now parses (was: unknown field) and
+    // disables UDP; SS illegal network fails.
+    let config: SingBoxConfig = serde_json::from_str(
+        r#"{"outbounds":[{"type":"anytls","tag":"a","server":"example.com","server_port":443,"password":"secret","network":"tcp","tls":{"enabled":true}}]}"#,
+    )?;
+    let SingBoxClientConfig::AnyTls(anytls) = config.outbounds[0].to_client_config(listen)? else {
+        bail!("expected AnyTLS")
+    };
+    assert!(!anytls.udp);
+    let config: SingBoxConfig = serde_json::from_str(
+        r#"{"outbounds":[{"type":"shadowsocks","tag":"s","server":"example.com","server_port":8388,"method":"aes-128-gcm","password":"secret","network":"foo"}]}"#,
+    )?;
+    assert!(config.outbounds[0].to_client_config(listen).is_err());
+    Ok(())
+}
+
+#[test]
+fn singbox_unknown_placeholder_fields_are_absent() -> Result<()> {
+    // audit13 L-10: null/empty unknown fields are placeholders
+    // on every surface; false/0 are data and still fail.
+    let listen = "127.0.0.1:1080".parse()?;
+    let config: SingBoxConfig = serde_json::from_str(
+        r#"{"outbounds":[{"type":"vless","tag":"v","server":"example.com","server_port":443,"uuid":"a3482e88-686a-4a58-8126-99c9df64b7bf","detour":null,"bind_interface":"","connect_timeout":{}}]}"#,
+    )?;
+    assert!(config.outbounds[0].to_client_config(listen).is_ok());
+    let config: SingBoxConfig = serde_json::from_str(
+        r#"{"outbounds":[{"type":"vless","tag":"v","server":"example.com","server_port":443,"uuid":"a3482e88-686a-4a58-8126-99c9df64b7bf","routing_mark":0}]}"#,
+    )?;
+    assert!(config.outbounds[0].to_client_config(listen).is_err());
+    Ok(())
+}
+
+#[test]
+fn naive_outbound_network_matrix_audit14() -> Result<()> {
+    // M-E: network:"udp" must select QUIC, tcp selects h2,
+    // both-spellings and quic+tcp contradictions fail loud,
+    // whitespace-padded quic still selects QUIC.
+    let build = |extra: &str| -> Result<bool> {
+        let json = format!(
+            r#"{{"outbounds":[{{"type":"naive","tag":"n","server":"naive.example.com","server_port":443,"username":"u","password":"p","tls":{{"enabled":true}}{extra}}}]}}"#
+        );
+        let config: SingBoxConfig = serde_json::from_str(&json)?;
+        let SingBoxClientConfig::Naive(naive) =
+            config.outbounds[0].to_client_config("127.0.0.1:1080".parse()?)?
+        else {
+            bail!("expected Naive")
+        };
+        Ok(naive.quic)
+    };
+    assert!(build(r#","network":"udp""#)?);
+    assert!(build(r#","network":" quic ""#)?);
+    assert!(!build(r#","network":"tcp""#)?);
+    assert!(build(r#","network":"both""#).is_err());
+    assert!(build(r#","network":"tcp+udp""#).is_err());
+    assert!(build(r#","network":"tcp","quic":true"#).is_err());
+    Ok(())
+}
+
+#[test]
+fn audit17_builtin_tag_shadowed_by_proxy_outbound() -> Result<()> {
+    // audit17 M4: a proxy outbound literally tagged "direct"
+    // must win over the builtin meaning in rules and final.
+    let json = r#"{
+      "outbounds": [
+        { "type": "vless", "tag": "direct" },
+        { "type": "vless", "tag": "block" }
+      ],
+      "route": {
+        "rules": [
+          { "domain_suffix": ["example.com"], "outbound": "direct" },
+          { "domain_suffix": ["ads.example"], "outbound": "block" }
+        ],
+        "final": "direct"
+      }
+    }"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let routes = config.route_table()?;
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("api.example.com".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Proxy("direct".to_string())
+    );
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("x.ads.example".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Proxy("block".to_string())
+    );
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("unmatched.test".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Proxy("direct".to_string())
+    );
+    Ok(())
+}
+
+#[test]
+fn audit24_metadata_placeholder_rules_are_not_catch_all() {
+    // M1: metadata condition keys written as placeholders must
+    // not silently become unconditional (catch-all) rules.
+    for key in [
+        "network_is_expensive",
+        "network_is_constrained",
+        "interface_address",
+        "network_interface_address",
+        "default_interface_address",
+        "preferred_by",
+        "source_mac_address",
+        "source_hostname",
+    ] {
+        let json = format!(
+            r#"{{"route":{{"rules":[{{"{key}":"","outbound":"direct"}}],"final":"direct"}}}}"#
+        );
+        let parsed: std::result::Result<SingBoxConfig, _> = serde_json::from_str(&json);
+        let rejected = match parsed {
+            Ok(config) => config.route_table().is_err(),
+            Err(_) => true,
+        };
+        assert!(rejected, "{key} placeholder rule must be rejected");
+    }
+    // Bool condition placeholder is a loud error, not absent.
+    let json = r#"{"route":{"rules":[{"ip_is_private":"","outbound":"direct"}],"final":"direct"}}"#;
+    assert!(serde_json::from_str::<SingBoxConfig>(json).is_err());
+    // Logical parent placeholder must not widen to children.
+    let json = r#"{"route":{"rules":[{"type":"logical","mode":"and","ip_is_private":"","rules":[{"domain_suffix":["example.com"]}],"outbound":"direct"}],"final":"direct"}}"#;
+    let rejected = match serde_json::from_str::<SingBoxConfig>(json) {
+        Ok(config) => config.route_table().is_err(),
+        Err(_) => true,
+    };
+    assert!(rejected, "logical parent placeholder must be rejected");
+    // Unconditional logical child is rejected.
+    let json = r#"{"route":{"rules":[{"type":"logical","mode":"or","rules":[{}],"outbound":"direct"}],"final":"direct"}}"#;
+    let config: SingBoxConfig = serde_json::from_str(json).expect("parse");
+    assert!(config.route_table().is_err());
+}
+
+#[test]
+fn audit24_explicit_empty_users_and_bad_alpn_rejected() {
+    // M4: users: [] is explicit, not absent.
+    let json = r#"{"inbounds":[{"type":"anytls","tag":"in","listen":"127.0.0.1","listen_port":8444,"users":[],"tls":{"enabled":true,"certificate_path":"server.crt","key_path":"server.key"}}]}"#;
+    let config: SingBoxConfig = serde_json::from_str(json).expect("parse");
+    assert!(config.inbounds[0].to_server_config().is_err());
+    // AnyTLS inbound ALPN other than h2 is rejected.
+    let json = r#"{"inbounds":[{"type":"anytls","tag":"in","listen":"127.0.0.1","listen_port":8444,"users":[{"password":"pass"}],"tls":{"enabled":true,"certificate_path":"server.crt","key_path":"server.key","alpn":["http/1.1"]}}]}"#;
+    let config: SingBoxConfig = serde_json::from_str(json).expect("parse");
+    assert!(config.inbounds[0].to_server_config().is_err());
+}
+
+#[test]
+fn audit28_invert_inline_multi_branch_loud_and_logical_and_rule_set() -> Result<()> {
+    // invert + inline set with 2 branches cannot be one flat
+    // rule; expanding would negate each branch (near catch-all).
+    let json = r#"{"route":{"rule_set":[{"type":"inline","tag":"s","rules":[{"domain_suffix":["a.example"]},{"domain_suffix":["b.example"]}]}],"rules":[{"rule_set":["s"],"invert":true,"outbound":"block"}],"final":"direct"}}"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    assert!(config.route_table().is_err());
+    // logical AND child with a single-branch inline rule_set
+    // compiles (audit28 M05).
+    let json = r#"{"route":{"rule_set":[{"type":"inline","tag":"s","rules":[{"domain_suffix":["example.com"]}]}],"rules":[{"type":"logical","mode":"and","rules":[{"rule_set":["s"]},{"port":[443]}],"outbound":"block"}],"final":"direct"}}"#;
+    let config: SingBoxConfig = serde_json::from_str(json)?;
+    let routes = config.route_table()?;
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("www.example.com".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Block
+    );
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("www.example.com".to_string(), 80),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Direct
+    );
+    Ok(())
+}
+
+#[test]
+fn audit29_mixed_binary_inline_rule_set_is_or() -> Result<()> {
+    // audit29 M04: rule_set ["bin","inl"] is OR; the old
+    // compile ANDed the binary group into every inline
+    // branch, so only targets in both sets matched.
+    let dir = tempfile::tempdir()?;
+    fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/srs/testdata/geosite-category-ads-all.srs"
+        ),
+        dir.path().join("geo.srs"),
+    )?;
+    let json = r#"{"route":{"rule_set":[{"type":"local","tag":"bin","path":"geo.srs"},{"type":"inline","tag":"inl","rules":[{"domain_suffix":["example.com"]}]}],"rules":[{"rule_set":["bin","inl"],"outbound":"block"}],"final":"direct"}}"#;
+    let mut config: SingBoxConfig = serde_json::from_str(json)?;
+    config.source_dir = Some(dir.path().to_path_buf());
+    let routes = config.route_table()?;
+    // Only in the binary set.
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("www.pangle.cn".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Block
+    );
+    // Only in the inline set.
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("www.example.com".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Block
+    );
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("www.other.org".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Direct
+    );
+    // Invert over the mixed OR cannot be expressed flat.
+    let json = r#"{"route":{"rule_set":[{"type":"local","tag":"bin","path":"geo.srs"},{"type":"inline","tag":"inl","rules":[{"domain_suffix":["example.com"]}]}],"rules":[{"rule_set":["bin","inl"],"invert":true,"outbound":"block"}],"final":"direct"}}"#;
+    let mut config: SingBoxConfig = serde_json::from_str(json)?;
+    config.source_dir = Some(dir.path().to_path_buf());
+    assert!(config.route_table().is_err());
     Ok(())
 }

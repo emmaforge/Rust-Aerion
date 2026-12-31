@@ -54,6 +54,7 @@ mod sudoku_performance {
                 let server = tokio::spawn(run_sudoku_server_listener_with_core(
                     listener,
                     SudokuServerConfig {
+                        allow_private_destinations: true,
                         listen: address,
                         key: String::new(),
                         users: Vec::new(),

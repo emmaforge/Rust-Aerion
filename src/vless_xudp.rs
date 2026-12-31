@@ -1,4 +1,4 @@
-use crate::protocol::ProxyTarget;
+use crate::protocol::{ProxyTarget, validate_domain_target};
 use anyhow::{Context, Result, bail, ensure};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -68,14 +68,26 @@ pub fn encode_response_packet(source: &ProxyTarget, payload: &[u8]) -> Result<Ve
     encode_packet(source, payload)
 }
 
-pub async fn read_response_packet<R>(reader: &mut R) -> Result<Option<(ProxyTarget, Vec<u8>)>>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut current_destination = None;
-    Ok(read_packet(reader, &mut current_destination)
-        .await?
-        .map(|packet| (packet.destination, packet.payload)))
+/// Stateful response reader: a KEEP response may omit the
+/// destination and reuse the previous packet's, which a
+/// stateless per-call reader cannot do (audit9 L-11).
+#[derive(Default)]
+pub struct XudpResponseReader {
+    current_destination: Option<ProxyTarget>,
+}
+
+impl XudpResponseReader {
+    pub async fn read_response_packet<R>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<(ProxyTarget, Vec<u8>)>>
+    where
+        R: AsyncRead + Unpin,
+    {
+        Ok(read_packet(reader, &mut self.current_destination)
+            .await?
+            .map(|packet| (packet.destination, packet.payload)))
+    }
 }
 
 async fn read_packet<R>(
@@ -139,6 +151,14 @@ fn decode_packet_parts(
     payload: Vec<u8>,
     current_destination: &mut Option<ProxyTarget>,
 ) -> Result<Option<ClientPacket>> {
+    // Option byte: only 0x01 (destination present) is defined;
+    // anything else is a different metadata shape we must not
+    // guess at (audit9 L-11).
+    ensure!(
+        (metadata.len() > 4 && metadata[3] == 0x01) || (metadata.len() == 4 && metadata[3] == 0x00),
+        "unsupported XUDP option byte {:#x}",
+        metadata[3]
+    );
     let status = metadata[2];
     if status == STATUS_END {
         return Ok(None);
@@ -170,6 +190,13 @@ fn decode_packet_parts(
         *current_destination = Some(destination.clone());
         destination
     } else {
+        // Only KEEP may omit the destination (reusing the
+        // previous one). A NEW without destination/GlobalID must
+        // not silently inherit the old target.
+        ensure!(
+            status == STATUS_KEEP,
+            "XUDP NEW packet is missing destination metadata"
+        );
         current_destination
             .clone()
             .context("XUDP packet is missing destination metadata")?
@@ -205,6 +232,7 @@ fn encode_packet_parts(metadata: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
 fn parse_destination_xudp(bytes: &[u8]) -> Result<(ProxyTarget, usize)> {
     ensure!(bytes.len() >= 3, "missing XUDP destination");
     let port = u16::from_be_bytes([bytes[0], bytes[1]]);
+    ensure!(port != 0, "XUDP destination port is zero");
     match bytes[2] {
         ATYP_IPV4 => {
             ensure!(bytes.len() >= 7, "short XUDP IPv4 destination");
@@ -221,21 +249,20 @@ fn parse_destination_xudp(bytes: &[u8]) -> Result<(ProxyTarget, usize)> {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&bytes[3..19]);
             Ok((
-                ProxyTarget::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)),
+                ProxyTarget::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
+                    .canonicalized(),
                 19,
             ))
         }
         ATYP_DOMAIN => {
             ensure!(bytes.len() >= 4, "short XUDP domain destination");
             let len = bytes[3] as usize;
+            ensure!(len > 0, "XUDP domain destination is empty");
             ensure!(bytes.len() >= 4 + len, "short XUDP domain destination");
-            Ok((
-                ProxyTarget::Domain(
-                    String::from_utf8(bytes[4..4 + len].to_vec()).context("decode XUDP domain")?,
-                    port,
-                ),
-                4 + len,
-            ))
+            let host =
+                String::from_utf8(bytes[4..4 + len].to_vec()).context("decode XUDP domain")?;
+            validate_domain_target(&host)?;
+            Ok((ProxyTarget::Domain(host, port), 4 + len))
         }
         other => bail!("unsupported XUDP address type {other:#x}"),
     }
@@ -272,12 +299,20 @@ async fn read_length_or_eof<R>(reader: &mut R, context: &str) -> Result<Option<u
 where
     R: AsyncRead + Unpin,
 {
-    let mut bytes = [0u8; 2];
-    match reader.read_exact(&mut bytes).await {
-        Ok(_) => Ok(Some(u16::from_be_bytes(bytes))),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(error) => Err(error).context(context.to_string()),
+    // Read the first byte separately so a half-written length
+    // (one byte then EOF) is a truncation error, not a clean end.
+    let mut first = [0u8; 1];
+    match reader.read_exact(&mut first).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error).context(context.to_string()),
     }
+    let mut second = [0u8; 1];
+    reader
+        .read_exact(&mut second)
+        .await
+        .with_context(|| context.to_string())?;
+    Ok(Some(u16::from_be_bytes([first[0], second[0]])))
 }
 
 async fn read_u16<R>(reader: &mut R, context: &str) -> Result<u16>

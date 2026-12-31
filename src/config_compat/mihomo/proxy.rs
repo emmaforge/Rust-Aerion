@@ -115,22 +115,64 @@ impl MihomoProxyGroup {
         if self.include_all_providers {
             unsupported.push("include-all-providers".to_string());
         }
-        if self.filter.is_some() {
+        // Placeholder values (empty string; routing-mark 0)
+        // are absent, matching the other surfaces
+        // (audit13 L-10/L-11).
+        if self.filter.as_deref().is_some_and(|v| !v.trim().is_empty()) {
             unsupported.push("filter".to_string());
         }
-        if self.exclude_filter.is_some() {
+        if self
+            .exclude_filter
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
             unsupported.push("exclude-filter".to_string());
         }
-        if self.exclude_type.is_some() {
+        if self
+            .exclude_type
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
             unsupported.push("exclude-type".to_string());
         }
-        if self.interface_name.is_some() {
+        if self.interface_name.as_ref().is_some_and(value_has_data) {
             unsupported.push("interface-name".to_string());
         }
-        if self.routing_mark.is_some() {
+        if self
+            .routing_mark
+            .as_ref()
+            .is_some_and(|v| !mihomo_value_is_placeholder(v))
+        {
             unsupported.push("routing-mark".to_string());
         }
-        unsupported.extend(self.fields.keys().cloned());
+        // Health-check/load-balance tuning is not executed by
+        // the static resolver; warn by name instead of silently
+        // running first-candidate selection. hidden/icon are
+        // pure UI metadata and stay allowed.
+        for (field, value) in [
+            ("url", &self.url),
+            ("interval", &self.interval),
+            ("tolerance", &self.tolerance),
+            ("strategy", &self.strategy),
+            ("lazy", &self.lazy),
+            ("timeout", &self.timeout),
+            ("max-failed-times", &self.max_failed_times),
+            ("expected-status", &self.expected_status),
+        ] {
+            if value.is_some() {
+                tracing::warn!(
+                    group = %self.name,
+                    field,
+                    "mihomo proxy-group health-check field is not executed; group resolves statically"
+                );
+            }
+        }
+        unsupported.extend(
+            self.fields
+                .iter()
+                .filter(|(_, value)| value_has_data(value))
+                .map(|(key, _)| key.clone()),
+        );
         ensure!(
             unsupported.is_empty(),
             "mihomo {kind} proxy-group {} has unsupported fields {:?}",
@@ -150,12 +192,27 @@ impl MihomoRuleProvider {
     ) -> Result<Vec<RouteRule>> {
         ensure_no_extra_fields(&format!("mihomo rule-provider {name}"), &self.extra)?;
         let lines = self.rule_lines(name, source_dir)?;
+        ensure!(
+            lines.len() <= 200_000,
+            "mihomo rule-provider {name} has more than 200000 entries"
+        );
+        ensure!(
+            lines.iter().all(|line| line.len() <= 4096),
+            "mihomo rule-provider {name} has an entry longer than 4096 bytes"
+        );
         let behavior = self.behavior.trim().to_ascii_lowercase();
+        // audit33 M33-2-1: one judge-work budget for the
+        // whole provider; 200k lines must not multiply
+        // the per-pattern judge bound.
+        let mut judge_budget = RegexJudgeBudget::provider();
         match behavior.as_str() {
             "domain" => {
                 let mut rule = RouteRule::new(action);
                 for line in lines {
-                    rule.domains.push(mihomo_rule_provider_domain(&line)?);
+                    rule.domains.push(mihomo_rule_provider_domain_budgeted(
+                        &line,
+                        &mut judge_budget,
+                    )?);
                 }
                 ensure!(
                     !rule.domains.is_empty(),
@@ -178,10 +235,11 @@ impl MihomoRuleProvider {
                 let mut rules = Vec::new();
                 for (index, line) in lines.iter().enumerate() {
                     let location = format!("mihomo rule-provider {name} payload[{index}]");
-                    rules.extend(parse_mihomo_route_expr_with_action(
+                    rules.extend(parse_mihomo_route_expr_with_action_budgeted(
                         line,
                         &location,
                         action.clone(),
+                        &mut judge_budget,
                     )?);
                 }
                 ensure!(
@@ -241,6 +299,8 @@ impl MihomoRuleProvider {
         // wrong path must not OOM/hang startup.
         let text = crate::io_util::read_regular_file_to_string_capped(path, 64 * 1024 * 1024)
             .with_context(|| format!("read mihomo rule-provider {name} file {}", path.display()))?;
+        // audit20 L07: BOM like every other config surface.
+        let text = text.trim_start_matches('\u{feff}').to_string();
         match self
             .format
             .as_deref()
@@ -257,7 +317,34 @@ impl MihomoRuleProvider {
                     #[serde(flatten)]
                     extra: BTreeMap<String, Value>,
                 }
-                let file: RuleProviderFile = serde_yaml::from_str(&text).with_context(|| {
+                // audit23 L09: single budgeted parse; the old
+                // pre-check deferred syntax/tagged shapes to an
+                // unbudgeted second serde_yaml::from_str where
+                // alias expansion escaped the node budget.
+                // audit23 L09: keep the alias-count bound the
+                // old pre-check enforced (10001 aliases of one
+                // scalar is expansion, not a rule list);
+                // wildcard scalars (*.example.com) are not
+                // aliases and do not count.
+                let alias_count = text
+                    .split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ','))
+                    .filter(|tok| {
+                        tok.strip_prefix('*').is_some_and(|rest| {
+                            !rest.is_empty()
+                                && rest
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        })
+                    })
+                    .count();
+                ensure!(
+                    alias_count <= 10_000,
+                    "mihomo rule-provider {name} YAML file has too many aliases ({alias_count})"
+                );
+                let value = crate::config::parse_yaml_budgeted(&text).with_context(|| {
+                    format!("mihomo rule-provider {name} YAML file {}", path.display())
+                })?;
+                let file: RuleProviderFile = serde_yaml::from_value(value).with_context(|| {
                     format!(
                         "parse mihomo rule-provider {name} YAML file {}",
                         path.display()
@@ -282,13 +369,14 @@ impl MihomoRuleProvider {
 
 impl MihomoUnsupportedProxy {
     fn to_client_config(&self, listen: SocketAddr) -> Result<MihomoClientConfig> {
-        let value = self.value();
+        let value = self.value()?;
         Ok(match self.kind.trim().to_ascii_lowercase().as_str() {
             "direct" => {
                 self.ensure_route_fields()?;
                 MihomoClientConfig::Route(RouteClientConfig {
                     listen,
                     default: RouteDecision::Direct,
+                    private_block: false,
                 })
             }
             "reject" | "block" => {
@@ -296,6 +384,7 @@ impl MihomoUnsupportedProxy {
                 MihomoClientConfig::Route(RouteClientConfig {
                     listen,
                     default: RouteDecision::Block,
+                    private_block: false,
                 })
             }
             "ss" | "shadowsocks" => MihomoClientConfig::Shadowsocks(
@@ -398,7 +487,7 @@ impl MihomoUnsupportedProxy {
         Ok(())
     }
 
-    fn value(&self) -> Value {
+    fn value(&self) -> Result<Value> {
         let mut mapping = Mapping::new();
         for (key, value) in &self.fields {
             mapping.insert(Value::String(key.clone()), value.clone());
@@ -447,7 +536,7 @@ impl MihomoSocksProxy {
     pub fn to_client_config(&self, listen: SocketAddr) -> Result<SocksProxyClientConfig> {
         ensure_no_proxy_extra_fields(&format!("mihomo SOCKS proxy {}", self.name), &self.fields)?;
         ensure!(
-            !self.tls && !self.skip_cert_verify && alpn_values(self.alpn.as_ref()).is_empty(),
+            !self.tls && !self.skip_cert_verify && self.alpn.is_none(),
             "mihomo SOCKS proxy {} sets TLS options; Aerion SOCKS outbound is plain SOCKS5",
             self.name
         );
@@ -456,7 +545,10 @@ impl MihomoSocksProxy {
             server_host: self.server.clone(),
             server_port: self.port,
             username: self.username.clone().unwrap_or_default(),
-            password: self.password.clone().unwrap_or_default(),
+            password: crate::config_compat::common::warn_if_empty_credential(
+                "password",
+                self.password.clone().unwrap_or_default(),
+            ),
             udp: self.udp,
         })
     }
@@ -469,9 +561,7 @@ impl MihomoHttpProxy {
             ensure_http_alpn(&self.name, self.alpn.as_ref())?;
         } else {
             ensure!(
-                alpn_values(self.alpn.as_ref()).is_empty()
-                    && !self.skip_cert_verify
-                    && self.client_fingerprint.is_none(),
+                self.alpn.is_none() && !self.skip_cert_verify && self.client_fingerprint.is_none(),
                 "mihomo HTTP proxy {} sets TLS-only options while tls is disabled",
                 self.name
             );
@@ -481,7 +571,10 @@ impl MihomoHttpProxy {
             server_host: self.server.clone(),
             server_port: self.port,
             username: self.username.clone().unwrap_or_default(),
-            password: self.password.clone().unwrap_or_default(),
+            password: crate::config_compat::common::warn_if_empty_credential(
+                "password",
+                self.password.clone().unwrap_or_default(),
+            ),
             tls: self.tls,
             sni: sni_or_server(self.servername.as_deref(), &self.server),
             insecure: self.skip_cert_verify,
@@ -523,6 +616,11 @@ impl MihomoVlessProxy {
             self.tls || reality.is_some(),
         )
         .with_context(|| format!("mihomo VLESS proxy {}", self.name))?;
+        ensure!(
+            reality.is_none() || !self.skip_cert_verify,
+            "mihomo VLESS proxy {} sets skip-cert-verify with reality-opts; REALITY authentication does not use it",
+            self.name
+        );
         if self.tls || reality.is_some() {
             ensure_vless_alpn(&self.name, &transport, self.alpn.as_ref())?;
         } else {
@@ -541,7 +639,7 @@ impl MihomoVlessProxy {
             user_id: self.uuid.clone(),
             tls: self.tls && reality.is_none(),
             sni: sni_or_server(self.servername.as_deref(), &self.server),
-            insecure: if self.tls || reality.is_some() {
+            insecure: if self.tls && reality.is_none() {
                 self.skip_cert_verify
             } else {
                 false
@@ -635,6 +733,11 @@ impl MihomoTrojanProxy {
             .as_ref()
             .map(MihomoRealityOpts::to_client_config)
             .transpose()?;
+        ensure!(
+            reality.is_none() || !self.skip_cert_verify,
+            "mihomo Trojan proxy {} sets skip-cert-verify with reality-opts; REALITY authentication does not use it",
+            self.name
+        );
         ensure!(
             self.tls || reality.is_some(),
             "mihomo Trojan proxy {} disables TLS; Trojan requires TLS or REALITY in Aerion",
@@ -754,6 +857,11 @@ impl MihomoHysteria2Proxy {
                 obfs
             );
         }
+        ensure!(
+            self.client_fingerprint.is_none(),
+            "mihomo Hysteria2 proxy {} sets client-fingerprint; Aerion Hysteria2 client does not implement uTLS fingerprints over QUIC",
+            self.name
+        );
         let port = self
             .port
             .with_context(|| format!("mihomo Hysteria2 proxy {} is missing port", self.name))?;
@@ -788,6 +896,19 @@ impl MihomoAnyTlsProxy {
             "mihomo AnyTLS proxy {} disables TLS; AnyTLS requires TLS in Aerion",
             self.name
         );
+        ensure!(
+            !alpn_explicit_empty(self.alpn.as_ref()),
+            "mihomo proxy {} sets explicit empty alpn placeholder; remove alpn or list a protocol",
+            self.name
+        );
+        ensure!(
+            alpn_values(self.alpn.as_ref())
+                .iter()
+                .all(|value| value.eq_ignore_ascii_case("h2")),
+            "mihomo AnyTLS proxy {} sets ALPN {:?}; Aerion AnyTLS client uses h2",
+            self.name,
+            alpn_values(self.alpn.as_ref())
+        );
         Ok(ClientConfig {
             listen,
             server_host: self.server.clone(),
@@ -806,6 +927,8 @@ impl MihomoAnyTlsProxy {
                 self.padding_scheme.clone()
             },
             heartbeat_interval_secs: 30,
+            udp: self.udp,
+            multiplex: smux_anytls_options(&self.name, self.smux.as_ref())?,
         })
     }
 }
@@ -818,12 +941,31 @@ impl MihomoFluxProxy {
             "mihomo Flux proxy {} is missing key",
             self.name
         );
+        ensure!(
+            !alpn_explicit_empty(self.alpn.as_ref()),
+            "mihomo proxy {} sets explicit empty alpn placeholder; remove alpn or list a protocol",
+            self.name
+        );
         self.options.validate()?;
         let default_alpn = alpn_values(self.alpn.as_ref());
         let default_sni = sni_or_server(self.servername.as_deref(), &self.server);
 
         let mut built_channels = Vec::new();
-        if self.channels.is_empty() {
+        if let Some(channels) = &self.channels {
+            // audit29 L16: all-disabled is not a placeholder;
+            // say so instead of the misleading empty message.
+            ensure!(
+                channels.is_empty() || channels.iter().any(|ch| ch.enabled),
+                "mihomo Flux proxy {} has no enabled channels; enable a channel or remove channels",
+                self.name
+            );
+            ensure!(
+                !channels.is_empty() && channels.iter().all(|ch| !ch.is_placeholder()),
+                "mihomo Flux proxy {} sets explicit empty channels placeholder container; remove channels or list a channel",
+                self.name
+            );
+        }
+        if self.channels.as_ref().is_none_or(|c| c.is_empty()) {
             ensure!(
                 self.port > 0,
                 "mihomo Flux proxy {} is missing port",
@@ -866,7 +1008,7 @@ impl MihomoFluxProxy {
             }
         } else {
             let mut used_ports = 0usize;
-            for (idx, wire_ch) in self.channels.iter().cloned().enumerate() {
+            for (idx, wire_ch) in self.channels.iter().flatten().cloned().enumerate() {
                 let remaining = MAX_FLUX_EXPANDED_PORTS.saturating_sub(used_ports);
                 if let Some(mut ch) = wire_ch.into_client_channel(
                     idx,
@@ -914,6 +1056,14 @@ impl MihomoFluxProxy {
 impl MihomoSudokuProxy {
     pub fn to_client_config(&self, listen: SocketAddr) -> Result<SudokuClientConfig> {
         ensure_no_proxy_extra_fields(&format!("mihomo Sudoku proxy {}", self.name), &self.fields)?;
+        // The Sudoku client serves SOCKS UDP associate over the
+        // tunnel (UDP-over-TCP) with no separate gate, so an
+        // explicit `udp: false` cannot be honored silently.
+        ensure!(
+            self.udp,
+            "mihomo Sudoku proxy {} disables UDP; Aerion Sudoku client exposes UDP together with TCP",
+            self.name
+        );
         self.options.validate()?;
         Ok(SudokuClientConfig {
             listen,
@@ -928,6 +1078,26 @@ impl MihomoSudokuProxy {
 impl MihomoMieruProxy {
     pub fn to_client_config(&self, listen: SocketAddr) -> Result<MieruClientConfig> {
         ensure_no_proxy_extra_fields(&format!("mihomo Mieru proxy {}", self.name), &self.fields)?;
+        ensure!(
+            self.multiplexing
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none_or(|value| value.eq_ignore_ascii_case("MULTIPLEXING_LOW")),
+            "mihomo Mieru proxy {} sets multiplexing {:?}; Aerion Mieru client uses the default multiplexing level",
+            self.name,
+            self.multiplexing
+        );
+        ensure!(
+            self.handshake_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none_or(|value| value.eq_ignore_ascii_case("HANDSHAKE_STANDARD")),
+            "mihomo Mieru proxy {} sets handshake-mode {:?}; Aerion Mieru client uses the standard handshake",
+            self.name,
+            self.handshake_mode
+        );
         Ok(MieruClientConfig {
             listen,
             server_host: self.server.clone(),
@@ -939,6 +1109,7 @@ impl MihomoMieruProxy {
             password: self.password.clone(),
             hashed_password: None,
             mtu: 0,
+            udp: self.udp,
             transport: MieruTransport::parse(&self.transport)?,
             traffic_pattern: MieruTrafficPattern::parse_pair(
                 self.traffic_pattern.as_deref(),
@@ -957,6 +1128,40 @@ impl MihomoNaiveProxy {
             "mihomo Naive proxy {} disables TLS; Naive requires TLS in Aerion",
             self.name
         );
+        ensure!(
+            self.client_fingerprint.is_none(),
+            "mihomo Naive proxy {} sets client-fingerprint; Aerion Naive client does not implement uTLS fingerprints",
+            self.name
+        );
+        ensure!(
+            !alpn_explicit_empty(self.alpn.as_ref()),
+            "mihomo proxy {} sets explicit empty alpn placeholder; remove alpn or list a protocol",
+            self.name
+        );
+        ensure!(
+            alpn_values(self.alpn.as_ref())
+                .iter()
+                .all(|value| { value.eq_ignore_ascii_case(if self.quic { "h3" } else { "h2" }) }),
+            "mihomo Naive proxy {} sets ALPN {:?}; Aerion Naive client uses {}",
+            self.name,
+            alpn_values(self.alpn.as_ref()),
+            if self.quic { "h3" } else { "h2" }
+        );
+        // Naive UDP associate requires UDP-over-TCP in Aerion;
+        // udp:true alone used to convert silently and only fail
+        // at associate time (audit13 L-02).
+        let naive_udp_over_tcp = self
+            .udp_over_tcp
+            .as_ref()
+            .map(|options| options.enabled_for("Naive", &self.name))
+            .transpose()?
+            .unwrap_or(false);
+        if self.udp && !naive_udp_over_tcp {
+            tracing::warn!(
+                proxy = %self.name,
+                "mihomo Naive proxy sets udp:true without udp-over-tcp; UDP associate will be refused (enable udp-over-tcp for Naive UDP)"
+            );
+        }
         let quic_cc = self
             .quic_congestion_control
             .as_deref()
@@ -969,7 +1174,10 @@ impl MihomoNaiveProxy {
             server_host: self.server.clone(),
             server_port: self.port.unwrap_or(443),
             username: self.username.clone().unwrap_or_default(),
-            password: self.password.clone().unwrap_or_default(),
+            password: crate::config_compat::common::warn_if_empty_credential(
+                "password",
+                self.password.clone().unwrap_or_default(),
+            ),
             sni: sni_or_server(self.servername.as_deref(), &self.server),
             insecure: self.skip_cert_verify,
             ca_cert_paths: Vec::new(),
@@ -977,12 +1185,8 @@ impl MihomoNaiveProxy {
             disable_system_roots: false,
             pinned_cert_sha256: Vec::new(),
             extra_headers: self.extra_headers.clone().into_iter().collect(),
-            udp_over_tcp: self
-                .udp_over_tcp
-                .as_ref()
-                .map(|options| options.enabled_for("Naive", &self.name))
-                .transpose()?
-                .unwrap_or(false),
+            udp: self.udp,
+            udp_over_tcp: naive_udp_over_tcp,
             quic: self.quic,
             quic_congestion_control: quic_cc,
         })
@@ -1005,6 +1209,11 @@ impl MihomoTuicProxy {
         ensure!(
             !self.reduce_rtt,
             "mihomo TUIC proxy {} enables reduce-rtt; Aerion TUIC client does not expose 0-RTT handshakes",
+            self.name
+        );
+        ensure!(
+            self.client_fingerprint.is_none(),
+            "mihomo TUIC proxy {} sets client-fingerprint; Aerion TUIC client does not implement uTLS fingerprints over QUIC",
             self.name
         );
         ensure!(
@@ -1070,10 +1279,22 @@ impl MihomoTuicProxy {
             udp_relay_mode: self.udp_relay_mode.clone(),
             congestion_control: self.congestion_control.clone(),
             alpn_protocols: alpn_values(self.alpn.as_ref()),
-            heartbeat_interval_secs: self
-                .heartbeat_interval
-                .map(|millis| millis.saturating_add(999) / 1000)
-                .unwrap_or(10),
+            heartbeat_interval_secs: match self.heartbeat_interval {
+                // 0 would spin the heartbeat ticker; mihomo
+                // treats unset as default, explicit 0 is an error.
+                Some(0) => bail!("mihomo TUIC proxy {} sets heartbeat-interval 0", self.name),
+                Some(millis) => {
+                    let secs = (millis.saturating_add(999) / 1000).clamp(1, 3600);
+                    if millis % 1000 != 0 || millis > 3_600_000 {
+                        tracing::warn!(
+                            "mihomo TUIC proxy {} heartbeat-interval {millis}ms rounds/clamps to {secs}s",
+                            self.name
+                        );
+                    }
+                    secs
+                }
+                None => 10,
+            },
         })
     }
 }

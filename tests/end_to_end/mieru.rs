@@ -31,6 +31,7 @@ async fn bulk_with_slow_consumers(transport: MieruTransport) -> Result<()> {
         unused_udp_addr()?
     };
     let server = tokio::spawn(run_mieru_server(MieruServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         username: "bulk".into(),
         password: "secret".into(),
@@ -45,6 +46,7 @@ async fn bulk_with_slow_consumers(transport: MieruTransport) -> Result<()> {
     let client = tokio::spawn(run_mieru_client_listener(
         listener,
         MieruClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".into(),
             server_port: server_addr.port(),
@@ -106,6 +108,7 @@ async fn socks_client_reaches_tcp_target_through_mieru_server() -> Result<()> {
 
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_mieru_server(MieruServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         username: "default".to_string(),
         password: "test-password".to_string(),
@@ -121,6 +124,7 @@ async fn socks_client_reaches_tcp_target_through_mieru_server() -> Result<()> {
     let client_task = tokio::spawn(run_mieru_client_listener(
         client_listener,
         MieruClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".to_string(),
             server_port: server_addr.port(),
@@ -166,6 +170,7 @@ async fn mieru_server_finishes_when_tcp_target_fins() -> Result<()> {
 
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_mieru_server(MieruServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         username: "default".to_string(),
         password: "test-password".to_string(),
@@ -181,6 +186,7 @@ async fn mieru_server_finishes_when_tcp_target_fins() -> Result<()> {
     let client_task = tokio::spawn(run_mieru_client_listener(
         client_listener,
         MieruClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".to_string(),
             server_port: server_addr.port(),
@@ -240,6 +246,7 @@ async fn socks_client_reaches_tcp_target_through_mieru_udp_packet_underlay() -> 
 
     let server_addr = unused_udp_addr()?;
     let server_task = tokio::spawn(run_mieru_server(MieruServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         username: "default".to_string(),
         password: "test-password".to_string(),
@@ -255,6 +262,7 @@ async fn socks_client_reaches_tcp_target_through_mieru_udp_packet_underlay() -> 
     let client_task = tokio::spawn(run_mieru_client_listener(
         client_listener,
         MieruClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".to_string(),
             server_port: server_addr.port(),
@@ -298,6 +306,7 @@ async fn socks_udp_associate_reaches_udp_target_through_mieru_stream() -> Result
 
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_mieru_server(MieruServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         username: "default".to_string(),
         password: "test-password".to_string(),
@@ -313,6 +322,7 @@ async fn socks_udp_associate_reaches_udp_target_through_mieru_stream() -> Result
     let client_task = tokio::spawn(run_mieru_client_listener(
         client_listener,
         MieruClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".to_string(),
             server_port: server_addr.port(),
@@ -374,6 +384,7 @@ async fn socks_udp_associate_reaches_udp_target_through_mieru_packet_underlay() 
 
     let server_addr = unused_udp_addr()?;
     let server_task = tokio::spawn(run_mieru_server(MieruServerConfig {
+        allow_private_destinations: true,
         listen: server_addr,
         username: "default".to_string(),
         password: "test-password".to_string(),
@@ -389,6 +400,7 @@ async fn socks_udp_associate_reaches_udp_target_through_mieru_packet_underlay() 
     let client_task = tokio::spawn(run_mieru_client_listener(
         client_listener,
         MieruClientConfig {
+            udp: true,
             listen: client_addr,
             server_host: "127.0.0.1".to_string(),
             server_port: server_addr.port(),

@@ -36,16 +36,39 @@ impl<K: Eq + Hash + Clone> ReplayCache<K> {
     }
 
     pub(crate) fn check_and_store(&self, key: K) -> Result<(), ReplayError> {
-        let mut entries = self.entries.lock().expect("replay cache lock poisoned");
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         // Read time inside the lock so concurrent insertion order stays monotonic.
         self.insert(&mut entries, key, Instant::now())
+    }
+
+    pub(crate) fn contains_fresh(&self, key: &K) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.prune(&mut entries, Instant::now());
+        entries.keys.contains(key)
+    }
+
+    pub(crate) fn is_empty_after_prune(&self) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.prune(&mut entries, Instant::now());
+        entries.keys.is_empty()
+    }
+
+    fn prune(&self, entries: &mut Entries<K>, now: Instant) {
+        while entries
+            .expiry
+            .front()
+            .is_some_and(|(seen, _)| now.saturating_duration_since(*seen) > self.ttl)
+        {
+            let (_, expired) = entries.expiry.pop_front().unwrap();
+            entries.keys.remove(&expired);
+        }
     }
 
     fn insert(&self, entries: &mut Entries<K>, key: K, now: Instant) -> Result<(), ReplayError> {
         while entries
             .expiry
             .front()
-            .is_some_and(|(seen, _)| now.duration_since(*seen) > self.ttl)
+            .is_some_and(|(seen, _)| now.saturating_duration_since(*seen) > self.ttl)
         {
             let (_, expired) = entries.expiry.pop_front().unwrap();
             entries.keys.remove(&expired);

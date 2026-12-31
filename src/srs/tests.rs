@@ -13,7 +13,9 @@ fn domain_input(domain: &str) -> MatchInput<'_> {
 }
 
 fn set_matches(rules: &[HeadlessRule], domain: &str) -> bool {
-    rules.iter().any(|rule| rule.matches(&domain_input(domain)))
+    rules
+        .iter()
+        .any(|rule| rule.matches(&domain_input(domain)).expect("match"))
 }
 
 #[test]
@@ -136,13 +138,21 @@ fn parses_synthetic_keyword_ip_port_and_logical_rules() {
         port: 80,
         network: RouteNetwork::Tcp,
     };
-    assert!(rules.iter().any(|r| r.matches(&ip_input("203.0.113.7"))));
-    assert!(!rules.iter().any(|r| r.matches(&ip_input("203.0.114.7"))));
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.matches(&ip_input("203.0.113.7")).expect("match"))
+    );
+    assert!(
+        !rules
+            .iter()
+            .any(|r| r.matches(&ip_input("203.0.114.7")).expect("match"))
+    );
     // IPv4-mapped IPv6 must canonicalise into the v4 range.
     assert!(
         rules
             .iter()
-            .any(|r| r.matches(&ip_input("::ffff:203.0.113.7")))
+            .any(|r| r.matches(&ip_input("::ffff:203.0.113.7")).expect("match"))
     );
 }
 
@@ -206,7 +216,12 @@ fn rejects_string_entries_across_items() {
     payload.push(0); // default rule
     payload.push(ITEM_DOMAIN_KEYWORD);
     uvarint(600_000, &mut payload);
-    payload.resize(payload.len() + 600_000, 0); // 600k empty strings
+    // 600k one-char strings (empty keywords are rejected since
+    // audit26 M7, before the budget check this test targets).
+    for _ in 0..600_000 {
+        payload.push(1);
+        payload.push(b'a');
+    }
     payload.push(ITEM_DOMAIN_KEYWORD);
     uvarint(600_000, &mut payload);
     let error = parse_srs(&wrap_srs(&payload, 2)).expect_err("string amplification");
@@ -229,6 +244,41 @@ fn budget_charges_are_cumulative_across_categories() {
         .charge_regex_entries(MAX_TOTAL_REGEX_ENTRIES)
         .unwrap();
     assert!(budget.charge_regex_entries(1).is_err());
+}
+
+#[test]
+fn rejects_regex_judge_work_amplification() {
+    // audit33 M33-2-1: entry count (<=10000) and string
+    // bytes alone did not bound judge work; a high-work
+    // pattern repeated across domain_regex entries must
+    // loud-refuse the file once the pooled aggregate
+    // allowance is spent, not hang loading.
+    let heavy: String = (0..53)
+        .map(|i| format!(r"[\u{{370}}-\u{{{:x}}}]", 0x2fff - i))
+        .collect();
+    let values: Vec<&str> = (0..1000).map(|_| heavy.as_str()).collect();
+    let mut payload = Vec::new();
+    uvarint(1, &mut payload);
+    payload.push(0);
+    payload.push(ITEM_DOMAIN_REGEX);
+    string_list(&values, &mut payload);
+    payload.push(ITEM_FINAL);
+    payload.push(0);
+    let error = parse_srs(&wrap_srs(&payload, 2)).expect_err("judge amplification");
+    assert!(format!("{error:#}").contains("aggregate"), "{error:#}");
+    // Legitimate volume: many simple regex entries load.
+    let simple: Vec<String> = (0..2000)
+        .map(|i| format!(r"^cdn{i}\.example\.net$"))
+        .collect();
+    let values: Vec<&str> = simple.iter().map(String::as_str).collect();
+    let mut payload = Vec::new();
+    uvarint(1, &mut payload);
+    payload.push(0);
+    payload.push(ITEM_DOMAIN_REGEX);
+    string_list(&values, &mut payload);
+    payload.push(ITEM_FINAL);
+    payload.push(0);
+    parse_srs(&wrap_srs(&payload, 2)).expect("simple regex entries load");
 }
 
 #[test]
@@ -279,9 +329,11 @@ fn adguard_wildcard_chain_is_step_bounded() {
     let matcher = AdGuardTrieMatcher {
         set: succinct_set(vec![ANY_LABEL; levels], bitmap),
     };
-    // Long (but valid-length) domain: must fail safe, not hang.
+    // Long (but valid-length) domain: must fail safe, not hang,
+    // and budget exhaustion is undetermined (Err -> route
+    // Block), never a silent "not in set".
     let domain = format!("{}.example.com", "a".repeat(240));
-    assert!(!matcher.matches_domain(&domain));
+    assert!(matcher.matches_domain(&domain).is_err());
 }
 
 #[test]
@@ -294,7 +346,7 @@ fn domain_trie_huge_sibling_list_is_step_bounded() {
     let matcher = DomainTrieMatcher {
         set: succinct_set(vec![b'a'; siblings], bitmap),
     };
-    assert!(!matcher.matches_domain("zzzz.example.com"));
+    assert!(matcher.matches_domain("zzzz.example.com").is_err());
 }
 
 #[test]
@@ -328,4 +380,122 @@ fn ip_range_set_matches_inside_overlapping_ranges() {
     let set = IpRangeSet::new(vec![(v4(0), v4(10)), (v4(20), v4(30))]).unwrap();
     assert_eq!(set.len(), 2);
     assert!(!set.matches_ip(v4(15)));
+}
+
+fn domain_trie_payload(version: u8, leaves: &[u64], bitmap: &[u64], labels: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    uvarint(1, &mut payload);
+    payload.push(0); // default rule
+    payload.push(ITEM_DOMAIN);
+    payload.push(version);
+    uvarint(leaves.len() as u64, &mut payload);
+    for word in leaves {
+        payload.extend_from_slice(&word.to_be_bytes());
+    }
+    uvarint(bitmap.len() as u64, &mut payload);
+    for word in bitmap {
+        payload.extend_from_slice(&word.to_be_bytes());
+    }
+    uvarint(labels.len() as u64, &mut payload);
+    payload.extend_from_slice(labels);
+    payload.push(ITEM_FINAL);
+    payload.push(0);
+    payload
+}
+
+#[test]
+fn rejects_structurally_inconsistent_domain_trie() {
+    // Valid minimal trie: one label `a`, bitmap bits 0,1,1
+    // (edge, root terminator... terminators = labels + 1 = 2),
+    // leaves one word for 2 nodes.
+    let valid = domain_trie_payload(0, &[0b10], &[0b110], b"a");
+    assert!(parse_srs(&wrap_srs(&valid, 2)).is_ok());
+    // Labels/bitmap mismatch: 3 labels but only 2 terminators.
+    let bad = domain_trie_payload(0, &[0], &[0b110], b"abc");
+    assert!(parse_srs(&wrap_srs(&bad, 2)).is_err());
+    // Bitmap with no terminator at all.
+    let bad = domain_trie_payload(0, &[0], &[0], b"a");
+    assert!(parse_srs(&wrap_srs(&bad, 2)).is_err());
+    // Leaves size does not match node count.
+    let bad = domain_trie_payload(0, &[0, 0], &[0b110], b"a");
+    assert!(parse_srs(&wrap_srs(&bad, 2)).is_err());
+    // Non-zero padding after the used bitmap region.
+    let bad = domain_trie_payload(0, &[0b10], &[0b110 | (1 << 40)], b"a");
+    assert!(parse_srs(&wrap_srs(&bad, 2)).is_err());
+    // Future trie version is explicit, not silently misparsed.
+    let bad = domain_trie_payload(9, &[0b10], &[0b110], b"a");
+    assert!(parse_srs(&wrap_srs(&bad, 2)).is_err());
+}
+
+#[test]
+fn ip_cidr_set_matches_via_ranges() {
+    let set = ip_cidr_set(vec![
+        IpCidr::parse("10.0.0.0/8").unwrap(),
+        IpCidr::parse("2001:db8::/32").unwrap(),
+        IpCidr::parse("192.168.1.7").unwrap(),
+    ]);
+    assert!(set.matches_ip("10.20.30.40".parse().unwrap()));
+    assert!(!set.matches_ip("11.0.0.1".parse().unwrap()));
+    assert!(set.matches_ip("2001:db8::1".parse().unwrap()));
+    assert!(!set.matches_ip("2001:db9::1".parse().unwrap()));
+    assert!(set.matches_ip("192.168.1.7".parse().unwrap()));
+    assert!(!set.matches_ip("192.168.1.8".parse().unwrap()));
+}
+
+#[test]
+fn ip_cidr_set_mapped_prefix_below_96_is_exact() {
+    let set = ip_cidr_set(vec![IpCidr::parse("::ffff:10.0.0.0/104").unwrap()]);
+    assert!(set.matches_ip("10.1.2.3".parse().unwrap()));
+    assert!(set.matches_ip("::ffff:10.1.2.3".parse().unwrap()));
+    assert!(!set.matches_ip("11.0.0.1".parse().unwrap()));
+    let wide = ip_cidr_set(vec![IpCidr::parse("::ffff:10.0.0.0/95").unwrap()]);
+    assert!(wide.matches_ip("192.168.1.1".parse().unwrap()));
+    assert!(wide.matches_ip("::fffe:1.2.3.4".parse().unwrap()));
+    assert!(!wide.matches_ip("2001:db8::1".parse().unwrap()));
+}
+
+#[test]
+fn audit27_empty_sets_and_lists_rejected() {
+    // Empty IP set + invert (would be a catch-all).
+    let mut payload = Vec::new();
+    uvarint(1, &mut payload);
+    payload.push(0);
+    payload.push(ITEM_IP_CIDR);
+    payload.push(1); // ip set version
+    payload.extend_from_slice(&0u64.to_be_bytes()); // zero ranges
+    payload.push(ITEM_FINAL);
+    payload.push(1); // invert
+    assert!(parse_srs(&wrap_srs(&payload, 2)).is_err(), "empty ip set");
+
+    // Empty domain trie (labels empty, leaves root bit clear)
+    // beside a real port condition + invert.
+    let mut payload = Vec::new();
+    uvarint(1, &mut payload);
+    payload.push(0);
+    payload.push(ITEM_DOMAIN);
+    payload.push(0); // trie version
+    uvarint(1, &mut payload); // leaves: one word
+    payload.extend_from_slice(&0u64.to_be_bytes());
+    uvarint(1, &mut payload); // label bitmap: one word
+    payload.extend_from_slice(&1u64.to_be_bytes());
+    uvarint(0, &mut payload); // labels: empty
+    payload.push(ITEM_PORT);
+    uvarint(1, &mut payload);
+    payload.extend_from_slice(&443u16.to_be_bytes());
+    payload.push(ITEM_FINAL);
+    payload.push(1);
+    assert!(parse_srs(&wrap_srs(&payload, 2)).is_err(), "empty trie");
+
+    // Empty keyword list beside a real port condition.
+    let mut payload = Vec::new();
+    uvarint(1, &mut payload);
+    payload.push(0);
+    payload.push(ITEM_DOMAIN_KEYWORD);
+    string_list(&[], &mut payload);
+    payload.push(ITEM_PORT);
+    uvarint(1, &mut payload);
+    payload.extend_from_slice(&443u16.to_be_bytes());
+    payload.push(ITEM_FINAL);
+    payload.push(0);
+    assert!(parse_srs(&wrap_srs(&payload, 2)).is_err(), "empty list");
 }

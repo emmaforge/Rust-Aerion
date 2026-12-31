@@ -1,10 +1,11 @@
 use super::crypto::{MieruCipher, check_user_from_hint, mieru_keys_for_password};
 use super::pattern::{MieruTrafficPattern, random_padding};
 use super::{AEAD_OVERHEAD, MieruUserSecret, NONCE_LEN};
-use crate::replay_cache::{ReplayCache, ReplayError};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const METADATA_LEN: usize = 32;
@@ -30,25 +31,97 @@ pub(super) const ACK_CLIENT_TO_SERVER: u8 = 8;
 pub(super) const ACK_SERVER_TO_CLIENT: u8 = 9;
 pub(super) const STATUS_OK: u8 = 0;
 
+/// Replay cache partitioned by authenticated user: one user
+/// minting first-segments/closes cannot fill the global table
+/// and lock every other user out for the TTL.
 pub(super) struct MieruReplayCache {
-    inner: ReplayCache<[u8; 32]>,
+    inner: Mutex<MieruReplayInner>,
 }
+
+#[derive(Default)]
+struct MieruReplayInner {
+    entries: HashMap<([u8; 32], [u8; 32]), Instant>,
+    per_user: HashMap<[u8; 32], usize>,
+    /// Last expired-entry prune; bounds the O(n) retain/recount
+    /// to once a second even under a flood at the quota cap.
+    last_prune: Option<Instant>,
+}
+
+const REPLAY_CACHE_PER_USER_MAX: usize = 8192;
 
 impl MieruReplayCache {
     pub(super) fn new() -> Self {
         Self {
-            inner: ReplayCache::new(REPLAY_CACHE_TTL, REPLAY_CACHE_MAX),
+            inner: Mutex::new(MieruReplayInner::default()),
         }
     }
 
-    pub(super) fn check_and_store(&self, ciphertext: &[u8]) -> Result<()> {
+    pub(super) fn check_and_store(&self, user: &[u8; 32], ciphertext: &[u8]) -> Result<()> {
         let digest: [u8; 32] = Sha256::digest(ciphertext).into();
-        match self.inner.check_and_store(digest) {
-            Ok(()) => Ok(()),
-            Err(ReplayError::Replayed) => bail!("Mieru first-segment replay detected"),
-            Err(ReplayError::Full) => bail!("Mieru replay cache is full"),
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stored_at) = inner.entries.get(&(*user, digest))
+            && now.saturating_duration_since(*stored_at) < REPLAY_CACHE_TTL
+        {
+            bail!("Mieru first-segment replay detected");
         }
+        // Prune expired entries (and recount per-user from what
+        // remains) not only when the global table is full but
+        // also when this user is at its quota: otherwise a user
+        // reconnecting over days, whose entries all expired long
+        // ago, stays quota-blocked until the global table fills.
+        let at_quota = inner
+            .per_user
+            .get(user)
+            .is_some_and(|count| *count >= REPLAY_CACHE_PER_USER_MAX);
+        let prune_due = inner
+            .last_prune
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+        if (inner.entries.len() >= REPLAY_CACHE_MAX || at_quota) && prune_due {
+            inner.last_prune = Some(now);
+            inner
+                .entries
+                .retain(|_, at| now.saturating_duration_since(*at) < REPLAY_CACHE_TTL);
+            inner.per_user.clear();
+            let owners: Vec<_> = inner.entries.keys().map(|(owner, _)| *owner).collect();
+            for owner in owners {
+                *inner.per_user.entry(owner).or_default() += 1;
+            }
+        }
+        ensure!(
+            inner.entries.len() < REPLAY_CACHE_MAX,
+            "Mieru replay cache is full"
+        );
+        let count = inner.per_user.entry(*user).or_default();
+        ensure!(
+            *count < REPLAY_CACHE_PER_USER_MAX,
+            "Mieru replay cache user quota exceeded"
+        );
+        *count += 1;
+        // Replacing an expired entry for the same segment must
+        // not double-count this user.
+        if inner.entries.insert((*user, digest), now).is_some()
+            && let Some(count) = inner.per_user.get_mut(user)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.per_user.remove(user);
+            }
+        }
+        Ok(())
     }
+}
+
+/// Protocols whose exact packet must never be accepted twice:
+/// OPEN (session creation) and the CLOSE requests (a replayed
+/// close would kill a successor session reusing the ID). DATA
+/// duplicates are deduped by sequence and retransmits are
+/// re-encrypted with fresh nonces, so they need no entry.
+pub(super) fn replay_checked_protocol(protocol: u8) -> bool {
+    matches!(
+        protocol,
+        OPEN_SESSION_REQUEST | CLOSE_SESSION_REQUEST | CLOSE_CONN_REQUEST
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -230,7 +303,7 @@ where
             let mut stateful = MieruCipher::new(key, true, user.username.clone(), traffic_pattern);
             let plain = stateful.decrypt(&encrypted_metadata)?;
             let metadata = MieruMetadata::parse(&plain)?;
-            replay.check_and_store(&encrypted_metadata)?;
+            replay.check_and_store(&user.hashed_password, &encrypted_metadata)?;
             let payload = read_mieru_payload(reader, &metadata, &mut stateful).await?;
             return Ok((stateful, user.clone(), MieruSegment { metadata, payload }));
         }
@@ -429,8 +502,9 @@ pub(super) fn decode_mieru_packet_segment_for_server(
         for key in mieru_keys_for_password(&user.hashed_password)? {
             let mut cipher = MieruCipher::new(key, false, user.username.clone(), traffic_pattern);
             if let Ok(segment) = decode_mieru_packet_segment(&mut cipher, packet) {
-                if segment.metadata.protocol() == OPEN_SESSION_REQUEST {
-                    replay.check_and_store(&packet[..PACKET_METADATA_LEN])?;
+                if replay_checked_protocol(segment.metadata.protocol()) {
+                    replay
+                        .check_and_store(&user.hashed_password, &packet[..PACKET_METADATA_LEN])?;
                 }
                 return Ok((segment, user.clone(), cipher));
             }
@@ -444,17 +518,20 @@ pub(super) fn authentication_candidates<'a>(
     nonce: &[u8],
     mandatory: bool,
 ) -> Vec<&'a MieruUserSecret> {
-    let mut hinted = Vec::new();
-    let mut fallback = Vec::new();
-    for user in users {
-        if check_user_from_hint(user.username.as_bytes(), nonce) {
-            hinted.push(user);
-        } else if !mandatory {
-            fallback.push(user);
-        }
+    // Senders always embed the hint for a non-empty username
+    // (it overwrites the nonce pattern), so when any user
+    // hint-matches, trial-decrypting every other user too only
+    // amplifies unauthenticated work by the user count. Fall
+    // back to all users only when no hint matches (legacy
+    // clients without hints), unless hints are mandatory.
+    let hinted: Vec<&MieruUserSecret> = users
+        .iter()
+        .filter(|user| check_user_from_hint(user.username.as_bytes(), nonce))
+        .collect();
+    if !hinted.is_empty() || mandatory {
+        return hinted;
     }
-    hinted.extend(fallback);
-    hinted
+    users.iter().collect()
 }
 
 fn decode_mieru_packet_payload(
@@ -512,3 +589,49 @@ fn unix_minutes() -> Result<u32> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod replay_count_tests {
+    use super::*;
+
+    #[test]
+    fn expired_entries_do_not_block_long_term_reconnects() -> Result<()> {
+        // Simulate days of reconnects: the per-user count sits
+        // at the cap but every entry behind it has expired.
+        let cache = MieruReplayCache::new();
+        let user = [7u8; 32];
+        {
+            let mut inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let old = Instant::now() - REPLAY_CACHE_TTL - Duration::from_secs(60);
+            for i in 0..3u8 {
+                inner.entries.insert((user, [i; 32]), old);
+            }
+            inner.per_user.insert(user, REPLAY_CACHE_PER_USER_MAX);
+        }
+        cache.check_and_store(&user, b"fresh-segment")?;
+        let inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(inner.per_user.get(&user), Some(&1));
+        assert_eq!(inner.entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_expired_entry_does_not_double_count() -> Result<()> {
+        let cache = MieruReplayCache::new();
+        let user = [8u8; 32];
+        cache.check_and_store(&user, b"segment")?;
+        for _ in 0..3 {
+            {
+                let mut inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let old = Instant::now() - REPLAY_CACHE_TTL - Duration::from_secs(60);
+                for at in inner.entries.values_mut() {
+                    *at = old;
+                }
+            }
+            cache.check_and_store(&user, b"segment")?;
+            let inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.per_user.get(&user), Some(&1));
+        }
+        Ok(())
+    }
+}

@@ -16,7 +16,7 @@
 
 use crate::routing::{
     DomainMatcher, DomainSetMatcher, HeadlessDefaultRule, HeadlessRule, IpCidr, IpSetMatcher,
-    PortRange, RouteNetwork, normalize_domain_cow,
+    PortRange, RegexJudgeBudget, RouteNetwork, normalize_domain_cow,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::io::Read;
@@ -69,7 +69,6 @@ const MAX_TOTAL_TRIE_ENTRIES: u64 = 24_000_000;
 const MAX_MATCH_STEPS: usize = 262_144;
 
 /// File-wide counters charged before each allocation they bound.
-#[derive(Default)]
 struct Budget {
     rules: u64,
     entries: u64,
@@ -80,6 +79,28 @@ struct Budget {
     u16_entries: u64,
     ip_ranges: u64,
     trie_entries: u64,
+    /// audit33 M33-2-1: judge work across every
+    /// domain_regex entry in the file, not just the
+    /// per-pattern bound -- entry count alone multiplied
+    /// a crafted pattern's judging cost by up to 10000.
+    judge: RegexJudgeBudget,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            rules: 0,
+            entries: 0,
+            items: 0,
+            string_entries: 0,
+            string_bytes: 0,
+            regex_entries: 0,
+            u16_entries: 0,
+            ip_ranges: 0,
+            trie_entries: 0,
+            judge: RegexJudgeBudget::srs(),
+        }
+    }
 }
 
 impl Budget {
@@ -351,6 +372,12 @@ fn read_rule(reader: &mut Reader<'_>, depth: usize, budget: &mut Budget) -> Resu
                 rules.push(read_rule(reader, depth + 1, budget)?);
             }
             let invert = reader.bool_byte()?;
+            // audit26 M7: empty logical is catch-all/dead.
+            ensure!(!rules.is_empty(), "srs logical rule has no child rules");
+            ensure!(
+                rules.iter().all(|r| r.has_conditions()),
+                "srs logical child rule has no match conditions"
+            );
             Ok(HeadlessRule::Logical {
                 or_mode,
                 rules,
@@ -363,67 +390,121 @@ fn read_rule(reader: &mut Reader<'_>, depth: usize, budget: &mut Budget) -> Resu
 
 fn read_default_rule(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<HeadlessRule> {
     let mut rule = HeadlessDefaultRule::default();
-    for _ in 0..MAX_ITEMS_PER_RULE {
+    let mut item_count = 0usize;
+    let mut seen_items = std::collections::BTreeSet::new();
+    loop {
         let item = reader.byte()?;
         if item != ITEM_FINAL {
+            item_count += 1;
+            ensure!(
+                item_count <= MAX_ITEMS_PER_RULE,
+                "srs default rule exceeds {MAX_ITEMS_PER_RULE} items"
+            );
             budget.charge_item()?;
         }
+        // audit28: duplicate items would OR-merge where
+        // sing-box writes one; refuse the ambiguous file.
+        // Checked after the item is read so budget errors keep
+        // precedence over the duplicate diagnosis.
+        let duplicate_item = item != ITEM_FINAL && !seen_items.insert(item);
         match item {
             ITEM_FINAL => {
                 rule.invert = reader.bool_byte()?;
+                // audit26 M7: empty default rule is catch-all
+                // (inverted: dead); empty sets/keywords alike.
+                ensure!(
+                    rule.has_conditions(),
+                    "srs default rule has no match conditions; refusing catch-all/dead rule"
+                );
                 return Ok(HeadlessRule::Default(Box::new(rule)));
             }
             ITEM_NETWORK => {
-                for value in reader.string_list(budget)? {
+                let values = reader.string_list(budget)?;
+                ensure!(!values.is_empty(), "srs network item is empty");
+                for value in values {
                     rule.networks.push(RouteNetwork::parse(&value)?);
                 }
             }
             ITEM_DOMAIN => {
                 let set = SuccinctSet::read(reader, budget)?;
+                ensure!(!set.is_empty(), "srs domain set is empty");
                 rule.domain_sets.push(Arc::new(DomainTrieMatcher { set }));
             }
             ITEM_ADGUARD_DOMAIN => {
                 let set = SuccinctSet::read(reader, budget)?;
+                ensure!(!set.is_empty(), "srs adguard domain set is empty");
                 rule.domain_sets.push(Arc::new(AdGuardTrieMatcher { set }));
             }
             ITEM_DOMAIN_KEYWORD => {
-                for value in reader.string_list(budget)? {
-                    rule.domains.push(DomainMatcher::keyword(&value));
+                let values = reader.string_list(budget)?;
+                ensure!(!values.is_empty(), "srs domain keyword item is empty");
+                for value in values {
+                    let matcher = DomainMatcher::keyword(&value);
+                    ensure!(!matcher.is_dead(), "srs domain keyword is empty");
+                    rule.domains.push(matcher);
                 }
             }
             ITEM_DOMAIN_REGEX => {
                 let values = reader.string_list(budget)?;
+                ensure!(!values.is_empty(), "srs domain regex item is empty");
                 // Regex compilation is the expensive step; charge
                 // the whole list before compiling the first one.
                 budget.charge_regex_entries(values.len() as u64)?;
                 for value in &values {
-                    rule.domains.push(DomainMatcher::regex(value)?);
+                    rule.domains.push(DomainMatcher::regex_budgeted(
+                        value,
+                        Some(&mut budget.judge),
+                    )?);
                 }
             }
             ITEM_IP_CIDR => {
-                rule.ip_sets.push(Arc::new(read_ip_set(reader, budget)?));
+                let set = read_ip_set(reader, budget)?;
+                ensure!(!set.is_empty(), "srs ip set is empty");
+                // audit30 L30-2-2: binary /0 gets the same
+                // catch-all warn as the text entrance.
+                if set.is_catch_all() {
+                    tracing::warn!("srs ip set is a catch-all (matches every address)");
+                }
+                rule.ip_sets.push(Arc::new(set));
             }
             ITEM_SOURCE_IP_CIDR => {
-                rule.source_ip_sets
-                    .push(Arc::new(read_ip_set(reader, budget)?));
+                let set = read_ip_set(reader, budget)?;
+                ensure!(!set.is_empty(), "srs source ip set is empty");
+                // audit31 L31-2-2 / a6 L4: source /0 warns
+                // with source wording, same as the text
+                // entrance (IpCidr::parse_source).
+                if set.is_catch_all() {
+                    tracing::warn!(
+                        "srs source ip set is a catch-all (matches every source address)"
+                    );
+                }
+                rule.source_ip_sets.push(Arc::new(set));
             }
             ITEM_PORT => {
-                for port in reader.u16_list(budget)? {
+                let values = reader.u16_list(budget)?;
+                ensure!(!values.is_empty(), "srs port item is empty");
+                for port in values {
                     rule.ports.push(PortRange::parse(&port.to_string())?);
                 }
             }
             ITEM_SOURCE_PORT => {
-                for port in reader.u16_list(budget)? {
+                let values = reader.u16_list(budget)?;
+                ensure!(!values.is_empty(), "srs source port item is empty");
+                for port in values {
                     rule.source_ports.push(PortRange::parse(&port.to_string())?);
                 }
             }
             ITEM_PORT_RANGE => {
-                for value in reader.string_list(budget)? {
+                let values = reader.string_list(budget)?;
+                ensure!(!values.is_empty(), "srs port range item is empty");
+                for value in values {
                     rule.ports.push(PortRange::parse(&value)?);
                 }
             }
             ITEM_SOURCE_PORT_RANGE => {
-                for value in reader.string_list(budget)? {
+                let values = reader.string_list(budget)?;
+                ensure!(!values.is_empty(), "srs source port range item is empty");
+                for value in values {
                     rule.source_ports.push(PortRange::parse(&value)?);
                 }
             }
@@ -447,8 +528,8 @@ fn read_default_rule(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<Hea
             }
             other => bail!("unknown srs rule item type {other}"),
         }
+        ensure!(!duplicate_item, "srs default rule repeats item {item}");
     }
-    bail!("srs default rule has more than {MAX_ITEMS_PER_RULE} items")
 }
 
 /// Sorted inclusive address ranges, as written by sing-box's IP
@@ -519,23 +600,46 @@ impl IpRangeSet {
     pub fn is_empty(&self) -> bool {
         self.v4.is_empty() && self.v6.is_empty()
     }
+
+    pub fn is_catch_all(&self) -> bool {
+        self.v4
+            .iter()
+            .any(|(from, to)| *from == 0 && *to == u32::MAX)
+            || self
+                .v6
+                .iter()
+                .any(|(from, to)| *from == 0 && *to == u128::MAX)
+    }
 }
 
 impl IpSetMatcher for IpRangeSet {
+    fn is_empty(&self) -> bool {
+        IpRangeSet::is_empty(self)
+    }
+
     fn matches_ip(&self, ip: IpAddr) -> bool {
         // Ranges are sorted by start; find the last range starting
         // at or before ip and check its end.
-        match canonical_ip(ip) {
-            IpAddr::V4(ip) => {
-                let ip = u32::from(ip);
-                let index = self.v4.partition_point(|(from, _)| *from <= ip);
-                index > 0 && ip <= self.v4[index - 1].1
+        let matches_v4 = |ip: Ipv4Addr| {
+            let ip = u32::from(ip);
+            let index = self.v4.partition_point(|(from, _)| *from <= ip);
+            index > 0 && ip <= self.v4[index - 1].1
+        };
+        let matches_v6 = |ip: Ipv6Addr| {
+            let ip = u128::from(ip);
+            let index = self.v6.partition_point(|(from, _)| *from <= ip);
+            index > 0 && ip <= self.v6[index - 1].1
+        };
+        match (ip, canonical_ip(ip)) {
+            // Deprecated ::a.b.c.d (and mapped forms) canonicalise
+            // to IPv4: judge both spellings, so IPv4 ranges catch
+            // the embedded address and IPv6 ranges covering ::/96
+            // still match the address as written.
+            (IpAddr::V6(original), IpAddr::V4(canonical)) => {
+                matches_v4(canonical) || matches_v6(original)
             }
-            IpAddr::V6(ip) => {
-                let ip = u128::from(ip);
-                let index = self.v6.partition_point(|(from, _)| *from <= ip);
-                index > 0 && ip <= self.v6[index - 1].1
-            }
+            (_, IpAddr::V4(ip)) => matches_v4(ip),
+            (_, IpAddr::V6(ip)) => matches_v6(ip),
         }
     }
 }
@@ -567,6 +671,7 @@ fn read_ip_set(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<IpRangeSe
 
 fn read_ip_addr(reader: &mut Reader<'_>) -> Result<IpAddr> {
     let len = reader.uvarint()?;
+    ensure!(len == 4 || len == 16, "invalid srs IP address length {len}");
     let raw = reader.bytes(len as usize)?;
     match raw.len() {
         4 => Ok(IpAddr::V4(Ipv4Addr::from(
@@ -601,20 +706,111 @@ struct SuccinctSet {
 }
 
 impl SuccinctSet {
+    /// audit27 M4: no labels, or no leaf bit set, means the
+    /// trie contains no domain and can never match.
+    fn is_empty(&self) -> bool {
+        self.labels.is_empty() || self.leaves.iter().all(|word| *word == 0)
+    }
+
     fn read(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<Self> {
-        let _version = reader.byte()?;
+        let version = reader.byte()?;
+        ensure!(
+            version <= 1,
+            "unsupported srs domain trie version {version}"
+        );
         let leaves = read_u64_slice(reader, budget)?;
         let label_bitmap = read_u64_slice(reader, budget)?;
         let labels = read_byte_slice(reader, budget)?;
-        // Structural validation so matching can rely on indices:
-        // every zero bit in the bitmap (within the used region) is a
-        // label, and the bitmap must contain at least one node
-        // terminator. sing-box writes exactly labels.len() zero bits
-        // before the final terminator run.
+        // audit28 L04: labels outside the domain alphabet
+        // (uppercase/control) can never match a normalized
+        // domain; a trie of only those is a semantic dead set.
+        ensure!(
+            labels.iter().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'-' | b'_' | b'.' | b'\r' | b'\n' | b'*' | 0x08)
+                    || *b >= 0x80
+            }),
+            "srs domain trie labels contain bytes no normalized domain can match"
+        );
+        // Structural validation (LOUDS tree invariants, verified
+        // against real sing-box fixtures): every zero bit in the
+        // used bitmap region is one label/edge, every one bit is
+        // one node terminator, and a tree with L edges has L+1
+        // nodes — so ones == labels + 1, the last used bit is a
+        // terminator, padding bits are zero, no prefix has more
+        // terminators than edges + 1, and `leaves` holds exactly
+        // one bit per node. A set violating these is corrupt or
+        // truncated; rejecting it here keeps the caller's
+        // previous rule-set instead of silently under-matching
+        // (which for a block list means silently allowing).
         ensure!(
             !label_bitmap.is_empty(),
             "srs domain trie has an empty label bitmap"
         );
+        let ones: u64 = label_bitmap
+            .iter()
+            .map(|word| u64::from(word.count_ones()))
+            .sum();
+        ensure!(
+            ones == labels.len() as u64 + 1,
+            "srs domain trie is inconsistent: {ones} node terminators for {} labels",
+            labels.len()
+        );
+        let used_bits = labels.len() + ones as usize;
+        ensure!(
+            used_bits <= label_bitmap.len() * 64,
+            "srs domain trie bitmap is too short for its labels"
+        );
+        let bit_at = |index: usize| -> u64 { label_bitmap[index >> 6] & (1u64 << (index & 63)) };
+        ensure!(
+            bit_at(used_bits - 1) != 0,
+            "srs domain trie does not end with a node terminator"
+        );
+        // Padding check is word-wise: a mostly-empty bitmap
+        // with a tiny label set must not turn into a per-bit
+        // scan of the whole allocation.
+        let used_word = used_bits / 64;
+        let used_offset = used_bits % 64;
+        if used_offset != 0 {
+            ensure!(
+                label_bitmap[used_word] >> used_offset == 0,
+                "srs domain trie has non-zero bitmap padding"
+            );
+        }
+        let first_padding_word = if used_offset == 0 {
+            used_word
+        } else {
+            used_word + 1
+        };
+        ensure!(
+            label_bitmap[first_padding_word..]
+                .iter()
+                .all(|word| *word == 0),
+            "srs domain trie has non-zero bitmap padding"
+        );
+        let mut terminators = 0usize;
+        for index in 0..used_bits {
+            if bit_at(index) != 0 {
+                terminators += 1;
+                ensure!(
+                    terminators <= index + 2 - terminators,
+                    "srs domain trie terminators outrun edges at bit {index}"
+                );
+            }
+        }
+        let nodes = labels.len() + 1;
+        ensure!(
+            leaves.len() == nodes.div_ceil(64),
+            "srs domain trie leaves size {} does not match {nodes} nodes",
+            leaves.len()
+        );
+        for index in nodes..leaves.len() * 64 {
+            ensure!(
+                leaves[index >> 6] & (1u64 << (index & 63)) == 0,
+                "srs domain trie has non-zero leaves padding"
+            );
+        }
         let set = Self {
             leaves,
             label_bitmap,
@@ -647,7 +843,7 @@ impl SuccinctSet {
         for (word_index, &word) in self.label_bitmap.iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
-                if seen % 32 == 0 {
+                if seen.is_multiple_of(32) {
                     selects.push((word_index * 64 + bits.trailing_zeros() as usize) as u32);
                 }
                 seen += 1;
@@ -716,7 +912,10 @@ fn read_u64_slice(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<Vec<u6
         count <= MAX_TRIE_WORDS,
         "srs trie slice of {count} words is too large"
     );
-    budget.charge_trie_entries(count)?;
+    // A u64 word also carries a u32 rank entry (plus select
+    // share) in the built set; charge 2 entries per word so the
+    // budget tracks resident bytes, not just element count.
+    budget.charge_trie_entries(count.saturating_mul(2))?;
     let mut values = Vec::with_capacity(reader.capacity(count, 8));
     for _ in 0..count {
         let raw = reader.bytes(8)?;
@@ -795,30 +994,32 @@ pub struct DomainTrieMatcher {
 }
 
 impl DomainTrieMatcher {
-    fn has(&self, key: &[u8], budget: &mut usize) -> bool {
+    fn has(&self, key: &[u8], budget: &mut usize) -> Result<bool> {
         let set = &self.set;
         let mut node_id = 0usize;
         let mut bm_index = 0usize;
         for &current in key {
             loop {
                 if !spend_step(budget) {
-                    return false;
+                    return Err(anyhow::anyhow!(
+                        "rule-set domain match budget exhausted; membership undetermined"
+                    ));
                 }
                 if set.bit(&set.label_bitmap, bm_index) != 0 {
-                    return false;
+                    return Ok(false);
                 }
                 let Some(label) = set.label_at(bm_index, node_id) else {
-                    return false;
+                    return Ok(false);
                 };
                 if label == PREFIX_LABEL {
-                    return true;
+                    return Ok(true);
                 }
                 if label == ROOT_LABEL {
                     let Some(next_node) = set.count_zeros_before(bm_index + 1) else {
-                        return false;
+                        return Ok(false);
                     };
                     if current == b'.' && set.bit(&set.leaves, next_node) != 0 {
-                        return true;
+                        return Ok(true);
                     }
                 }
                 if label == current {
@@ -826,53 +1027,64 @@ impl DomainTrieMatcher {
                 }
                 bm_index += 1;
                 if bm_index > set.label_bitmap.len() * 64 {
-                    return false;
+                    return Ok(false);
                 }
             }
             let Some(next_node) = set.count_zeros_before(bm_index + 1) else {
-                return false;
+                return Ok(false);
             };
             node_id = next_node;
             if node_id == 0 {
-                return false;
+                return Ok(false);
             }
             let Some(selected) = set.select_one(node_id - 1) else {
-                return false;
+                return Ok(false);
             };
             bm_index = selected + 1;
         }
         if set.bit(&set.leaves, node_id) != 0 {
-            return true;
+            return Ok(true);
         }
         loop {
             if !spend_step(budget) {
-                return false;
+                return Err(anyhow::anyhow!(
+                    "rule-set domain match budget exhausted; membership undetermined"
+                ));
             }
             if set.bit(&set.label_bitmap, bm_index) != 0 {
-                return false;
+                return Ok(false);
             }
             let Some(label) = set.label_at(bm_index, node_id) else {
-                return false;
+                return Ok(false);
             };
             if label == PREFIX_LABEL || label == ROOT_LABEL {
-                return true;
+                return Ok(true);
             }
             bm_index += 1;
             if bm_index > set.label_bitmap.len() * 64 {
-                return false;
+                return Ok(false);
             }
         }
     }
 }
 
 impl DomainSetMatcher for DomainTrieMatcher {
-    fn matches_domain(&self, domain: &str) -> bool {
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    fn matches_domain(&self, domain: &str) -> Result<bool> {
         let key = reverse_domain(&normalize_domain_cow(domain));
         // A valid domain is at most 253 bytes; anything far beyond
         // that cannot match a real entry and must not turn matching
         // into per-byte work over an attacker-sized string.
         if key.len() > 1024 {
-            return false;
+            // Far beyond any valid domain: membership is
+            // undetermined, not "absent" (a wildcard entry
+            // could match it) — fail closed upstream.
+            return Err(anyhow::anyhow!(
+                "rule-set domain match input too long; membership undetermined"
+            ));
         }
         let mut budget = MAX_MATCH_STEPS;
         self.has(&key, &mut budget)
@@ -893,14 +1105,16 @@ impl AdGuardTrieMatcher {
         bm_index: usize,
         depth: usize,
         budget: &mut usize,
-    ) -> bool {
+    ) -> Result<bool> {
         const MAX_DEPTH: usize = 100;
         // Total call/step budget shared by the whole match
         // (including suffix-label retries): chained `*`/`\x08`
         // wildcards otherwise branch over every key position at
         // every level — exponential in the domain length.
         if depth > MAX_DEPTH || !spend_step(budget) {
-            return false;
+            return Err(anyhow::anyhow!(
+                "rule-set domain match budget exhausted; membership undetermined"
+            ));
         }
         let set = &self.set;
         let mut node_id = node_id;
@@ -908,23 +1122,25 @@ impl AdGuardTrieMatcher {
         for (i, &current) in key.iter().enumerate() {
             loop {
                 if !spend_step(budget) {
-                    return false;
+                    return Err(anyhow::anyhow!(
+                        "rule-set domain match budget exhausted; membership undetermined"
+                    ));
                 }
                 if set.bit(&set.label_bitmap, bm_index) != 0 {
-                    return false;
+                    return Ok(false);
                 }
                 let Some(label) = set.label_at(bm_index, node_id) else {
-                    return false;
+                    return Ok(false);
                 };
                 if label == PREFIX_LABEL {
-                    return true;
+                    return Ok(true);
                 }
                 if label == ROOT_LABEL {
                     let Some(next_node) = set.count_zeros_before(bm_index + 1) else {
-                        return false;
+                        return Ok(false);
                     };
                     if current == b'.' && set.bit(&set.leaves, next_node) != 0 {
-                        return true;
+                        return Ok(true);
                     }
                 }
                 if label == current {
@@ -932,112 +1148,164 @@ impl AdGuardTrieMatcher {
                 }
                 if label == ANY_LABEL || label == SUFFIX_LABEL {
                     let Some(next_node) = set.count_zeros_before(bm_index + 1) else {
-                        return false;
+                        return Ok(false);
                     };
                     if next_node == 0 {
-                        return false;
+                        return Ok(false);
                     }
                     let Some(selected) = set.select_one(next_node - 1) else {
-                        return false;
+                        return Ok(false);
                     };
                     let next_bm = selected + 1;
                     for j in i..=key.len() {
-                        if self.has(&key[j..], next_node, next_bm, depth + 1, budget) {
-                            return true;
+                        if self.has(&key[j..], next_node, next_bm, depth + 1, budget)? {
+                            return Ok(true);
                         }
                     }
                 }
                 bm_index += 1;
                 if bm_index > set.label_bitmap.len() * 64 {
-                    return false;
+                    return Ok(false);
                 }
             }
             let Some(next_node) = set.count_zeros_before(bm_index + 1) else {
-                return false;
+                return Ok(false);
             };
             node_id = next_node;
             if node_id == 0 {
-                return false;
+                return Ok(false);
             }
             let Some(selected) = set.select_one(node_id - 1) else {
-                return false;
+                return Ok(false);
             };
             bm_index = selected + 1;
         }
         if set.bit(&set.leaves, node_id) != 0 {
-            return true;
+            return Ok(true);
         }
         loop {
             if !spend_step(budget) {
-                return false;
+                return Err(anyhow::anyhow!(
+                    "rule-set domain match budget exhausted; membership undetermined"
+                ));
             }
             if set.bit(&set.label_bitmap, bm_index) != 0 {
-                return false;
+                return Ok(false);
             }
             let Some(label) = set.label_at(bm_index, node_id) else {
-                return false;
+                return Ok(false);
             };
             if label == PREFIX_LABEL || label == ROOT_LABEL || label == SUFFIX_LABEL {
-                return true;
+                return Ok(true);
             }
             if label == ANY_LABEL {
                 let Some(next_node) = set.count_zeros_before(bm_index + 1) else {
-                    return false;
+                    return Ok(false);
                 };
                 if next_node == 0 {
-                    return false;
+                    return Ok(false);
                 }
                 let Some(selected) = set.select_one(next_node - 1) else {
-                    return false;
+                    return Ok(false);
                 };
                 return self.has(&[], next_node, selected + 1, depth + 1, budget);
             }
             bm_index += 1;
             if bm_index > set.label_bitmap.len() * 64 {
-                return false;
+                return Ok(false);
             }
         }
     }
 }
 
 impl DomainSetMatcher for AdGuardTrieMatcher {
-    fn matches_domain(&self, domain: &str) -> bool {
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    fn matches_domain(&self, domain: &str) -> Result<bool> {
         let key = reverse_domain(&normalize_domain_cow(domain));
         if key.len() > 1024 {
-            return false;
+            return Err(anyhow::anyhow!(
+                "rule-set domain match input too long; membership undetermined"
+            ));
         }
         let mut budget = MAX_MATCH_STEPS;
-        if self.has(&key, 0, 0, 0, &mut budget) {
-            return true;
+        if self.has(&key, 0, 0, 0, &mut budget)? {
+            return Ok(true);
         }
         // sing-box retries with a suffix label at each label boundary.
         let mut offset = 0;
+        let mut candidate = Vec::with_capacity(key.len() + 1);
         loop {
-            let mut candidate = Vec::with_capacity(key.len() - offset + 1);
+            candidate.clear();
             candidate.push(SUFFIX_LABEL);
             candidate.extend_from_slice(&key[offset..]);
-            if self.has(&candidate, 0, 0, 0, &mut budget) {
-                return true;
+            if self.has(&candidate, 0, 0, 0, &mut budget)? {
+                return Ok(true);
             }
             match key[offset..].iter().position(|b| *b == b'.') {
                 Some(index) => offset += index + 1,
-                None => return false,
+                None => return Ok(false),
             }
         }
     }
 }
 
-/// Build a CIDR list matcher set from parsed prefixes (geoip text).
+/// Build a CIDR list matcher set from parsed prefixes (geoip
+/// text). Converted to coalesced ranges so matching is a binary
+/// search, not a linear scan over every prefix per packet.
 pub fn ip_cidr_set(cidrs: Vec<IpCidr>) -> Arc<dyn IpSetMatcher> {
-    #[derive(Debug)]
-    struct CidrSet(Vec<IpCidr>);
-    impl IpSetMatcher for CidrSet {
-        fn matches_ip(&self, ip: IpAddr) -> bool {
-            let ip = canonical_ip(ip);
-            self.0.iter().any(|cidr| cidr.contains(ip))
+    // Build ranges in unified 128-bit space (see
+    // `IpCidr::range128`): the v6 range as-is, plus its
+    // intersection with the IPv4-mapped block as a v4 range
+    // (mapped addresses canonicalise to v4 at match time). The
+    // previous saturating_sub(96) form expanded a mapped CIDR
+    // with prefix < 96 to a v4 /0 and lost the non-mapped part.
+    const MAPPED_FROM: u128 = 0xffff_0000_0000;
+    const MAPPED_TO: u128 = 0xffff_ffff_ffff;
+    let mut ranges = Vec::with_capacity(cidrs.len() * 2);
+    for cidr in &cidrs {
+        let (from, to) = cidr.range128();
+        if cidr.network().is_ipv6() {
+            ranges.push((
+                IpAddr::V6(Ipv6Addr::from(from)),
+                IpAddr::V6(Ipv6Addr::from(to)),
+            ));
+        }
+        let v4_from = from.max(MAPPED_FROM);
+        let v4_to = to.min(MAPPED_TO);
+        if v4_from <= v4_to {
+            ranges.push((
+                IpAddr::V4(Ipv4Addr::from((v4_from - MAPPED_FROM) as u32)),
+                IpAddr::V4(Ipv4Addr::from((v4_to - MAPPED_FROM) as u32)),
+            ));
         }
     }
-    Arc::new(CidrSet(cidrs))
+    match IpRangeSet::new(ranges) {
+        Ok(set) => Arc::new(set),
+        Err(_) => {
+            // Ranges built above are always valid; keep a linear
+            // fallback rather than panicking on a logic error.
+            #[derive(Debug)]
+            struct CidrSet(Vec<IpCidr>);
+            impl IpSetMatcher for CidrSet {
+                fn is_empty(&self) -> bool {
+                    self.0.is_empty()
+                }
+
+                fn matches_ip(&self, ip: IpAddr) -> bool {
+                    // Both spellings for ::a.b.c.d forms (see
+                    // IpRangeSet::matches_ip).
+                    let canonical = canonical_ip(ip);
+                    self.0
+                        .iter()
+                        .any(|cidr| cidr.contains(canonical) || cidr.contains(ip))
+                }
+            }
+            Arc::new(CidrSet(cidrs))
+        }
+    }
 }
 
 #[cfg(test)]

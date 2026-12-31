@@ -23,7 +23,7 @@ use ring::hkdf::{self, KeyType, Salt};
 use std::any::Any;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // ---------- BoringSSL FFI (QUIC hooks not exposed by boring-sys) ----------
 
@@ -85,10 +85,19 @@ unsafe extern "C" {
     fn ERR_error_string_n(err: u32, buf: *mut c_char, len: usize);
 }
 
-fn ex_index() -> c_int {
+fn ex_index() -> Option<c_int> {
     static INDEX: std::sync::OnceLock<c_int> = std::sync::OnceLock::new();
-    *INDEX.get_or_init(|| unsafe { SSL_get_ex_new_index(0, ptr::null_mut(), None, None, None) })
+    let index = *INDEX
+        .get_or_init(|| unsafe { SSL_get_ex_new_index(0, ptr::null_mut(), None, None, None) });
+    // -1 is BoringSSL's failure return; using it as an ex-data
+    // index would corrupt unrelated ex-data slots.
+    (index >= 0).then_some(index)
 }
+
+/// Per-level cap on queued outgoing handshake bytes. A server
+/// flight (cert chain + ticket) is far below this; the cap only
+/// bounds a misbehaving/compromised BoringSSL callback stream.
+const MAX_OUTGOING_HANDSHAKE_BYTES: usize = 256 * 1024;
 
 fn last_error() -> String {
     unsafe {
@@ -160,16 +169,27 @@ fn expand_label(cipher: Cipher, secret: &[u8], label: &str, out_len: usize) -> V
     info.extend_from_slice(full_label.as_bytes());
     info.push(0); // empty context
     let mut out = vec![0u8; out_len];
-    prk.expand(&[&info], SecretLen(out_len))
-        .expect("hkdf expand")
-        .fill(&mut out)
-        .expect("hkdf fill");
+    // out_len is at most 32 here, far below HKDF's limit, so
+    // failure is unreachable; degrade to zero keys (handshake
+    // fails) rather than panic in a connection task.
+    match prk.expand(&[&info], SecretLen(out_len)) {
+        Ok(okm) => {
+            if okm.fill(&mut out).is_err() {
+                tracing::error!("QUIC HKDF expand fill failed; handshake will fail closed");
+                out.fill(0);
+            }
+        }
+        Err(_) => {
+            tracing::error!("QUIC HKDF expand failed; handshake will fail closed");
+        }
+    }
     out
 }
 
 struct BoringPacketKey {
     key: LessSafeKey,
     iv: [u8; 12],
+    cipher: Cipher,
 }
 
 impl BoringPacketKey {
@@ -184,14 +204,24 @@ impl BoringPacketKey {
 
 impl PacketKey for BoringPacketKey {
     fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
-        let (header, payload) = buf.split_at_mut(header_len);
         let tag_len = aead::MAX_TAG_LEN;
+        // quinn guarantees header + tag room; never panic on a
+        // short buffer from a future caller.
+        if buf.len() < header_len.saturating_add(tag_len) {
+            tracing::error!("QUIC packet key encrypt buffer too short; zeroing (fail closed)");
+            buf.fill(0);
+            return;
+        }
+        let (header, payload) = buf.split_at_mut(header_len);
         let (plaintext, tag_slot) = payload.split_at_mut(payload.len() - tag_len);
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(self.nonce(packet), Aad::from(&*header), plaintext)
-            .expect("packet seal");
-        tag_slot.copy_from_slice(tag.as_ref());
+        match self.key.seal_in_place_separate_tag(
+            self.nonce(packet),
+            Aad::from(&*header),
+            plaintext,
+        ) {
+            Ok(tag) => tag_slot.copy_from_slice(tag.as_ref()),
+            Err(_) => tag_slot.fill(0),
+        }
     }
     fn decrypt(
         &self,
@@ -211,11 +241,21 @@ impl PacketKey for BoringPacketKey {
         aead::MAX_TAG_LEN
     }
     fn confidentiality_limit(&self) -> u64 {
-        // RFC 9001 §6.6 / AEAD limits, same order as quinn's ring impl.
-        1 << 23
+        // RFC 9001 §6.6: AES-GCM 2^23 packets; ChaCha20-Poly1305
+        // has no practical confidentiality limit (use 2^62-ish
+        // bound quinn uses via u64::MAX/4 style caps).
+        match self.cipher {
+            Cipher::ChaCha20Poly1305 => 1 << 62,
+            _ => 1 << 23,
+        }
     }
     fn integrity_limit(&self) -> u64 {
-        1 << 52
+        // RFC 9001 §6.6: AES-GCM 2^52, ChaCha20-Poly1305 2^36
+        // failed decryption attempts.
+        match self.cipher {
+            Cipher::ChaCha20Poly1305 => 1 << 36,
+            _ => 1 << 52,
+        }
     }
 }
 
@@ -226,6 +266,9 @@ struct BoringHeaderKey {
 
 impl BoringHeaderKey {
     fn mask(&self, sample: &[u8]) -> [u8; 5] {
+        if sample.len() < 16 || self.key.len() != self.cipher.key_len() {
+            return [0; 5];
+        }
         match self.cipher {
             Cipher::ChaCha20Poly1305 => {
                 // ChaCha20 block with counter = sample[0..4] LE,
@@ -241,10 +284,10 @@ impl BoringHeaderKey {
                 let mut block = aes::Block::clone_from_slice(&sample[..16]);
                 match self.cipher {
                     Cipher::Aes128Gcm => aes::Aes128::new_from_slice(&self.key)
-                        .unwrap()
+                        .expect("key length checked")
                         .encrypt_block(&mut block),
                     _ => aes::Aes256::new_from_slice(&self.key)
-                        .unwrap()
+                        .expect("key length checked")
                         .encrypt_block(&mut block),
                 }
                 block[..5].try_into().unwrap()
@@ -286,6 +329,9 @@ impl HeaderKey for BoringHeaderKey {
 }
 
 fn chacha20_block(key: &[u8], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    if key.len() < 32 {
+        return [0; 64];
+    }
     fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
         s[a] = s[a].wrapping_add(s[b]);
         s[d] = (s[d] ^ s[a]).rotate_left(16);
@@ -327,9 +373,13 @@ fn keys_from_secret(cipher: Cipher, secret: &[u8]) -> (Box<dyn HeaderKey>, Box<d
     let key = expand_label(cipher, secret, "quic key", cipher.key_len());
     let iv = expand_label(cipher, secret, "quic iv", 12);
     let hp = expand_label(cipher, secret, "quic hp", cipher.key_len());
+    let unbound = UnboundKey::new(cipher.aead(), &key).unwrap_or_else(|_| {
+        UnboundKey::new(cipher.aead(), &vec![0u8; cipher.key_len()]).expect("zero key length")
+    });
     let packet = BoringPacketKey {
-        key: LessSafeKey::new(UnboundKey::new(cipher.aead(), &key).expect("aead key")),
-        iv: iv.try_into().unwrap(),
+        key: LessSafeKey::new(unbound),
+        iv: iv.try_into().unwrap_or([0; 12]),
+        cipher,
     };
     let header = BoringHeaderKey { cipher, key: hp };
     (Box::new(header), Box::new(packet))
@@ -350,10 +400,24 @@ fn initial_secrets(dst_cid: &[u8]) -> (Vec<u8>, Vec<u8>) {
         info.extend_from_slice(full.as_bytes());
         info.push(0);
         let mut out = vec![0u8; 32];
-        prk.expand(&[&info], SecretLen(32))
-            .unwrap()
-            .fill(&mut out)
-            .unwrap();
+        // 32 bytes is far below HKDF's limit; failure is
+        // unreachable, but never silently zero: log and let the
+        // handshake fail closed on wrong keys.
+        match prk.expand(&[&info], SecretLen(32)) {
+            Ok(okm) => {
+                if okm.fill(&mut out).is_err() {
+                    tracing::error!(
+                        "QUIC initial-secret HKDF fill failed; handshake will fail closed"
+                    );
+                    out.fill(0);
+                }
+            }
+            Err(_) => {
+                tracing::error!(
+                    "QUIC initial-secret HKDF expand failed; handshake will fail closed"
+                );
+            }
+        }
         out
     };
     (expand("client in"), expand("server in"))
@@ -388,20 +452,20 @@ fn retry_tag(orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
     const NONCE: [u8; 12] = [
         0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
     ];
-    let key = LessSafeKey::new(UnboundKey::new(&aead::AES_128_GCM, &KEY).unwrap());
+    let key = LessSafeKey::new(UnboundKey::new(&aead::AES_128_GCM, &KEY).expect("fixed retry key"));
     let mut aad = Vec::with_capacity(1 + orig_dst_cid.len() + packet.len());
     aad.push(orig_dst_cid.len() as u8);
     aad.extend_from_slice(orig_dst_cid);
     aad.extend_from_slice(packet);
     let mut empty: [u8; 0] = [];
-    let tag = key
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(NONCE),
-            Aad::from(&aad),
-            &mut empty,
-        )
-        .expect("retry tag");
-    tag.as_ref().try_into().unwrap()
+    match key.seal_in_place_separate_tag(
+        Nonce::assume_unique_for_key(NONCE),
+        Aad::from(&aad),
+        &mut empty,
+    ) {
+        Ok(tag) => tag.as_ref().try_into().unwrap_or([0; 16]),
+        Err(_) => [0; 16],
+    }
 }
 
 // ---------- Session state shared with BoringSSL callbacks ----------
@@ -431,12 +495,26 @@ fn level_slot(level: c_int) -> Option<usize> {
 }
 
 unsafe fn state_mut<'a>(ssl: *mut c_void) -> Option<&'a mut CallbackState> {
-    let ptr = unsafe { SSL_get_ex_data(ssl, ex_index()) } as *mut CallbackState;
+    if ssl.is_null() {
+        return None;
+    }
+    let ptr = unsafe { SSL_get_ex_data(ssl, ex_index()?) } as *mut CallbackState;
     if ptr.is_null() {
         None
     } else {
         Some(unsafe { &mut *ptr })
     }
+}
+
+fn valid_secret(cipher: Cipher, secret: *const u8, secret_len: usize) -> Option<Vec<u8>> {
+    let expected = match cipher {
+        Cipher::Aes256Gcm => 48,
+        _ => 32,
+    };
+    if secret.is_null() || secret_len != expected {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(secret, secret_len) }.to_vec())
 }
 
 unsafe extern "C" fn cb_set_read_secret(
@@ -453,7 +531,9 @@ unsafe extern "C" fn cb_set_read_secret(
     let Some(cipher) = Cipher::from_id(cipher_id) else {
         return 0;
     };
-    let secret = unsafe { std::slice::from_raw_parts(secret, secret_len) }.to_vec();
+    let Some(secret) = valid_secret(cipher, secret, secret_len) else {
+        return 0;
+    };
     match level {
         LEVEL_HANDSHAKE => state.handshake.read = Some((cipher, secret)),
         LEVEL_APPLICATION => state.application.read = Some((cipher, secret)),
@@ -479,7 +559,9 @@ unsafe extern "C" fn cb_set_write_secret(
     let Some(cipher) = Cipher::from_id(cipher_id) else {
         return 0;
     };
-    let secret = unsafe { std::slice::from_raw_parts(secret, secret_len) }.to_vec();
+    let Some(secret) = valid_secret(cipher, secret, secret_len) else {
+        return 0;
+    };
     match level {
         LEVEL_HANDSHAKE => state.handshake.write = Some((cipher, secret)),
         LEVEL_APPLICATION => state.application.write = Some((cipher, secret)),
@@ -500,7 +582,14 @@ unsafe extern "C" fn cb_add_handshake_data(
     let Some(slot) = level_slot(level) else {
         return 0;
     };
-    state.outgoing[slot].extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    if (data.is_null() && len > 0)
+        || state.outgoing[slot].len().saturating_add(len) > MAX_OUTGOING_HANDSHAKE_BYTES
+    {
+        return 0;
+    }
+    if len > 0 {
+        state.outgoing[slot].extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    }
     1
 }
 
@@ -552,6 +641,9 @@ impl quinn::crypto::ServerConfig for BoringQuicServerConfig {
         Ok(initial_keys(dst_cid, Side::Server))
     }
     fn retry_tag(&self, _version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
+        // Only QUIC v1 reaches here: initial_keys rejects other
+        // versions, and quinn asks for a retry tag only for a
+        // version it accepted. v2 salts/tags are not implemented.
         retry_tag(orig_dst_cid, packet)
     }
     fn start_session(
@@ -569,7 +661,106 @@ pub struct BoringHandshakeData {
     pub ech_accepted: bool,
 }
 
+/// Tracks which encryption level incoming handshake bytes belong
+/// to by TLS handshake message type, instead of guessing from
+/// local state alone: a retransmitted Finished arriving after
+/// `SSL_is_init_finished` (or a ClientHello retransmit after
+/// handshake keys exist) would otherwise be fed at the wrong
+/// level and kill the connection. quinn delivers crypto-stream
+/// bytes in order per space, so messages arrive sequentially;
+/// a chunk may continue a previous message or split a header,
+/// both tracked here.
+#[derive(Default)]
+struct ReadLevelTracker {
+    /// Bytes remaining in the current handshake message body.
+    remaining: usize,
+    /// Level of the current message.
+    level: c_int,
+    /// Partial 4-byte handshake header buffered across chunks.
+    header: [u8; 4],
+    header_len: usize,
+}
+
+impl ReadLevelTracker {
+    fn level_for_message(msg_type: u8) -> Option<c_int> {
+        match msg_type {
+            // ClientHello: Initial space.
+            1 => Some(LEVEL_INITIAL),
+            // Certificate / CertificateVerify / Finished:
+            // Handshake space.
+            11 | 15 | 20 => Some(LEVEL_HANDSHAKE),
+            // NewSessionTicket / KeyUpdate: application space
+            // (client only sends KeyUpdate post-handshake).
+            4 | 24 => Some(LEVEL_APPLICATION),
+            _ => None,
+        }
+    }
+
+    /// Level for this chunk; `fallback` is the state-inferred
+    /// level used when the message type is unknown. The chunk's
+    /// level is its first message's level (a chunk spanning two
+    /// spaces cannot occur: quinn delivers per-space crypto
+    /// streams separately); later messages in the chunk only
+    /// update the tracker for the next chunk.
+    fn level_for_chunk(&mut self, buf: &[u8], fallback: c_int) -> c_int {
+        if buf.is_empty() {
+            return fallback;
+        }
+        let chunk_level = if self.remaining > 0 || self.header_len > 0 {
+            // Continuation of the previous message/header.
+            self.level
+        } else {
+            let level = Self::level_for_message(buf[0]).unwrap_or(fallback);
+            self.level = level;
+            level
+        };
+        self.consume(buf);
+        chunk_level
+    }
+
+    fn consume(&mut self, buf: &[u8]) {
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            if self.remaining > 0 {
+                let take = self.remaining.min(buf.len() - offset);
+                self.remaining -= take;
+                offset += take;
+                continue;
+            }
+            while self.header_len < 4 && offset < buf.len() {
+                self.header[self.header_len] = buf[offset];
+                self.header_len += 1;
+                offset += 1;
+            }
+            if self.header_len == 1
+                && let Some(level) = Self::level_for_message(self.header[0])
+            {
+                self.level = level;
+            }
+            if self.header_len < 4 {
+                break;
+            }
+            self.remaining = (usize::from(self.header[1]) << 16)
+                | (usize::from(self.header[2]) << 8)
+                | usize::from(self.header[3]);
+            self.header_len = 0;
+        }
+    }
+}
+
+/// Session state behind a Mutex: quinn requires Session:
+/// Send + Sync, but an SSL object must never be driven
+/// concurrently. Every Session method locks `inner`, so
+/// concurrent calls serialize; BoringSSL callbacks run on the
+/// thread holding the lock and touch CallbackState directly
+/// through ex-data (they must not re-lock).
 struct BoringSession {
+    inner: Mutex<BoringSessionInner>,
+}
+
+type AppSecrets = ((Cipher, Vec<u8>), (Cipher, Vec<u8>));
+
+struct BoringSessionInner {
     ssl: *mut c_void,
     state: Box<CallbackState>,
     /// Next write stage: 0 initial, 1 handshake, 2 data.
@@ -577,53 +768,72 @@ struct BoringSession {
     got_handshake_data: bool,
     logged_ech: bool,
     /// Current 1-RTT secrets for key updates.
-    app_secrets: Option<((Cipher, Vec<u8>), (Cipher, Vec<u8>))>, // (local write, remote read)
+    app_secrets: Option<AppSecrets>, // (local write, remote read)
+    read_levels: ReadLevelTracker,
 }
 
-// A session is only driven from one quinn connection task; the
-// SSL object itself is not shared across threads concurrently.
-unsafe impl Send for BoringSession {}
-unsafe impl Sync for BoringSession {}
+// The inner SSL object moves between threads only under the
+// Mutex above; it is never Sync on its own.
+unsafe impl Send for BoringSessionInner {}
 
 impl BoringSession {
     fn new(ctx: &boring::ssl::SslContext, params: &TransportParameters) -> Self {
+        // quinn's start_session cannot fail, so construction
+        // failure yields an inert session (ssl = null) whose
+        // read_handshake returns a crypto error, instead of
+        // panicking a connection task.
         let mut state = Box::new(CallbackState::default());
-        let ssl = unsafe { SSL_new(ctx.as_ptr() as *mut c_void) };
-        assert!(!ssl.is_null(), "SSL_new failed: {}", last_error());
-        unsafe {
-            SSL_set_ex_data(
-                ssl,
-                ex_index(),
-                &mut *state as *mut CallbackState as *mut c_void,
-            );
-            SSL_set_accept_state(ssl);
-            assert_eq!(
-                SSL_set_quic_method(ssl, &QUIC_METHOD),
-                1,
-                "SSL_set_quic_method failed: {}",
-                last_error()
-            );
+        let mut ssl = unsafe { SSL_new(ctx.as_ptr() as *mut c_void) };
+        let mut ok = !ssl.is_null() && ex_index().is_some();
+        if ok {
             let mut encoded = Vec::new();
             params.write(&mut encoded);
-            assert_eq!(
-                SSL_set_quic_transport_params(ssl, encoded.as_ptr(), encoded.len()),
-                1,
-                "SSL_set_quic_transport_params failed: {}",
-                last_error()
-            );
+            ok = unsafe {
+                SSL_set_ex_data(
+                    ssl,
+                    ex_index().expect("checked above"),
+                    &mut *state as *mut CallbackState as *mut c_void,
+                ) == 1
+                    && SSL_set_quic_method(ssl, &QUIC_METHOD) == 1
+                    && SSL_set_quic_transport_params(ssl, encoded.as_ptr(), encoded.len()) == 1
+            };
+            if ok {
+                unsafe { SSL_set_accept_state(ssl) };
+            }
+        }
+        if !ok {
+            tracing::error!("BoringSSL QUIC session setup failed: {}", last_error());
+            if !ssl.is_null() {
+                unsafe {
+                    if let Some(index) = ex_index() {
+                        SSL_set_ex_data(ssl, index, ptr::null_mut());
+                    }
+                    SSL_free(ssl);
+                }
+                ssl = ptr::null_mut();
+            }
         }
         Self {
-            ssl,
-            state,
-            write_stage: 0,
-            got_handshake_data: false,
-            logged_ech: false,
-            app_secrets: None,
+            inner: Mutex::new(BoringSessionInner {
+                ssl,
+                state,
+                write_stage: 0,
+                got_handshake_data: false,
+                logged_ech: false,
+                app_secrets: None,
+                read_levels: ReadLevelTracker::default(),
+            }),
         }
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, BoringSessionInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl BoringSessionInner {
     fn finished(&self) -> bool {
-        unsafe { SSL_is_init_finished(self.ssl) == 1 }
+        !self.ssl.is_null() && unsafe { SSL_is_init_finished(self.ssl) == 1 }
     }
 
     fn take_keys(&mut self, level: usize) -> Option<Keys> {
@@ -655,11 +865,15 @@ impl BoringSession {
     }
 }
 
-impl Drop for BoringSession {
+impl Drop for BoringSessionInner {
     fn drop(&mut self) {
-        unsafe {
-            SSL_set_ex_data(self.ssl, ex_index(), ptr::null_mut());
-            SSL_free(self.ssl);
+        if !self.ssl.is_null() {
+            unsafe {
+                if let Some(index) = ex_index() {
+                    SSL_set_ex_data(self.ssl, index, ptr::null_mut());
+                }
+                SSL_free(self.ssl);
+            }
         }
     }
 }
@@ -670,20 +884,21 @@ impl Session for BoringSession {
     }
 
     fn handshake_data(&self) -> Option<Box<dyn Any>> {
-        if !self.got_handshake_data {
+        let inner = self.lock();
+        if inner.ssl.is_null() || !inner.got_handshake_data {
             return None;
         }
         let (alpn, server_name, ech_accepted) = unsafe {
             let mut out: *const u8 = ptr::null();
             let mut out_len: u32 = 0;
-            SSL_get0_alpn_selected(self.ssl, &mut out, &mut out_len);
-            let alpn = if out.is_null() || out_len == 0 {
+            SSL_get0_alpn_selected(inner.ssl, &mut out, &mut out_len);
+            let alpn = if out.is_null() || out_len == 0 || out_len > 1024 {
                 None
             } else {
                 Some(std::slice::from_raw_parts(out, out_len as usize).to_vec())
             };
             // TLSEXT_NAMETYPE_host_name = 0
-            let name = SSL_get_servername(self.ssl, 0);
+            let name = SSL_get_servername(inner.ssl, 0);
             let server_name = if name.is_null() {
                 None
             } else {
@@ -693,7 +908,7 @@ impl Session for BoringSession {
                         .into_owned(),
                 )
             };
-            (alpn, server_name, SSL_ech_accepted(self.ssl) == 1)
+            (alpn, server_name, SSL_ech_accepted(inner.ssl) == 1)
         };
         Some(Box::new(BoringHandshakeData {
             alpn,
@@ -715,20 +930,30 @@ impl Session for BoringSession {
     }
 
     fn is_handshaking(&self) -> bool {
-        !self.finished()
+        let inner = self.lock();
+        !inner.finished()
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        let level = if self.finished() {
+        let mut inner = self.lock();
+        if inner.ssl.is_null() {
+            return Err(TransportError {
+                code: TransportErrorCode::crypto(80),
+                frame: None,
+                reason: "BoringSSL QUIC session setup failed".to_string(),
+            });
+        }
+        let fallback = if inner.finished() {
             LEVEL_APPLICATION
-        } else if self.state.handshake.read.is_some() {
+        } else if inner.state.handshake.read.is_some() {
             LEVEL_HANDSHAKE
         } else {
             LEVEL_INITIAL
         };
-        let ok = unsafe { SSL_provide_quic_data(self.ssl, level, buf.as_ptr(), buf.len()) };
+        let level = inner.read_levels.level_for_chunk(buf, fallback);
+        let ok = unsafe { SSL_provide_quic_data(inner.ssl, level, buf.as_ptr(), buf.len()) };
         if ok != 1 {
-            let alert = self.state.alert.take().unwrap_or(80); // internal_error
+            let alert = inner.state.alert.take().unwrap_or(80); // internal_error
             return Err(TransportError {
                 code: TransportErrorCode::crypto(alert),
                 frame: None,
@@ -736,9 +961,9 @@ impl Session for BoringSession {
             });
         }
         if level == LEVEL_APPLICATION {
-            let ok = unsafe { SSL_process_quic_post_handshake(self.ssl) };
+            let ok = unsafe { SSL_process_quic_post_handshake(inner.ssl) };
             if ok != 1 {
-                let alert = self.state.alert.take().unwrap_or(80);
+                let alert = inner.state.alert.take().unwrap_or(80);
                 return Err(TransportError {
                     code: TransportErrorCode::crypto(alert),
                     frame: None,
@@ -747,14 +972,14 @@ impl Session for BoringSession {
             }
         } else {
             // Drive the handshake; WANT_READ is expected here.
-            unsafe { SSL_do_handshake(self.ssl) };
-            if let Some(alert) = self.state.alert {
+            unsafe { SSL_do_handshake(inner.ssl) };
+            if let Some(alert) = inner.state.alert {
                 // Fatal alert queued at some level; surface it once
                 // quinn has flushed outgoing data. BoringSSL also
                 // fails provide on the next chunk, but a rejected
                 // ClientHello (e.g. bad ECH) must not hang.
-                if self.state.outgoing.iter().all(|q| q.is_empty()) {
-                    self.state.alert = None;
+                if inner.state.outgoing.iter().all(|q| q.is_empty()) {
+                    inner.state.alert = None;
                     return Err(TransportError {
                         code: TransportErrorCode::crypto(alert),
                         frame: None,
@@ -763,13 +988,13 @@ impl Session for BoringSession {
                 }
             }
         }
-        if self.finished() && !self.logged_ech {
-            self.logged_ech = true;
-            let ech_accepted = unsafe { SSL_ech_accepted(self.ssl) == 1 };
+        if inner.finished() && !inner.logged_ech {
+            inner.logged_ech = true;
+            let ech_accepted = unsafe { SSL_ech_accepted(inner.ssl) == 1 };
             let alpn = unsafe {
                 let mut out: *const u8 = ptr::null();
                 let mut out_len: u32 = 0;
-                SSL_get0_alpn_selected(self.ssl, &mut out, &mut out_len);
+                SSL_get0_alpn_selected(inner.ssl, &mut out, &mut out_len);
                 if out.is_null() || out_len == 0 {
                     String::new()
                 } else {
@@ -779,16 +1004,16 @@ impl Session for BoringSession {
             };
             tracing::debug!(ech_accepted, alpn, "BoringSSL QUIC handshake complete");
         }
-        if !self.got_handshake_data {
+        if !inner.got_handshake_data {
             let have_alpn = unsafe {
                 let mut out: *const u8 = ptr::null();
                 let mut out_len: u32 = 0;
-                SSL_get0_alpn_selected(self.ssl, &mut out, &mut out_len);
+                SSL_get0_alpn_selected(inner.ssl, &mut out, &mut out_len);
                 !out.is_null() && out_len > 0
             };
-            let have_sni = unsafe { !SSL_get_servername(self.ssl, 0).is_null() };
-            if have_alpn || have_sni || self.finished() {
-                self.got_handshake_data = true;
+            let have_sni = unsafe { !SSL_get_servername(inner.ssl, 0).is_null() };
+            if have_alpn || have_sni || inner.finished() {
+                inner.got_handshake_data = true;
                 return Ok(true);
             }
         }
@@ -796,13 +1021,17 @@ impl Session for BoringSession {
     }
 
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        let inner = self.lock();
+        if inner.ssl.is_null() {
+            return Ok(None);
+        }
         let (ptr_out, len) = unsafe {
             let mut out: *const u8 = ptr::null();
             let mut out_len: usize = 0;
-            SSL_get_peer_quic_transport_params(self.ssl, &mut out, &mut out_len);
+            SSL_get_peer_quic_transport_params(inner.ssl, &mut out, &mut out_len);
             (out, out_len)
         };
-        if ptr_out.is_null() || len == 0 {
+        if ptr_out.is_null() || len == 0 || len > 64 * 1024 {
             return Ok(None);
         }
         let buf = unsafe { std::slice::from_raw_parts(ptr_out, len) };
@@ -812,36 +1041,38 @@ impl Session for BoringSession {
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+        let mut inner = self.lock();
         // quinn sends `buf` in the current space and upgrades to
         // the next space when keys are returned, so release one
         // level per call.
-        match self.write_stage {
+        match inner.write_stage {
             0 => {
-                buf.extend_from_slice(&std::mem::take(&mut self.state.outgoing[0]));
-                if let Some(keys) = self.take_keys(1) {
-                    self.write_stage = 1;
+                buf.extend_from_slice(&std::mem::take(&mut inner.state.outgoing[0]));
+                if let Some(keys) = inner.take_keys(1) {
+                    inner.write_stage = 1;
                     return Some(keys);
                 }
                 None
             }
             1 => {
-                buf.extend_from_slice(&std::mem::take(&mut self.state.outgoing[1]));
-                if let Some(keys) = self.take_keys(2) {
-                    self.write_stage = 2;
+                buf.extend_from_slice(&std::mem::take(&mut inner.state.outgoing[1]));
+                if let Some(keys) = inner.take_keys(2) {
+                    inner.write_stage = 2;
                     return Some(keys);
                 }
                 None
             }
             _ => {
-                buf.extend_from_slice(&std::mem::take(&mut self.state.outgoing[2]));
+                buf.extend_from_slice(&std::mem::take(&mut inner.state.outgoing[2]));
                 None
             }
         }
     }
 
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        let mut inner = self.lock();
         let ((write_cipher, write_secret), (read_cipher, read_secret)) =
-            self.app_secrets.as_mut()?;
+            inner.app_secrets.as_mut()?;
         *write_secret = expand_label(*write_cipher, write_secret, "quic ku", write_secret.len());
         *read_secret = expand_label(*read_cipher, read_secret, "quic ku", read_secret.len());
         let (_, local) = keys_from_secret(*write_cipher, write_secret);
@@ -856,7 +1087,7 @@ impl Session for BoringSession {
         let mut pseudo = Vec::with_capacity(header.len() + tag_start);
         pseudo.extend_from_slice(header);
         pseudo.extend_from_slice(&payload[..tag_start]);
-        retry_tag(orig_dst_cid, &pseudo) == payload[tag_start..]
+        crate::protocol::constant_time_eq(&retry_tag(orig_dst_cid, &pseudo), &payload[tag_start..])
     }
 
     fn export_keying_material(
@@ -865,15 +1096,25 @@ impl Session for BoringSession {
         label: &[u8],
         context: &[u8],
     ) -> Result<(), ExportKeyingMaterialError> {
+        let inner = self.lock();
+        if inner.ssl.is_null() {
+            return Err(ExportKeyingMaterialError);
+        }
+        if output.is_empty() {
+            return Ok(());
+        }
         let ok = unsafe {
             SSL_export_keying_material(
-                self.ssl,
+                inner.ssl,
                 output.as_mut_ptr(),
                 output.len(),
                 label.as_ptr() as *const c_char,
                 label.len(),
                 context.as_ptr(),
                 context.len(),
+                // quinn always supplies a context (possibly
+                // empty); use_context=1 matches rustls exporter
+                // semantics for the same trait.
                 1,
             )
         };
@@ -915,6 +1156,71 @@ pub fn build_boring_quic_server_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hs_msg(msg_type: u8, body_len: usize) -> Vec<u8> {
+        let mut msg = vec![
+            msg_type,
+            (body_len >> 16) as u8,
+            (body_len >> 8) as u8,
+            body_len as u8,
+        ];
+        msg.extend(std::iter::repeat_n(0xab, body_len));
+        msg
+    }
+
+    #[test]
+    fn read_level_tracker_selects_by_message_type() {
+        let mut tracker = ReadLevelTracker::default();
+        // ClientHello at Initial even if state thinks otherwise.
+        assert_eq!(
+            tracker.level_for_chunk(&hs_msg(1, 100), LEVEL_HANDSHAKE),
+            LEVEL_INITIAL
+        );
+        // Finished at Handshake even after init finished (the
+        // retransmit case state inference got wrong).
+        assert_eq!(
+            tracker.level_for_chunk(&hs_msg(20, 32), LEVEL_APPLICATION),
+            LEVEL_HANDSHAKE
+        );
+        // KeyUpdate at Application.
+        assert_eq!(
+            tracker.level_for_chunk(&hs_msg(24, 1), LEVEL_HANDSHAKE),
+            LEVEL_APPLICATION
+        );
+        // Unknown type falls back to state inference.
+        assert_eq!(
+            tracker.level_for_chunk(&hs_msg(99, 4), LEVEL_HANDSHAKE),
+            LEVEL_HANDSHAKE
+        );
+    }
+
+    #[test]
+    fn read_level_tracker_handles_split_header_and_body() {
+        let mut tracker = ReadLevelTracker::default();
+        let finished = hs_msg(20, 32);
+        // Header split across chunks.
+        assert_eq!(
+            tracker.level_for_chunk(&finished[..2], LEVEL_APPLICATION),
+            LEVEL_HANDSHAKE
+        );
+        assert_eq!(
+            tracker.level_for_chunk(&finished[2..10], LEVEL_APPLICATION),
+            LEVEL_HANDSHAKE
+        );
+        // Body continuation, then a fresh KeyUpdate in one chunk.
+        let mut tail = finished[10..].to_vec();
+        tail.extend_from_slice(&hs_msg(24, 1));
+        assert_eq!(
+            tracker.level_for_chunk(&tail, LEVEL_APPLICATION),
+            LEVEL_HANDSHAKE,
+            "chunk level is its first message's level"
+        );
+        // Next chunk is a fresh message again.
+        assert_eq!(
+            tracker.level_for_chunk(&hs_msg(24, 1), LEVEL_HANDSHAKE),
+            LEVEL_APPLICATION
+        );
+    }
 
     #[test]
     fn initial_packet_protection_matches_rustls() {
@@ -1028,7 +1334,7 @@ mod tests {
             bufs: &mut [IoSliceMut<'_>],
             meta: &mut [quinn::udp::RecvMeta],
         ) -> Poll<std::io::Result<usize>> {
-            let mut rx = self.rx.lock().unwrap();
+            let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
             match rx.poll_recv(cx) {
                 Poll::Ready(Some((addr, data))) => {
                     let len = data.len().min(bufs[0].len());

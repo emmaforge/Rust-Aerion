@@ -432,6 +432,30 @@ rules:
 }
 
 #[test]
+fn rejects_mihomo_provider_regex_judge_amplification() {
+    // audit33 M33-2-1: classical provider lines share
+    // one aggregate judge budget; a high-work
+    // DOMAIN-REGEX pattern repeated across lines
+    // loud-refuses instead of multiplying the
+    // per-pattern bound by the line count.
+    let heavy: String = (0..53)
+        .map(|i| format!(r"[\u{{370}}-\u{{{:x}}}]", 0x2fff - i))
+        .collect();
+    let mut yaml = String::from(
+        "rule-providers:\n  heavy:\n    type: inline\n    behavior: classical\n    payload:\n",
+    );
+    for _ in 0..1000 {
+        yaml.push_str(&format!("      - 'DOMAIN-REGEX,{heavy}'\n"));
+    }
+    yaml.push_str("rules:\n  - RULE-SET,heavy,REJECT\n  - MATCH,DIRECT\n");
+    let config: MihomoConfig = serde_yaml::from_str(&yaml).unwrap();
+    let error = config
+        .route_table()
+        .expect_err("judge amplification must be refused");
+    assert!(format!("{error:#}").contains("aggregate"), "{error:#}");
+}
+
+#[test]
 fn compiles_mihomo_file_rule_providers_relative_to_config() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -457,6 +481,71 @@ rules:
     assert_eq!(
         routes.decide(
             &ProxyTarget::Domain("api.example.com".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Block
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_mihomo_file_rule_provider_alias_expansion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut payload = String::from("payload:\n  - &x example.com\n");
+    for _ in 0..10_001 {
+        payload.push_str("  - *x\n");
+    }
+    fs::write(dir.path().join("ads.yaml"), payload)?;
+    let yaml = r#"
+rule-providers:
+  ads:
+    type: file
+    behavior: domain
+    path: ads.yaml
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+"#;
+    let mut config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    config.source_dir = Some(dir.path().to_path_buf());
+    let error = config
+        .route_table()
+        .expect_err("alias-expansion rule-provider file must be refused");
+    assert!(format!("{error:#}").contains("aliases"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn accepts_mihomo_file_rule_provider_wildcard_payload() -> Result<()> {
+    // Wildcard scalars are not YAML aliases: a large payload
+    // full of them must not trip the alias bound.
+    let dir = tempfile::tempdir()?;
+    let mut payload = String::from("payload:\n");
+    for index in 0..10_001 {
+        payload.push_str(&format!("  - DOMAIN-SUFFIX,*.example{index}.com\n"));
+    }
+    // The wildcard lines above prove the alias bound does not
+    // reject the file; `*.` is not stripped for DOMAIN-SUFFIX
+    // (mihomo classical semantics), so the routing hit comes
+    // from a plain suffix line.
+    payload.push_str("  - DOMAIN-SUFFIX,example0.com\n");
+    fs::write(dir.path().join("ads.yaml"), payload)?;
+    let yaml = r#"
+rule-providers:
+  ads:
+    type: file
+    behavior: classical
+    path: ads.yaml
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+"#;
+    let mut config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    config.source_dir = Some(dir.path().to_path_buf());
+    let routes = config.route_table()?;
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("api.example0.com".to_string(), 443),
             RouteNetwork::Tcp
         ),
         RouteDecision::Block
@@ -782,6 +871,33 @@ proxies:
 }
 
 #[test]
+fn parses_anytls_smux_to_native_multiplex() -> Result<()> {
+    let yaml = r#"
+proxies:
+  - name: anytls-mux
+    type: anytls
+    server: anytls.example.com
+    port: 443
+    password: pass
+    smux:
+      enabled: true
+      protocol: yamux
+      max-connections: 2
+      max-streams: 16
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    let MihomoClientConfig::AnyTls(anytls) =
+        config.proxies[0].to_client_config("127.0.0.1:1080".parse()?)?
+    else {
+        bail!("expected AnyTLS")
+    };
+    assert!(anytls.multiplex.enabled);
+    assert_eq!(anytls.multiplex.max_connections, 2);
+    assert_eq!(anytls.multiplex.max_streams, 16);
+    Ok(())
+}
+
+#[test]
 fn parses_proxies_with_duplicate_sni_and_servername_fields() -> Result<()> {
     let yaml = r#"
 proxies:
@@ -1000,7 +1116,11 @@ proxies:
         panic!("expected VLESS client config");
     };
     assert!(vless.multiplex.enabled);
-    assert_eq!(vless.multiplex.protocol, crate::sing_mux::MuxProtocol::Smux);
+    // Omitted smux protocol: mihomo upstream default is h2mux.
+    assert_eq!(
+        vless.multiplex.protocol,
+        crate::sing_mux::MuxProtocol::H2mux
+    );
     Ok(())
 }
 
@@ -1135,6 +1255,7 @@ proxies:
     server: example.com
     port: 443
     uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+    tls: true
     network: grpc
     alpn: h2
     grpc-opts:
@@ -1160,6 +1281,7 @@ proxies:
     server: example.com
     port: 443
     uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+    tls: true
     network: xhttp
     alpn: http/1.1
     xhttp-opts:
@@ -1654,5 +1776,403 @@ proxies:
         .to_client_config("127.0.0.1:1080".parse()?)
         .expect_err("Vision+XHTTP must reject");
     assert!(format!("{error:#}").contains("Vision"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn rejects_conflicting_alias_values() -> Result<()> {
+    // 中-6: skip-cert-verify false + insecure true is a
+    // conflict, not a precedence pick.
+    let yaml = r#"
+proxies:
+  - name: trojan-out
+    type: trojan
+    server: example.com
+    port: 443
+    password: secret
+    skip-cert-verify: false
+    insecure: true
+"#;
+    assert!(serde_yaml::from_str::<MihomoConfig>(yaml).is_err());
+
+    // Same value under two spellings stays compatible.
+    let yaml = yaml.replace("insecure: true", "insecure: false");
+    let config: MihomoConfig = serde_yaml::from_str(&yaml)?;
+    assert!(
+        config.proxies[0]
+            .to_client_config("127.0.0.1:1080".parse()?)
+            .is_ok()
+    );
+
+    // Conflicting SNI aliases are explicit too.
+    let yaml = r#"
+proxies:
+  - name: trojan-out
+    type: trojan
+    server: example.com
+    port: 443
+    password: secret
+    sni: a.example.com
+    servername: b.example.com
+"#;
+    assert!(serde_yaml::from_str::<MihomoConfig>(yaml).is_err());
+    Ok(())
+}
+
+#[test]
+fn bandwidth_units_are_parsed_not_ignored() -> Result<()> {
+    // 中-7: "512 Kbps" must not become 512 Mbps; "1.5 Gbps"
+    // is 1500 Mbps.
+    let yaml = r#"
+proxies:
+  - name: hy2-out
+    type: hysteria2
+    server: example.com
+    port: 443
+    password: secret
+    up: "512 Kbps"
+"#;
+    // Sub-Mbps limit: parse is deferred, selecting the proxy
+    // must fail loudly instead of becoming 512 Mbps or 1 Mbps.
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    let error = config.proxies[0]
+        .to_client_config("127.0.0.1:1080".parse()?)
+        .expect_err("sub-Mbps bandwidth must be explicit");
+    assert!(format!("{error:#}").contains("bandwidth"), "{error:#}");
+
+    let yaml = yaml.replace("512 Kbps", "1.5 Gbps");
+    let config: MihomoConfig = serde_yaml::from_str(&yaml)?;
+    let MihomoClientConfig::Hysteria2(hy2) =
+        config.proxies[0].to_client_config("127.0.0.1:1080".parse()?)?
+    else {
+        bail!("expected Hysteria2")
+    };
+    assert_eq!(hy2.upload_bandwidth, Some(1500));
+    Ok(())
+}
+
+#[test]
+fn domain_regex_rule_keeps_commas() -> Result<()> {
+    let yaml = r#"
+proxies:
+  - name: proxy-a
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+rules:
+  - DOMAIN-REGEX,^a{1,3}\.example\.com$,proxy-a
+  - MATCH,DIRECT
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    let routes = config.route_table()?;
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("aa.example.com".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Proxy("proxy-a".to_string())
+    );
+    assert_eq!(
+        routes.decide(
+            &ProxyTarget::Domain("aaaa.example.com".to_string(), 443),
+            RouteNetwork::Tcp
+        ),
+        RouteDecision::Direct
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_unforwarded_proxy_fields() -> Result<()> {
+    // 中-8: Naive client-fingerprint / AnyTLS ALPN are explicit.
+    let yaml = r#"
+proxies:
+  - name: naive-out
+    type: naive
+    server: example.com
+    username: user
+    password: secret
+    client-fingerprint: chrome
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    let error = config.proxies[0]
+        .to_client_config("127.0.0.1:1080".parse()?)
+        .expect_err("Naive client-fingerprint must be explicit");
+    assert!(error.to_string().contains("client-fingerprint"), "{error}");
+
+    let yaml = r#"
+proxies:
+  - name: anytls-out
+    type: anytls
+    server: example.com
+    port: 443
+    password: secret
+    alpn: [http/1.1]
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    assert!(
+        config.proxies[0]
+            .to_client_config("127.0.0.1:1080".parse()?)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn reality_skip_cert_verify_is_explicit() -> Result<()> {
+    // 中-10: REALITY plus skip-cert-verify must not pass an
+    // insecure flag into the REALITY client.
+    let yaml = r#"
+proxies:
+  - name: vless-reality
+    type: vless
+    server: example.com
+    port: 443
+    uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+    tls: true
+    skip-cert-verify: true
+    reality-opts:
+      public-key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8
+      short-id: a1b2
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    let error = config.proxies[0]
+        .to_client_config("127.0.0.1:1080".parse()?)
+        .expect_err("REALITY skip-cert-verify must be explicit");
+    assert!(error.to_string().contains("REALITY"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn omitted_tls_udp_fields_follow_upstream_defaults() -> Result<()> {
+    // mihomo defaults: VLESS tls/udp false, SS udp false,
+    // SOCKS udp false, Trojan/AnyTLS/Naive/Mieru udp false
+    // (audit11 M-10 + audit12 M-06). Omitting them must not
+    // silently widen the dial behaviour.
+    let yaml = r#"
+proxies:
+  - name: vless-plain
+    type: vless
+    server: example.com
+    port: 443
+    uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+  - name: ss-plain
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+  - name: socks-plain
+    type: socks5
+    server: example.com
+    port: 1080
+  - name: trojan-plain
+    type: trojan
+    server: example.com
+    port: 443
+    password: secret
+  - name: anytls-plain
+    type: anytls
+    server: example.com
+    port: 443
+    password: secret
+  - name: naive-plain
+    type: naive
+    server: example.com
+    port: 443
+    username: user
+    password: secret
+  - name: mieru-plain
+    type: mieru
+    server: example.com
+    port: 443
+    password: secret
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    let listen = "127.0.0.1:1080".parse()?;
+    let MihomoClientConfig::Vless(vless) = config.proxies[0].to_client_config(listen)? else {
+        bail!("expected VLESS")
+    };
+    assert!(!vless.tls, "VLESS tls defaults false upstream");
+    assert!(!vless.udp, "VLESS udp defaults false upstream");
+    let MihomoClientConfig::Shadowsocks(ss) = config.proxies[1].to_client_config(listen)? else {
+        bail!("expected Shadowsocks")
+    };
+    assert!(!ss.udp, "SS udp defaults false upstream");
+    let MihomoClientConfig::SocksProxy(socks) = config.proxies[2].to_client_config(listen)? else {
+        bail!("expected SOCKS")
+    };
+    assert!(!socks.udp, "SOCKS udp defaults false upstream");
+    let MihomoClientConfig::Trojan(trojan) = config.proxies[3].to_client_config(listen)? else {
+        bail!("expected Trojan")
+    };
+    assert!(!trojan.udp, "Trojan udp defaults false upstream");
+    let MihomoClientConfig::AnyTls(anytls) = config.proxies[4].to_client_config(listen)? else {
+        bail!("expected AnyTLS")
+    };
+    assert!(!anytls.udp, "AnyTLS udp defaults false upstream");
+    // Naive/Mieru omitted udp (= false upstream) must convert,
+    // not be rejected: the client configs now carry a real gate.
+    let MihomoClientConfig::Naive(naive) = config.proxies[5].to_client_config(listen)? else {
+        bail!("expected Naive")
+    };
+    assert!(!naive.udp, "Naive udp defaults false upstream");
+    let MihomoClientConfig::Mieru(mieru) = config.proxies[6].to_client_config(listen)? else {
+        bail!("expected Mieru")
+    };
+    assert!(!mieru.udp, "Mieru udp defaults false upstream");
+    Ok(())
+}
+
+#[test]
+fn mihomo_smux_omitted_protocol_defaults_h2mux() -> Result<()> {
+    let smux = MihomoSmuxOptions {
+        enabled: true,
+        ..Default::default()
+    };
+    let options = smux_client_options("plain", Some(&smux))?;
+    assert_eq!(options.protocol, crate::sing_mux::MuxProtocol::H2mux);
+    let smux = MihomoSmuxOptions {
+        enabled: true,
+        protocol: Some("smux".to_string()),
+        ..Default::default()
+    };
+    let options = smux_client_options("plain", Some(&smux))?;
+    assert_eq!(options.protocol, crate::sing_mux::MuxProtocol::Smux);
+    Ok(())
+}
+
+#[test]
+fn omitted_string_fields_follow_upstream_defaults() -> Result<()> {
+    // audit13 L-12: pin mihomo string defaults so a refactor
+    // cannot silently change wire behaviour.
+    let yaml = r#"
+proxies:
+  - name: hy2-plain
+    type: hysteria2
+    server: example.com
+    port: 443
+    password: secret
+  - name: tuic-plain
+    type: tuic
+    server: example.com
+    port: 443
+    uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+    password: secret
+  - name: vmess-plain
+    type: vmess
+    server: example.com
+    port: 443
+    uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+  - name: mieru-plain
+    type: mieru
+    server: example.com
+    port: 443
+    password: secret
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    let listen = "127.0.0.1:1080".parse()?;
+    let MihomoClientConfig::Hysteria2(hy2) = config.proxies[0].to_client_config(listen)? else {
+        bail!("expected Hysteria2")
+    };
+    assert_eq!(hy2.congestion_control, "bbr");
+    let MihomoClientConfig::Tuic(tuic) = config.proxies[1].to_client_config(listen)? else {
+        bail!("expected TUIC")
+    };
+    assert_eq!(tuic.congestion_control, "cubic");
+    assert_eq!(tuic.udp_relay_mode, "native");
+    let MihomoClientConfig::Vmess(vmess) = config.proxies[2].to_client_config(listen)? else {
+        bail!("expected VMess")
+    };
+    assert_eq!(vmess.security, "auto");
+    let MihomoClientConfig::Mieru(mieru) = config.proxies[3].to_client_config(listen)? else {
+        bail!("expected Mieru")
+    };
+    assert_eq!(mieru.transport, crate::mieru::MieruTransport::Tcp);
+    Ok(())
+}
+
+#[test]
+fn unknown_placeholder_fields_are_absent() -> Result<()> {
+    // audit13 L-10 (mihomo surface).
+    let yaml = r#"
+proxies:
+  - name: vless-plain
+    type: vless
+    server: example.com
+    port: 443
+    uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+    interface-name: ""
+    dialer-proxy: null
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    assert!(
+        config.proxies[0]
+            .to_client_config("127.0.0.1:1080".parse()?)
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn audit17_fake_ip_range_must_be_real_cidr() -> Result<()> {
+    // audit17 L05: garbage / out-of-range prefix fails closed.
+    for bad in ["not-a-cidr", "198.18.0.0/33", "fd00::/129", "999.1.1.1/24"] {
+        let yaml =
+            format!("mixed-port: 7890\ndns:\n  enhanced-mode: fake-ip\n  fake-ip-range: {bad}\n");
+        let config: MihomoConfig = serde_yaml::from_str(&yaml)?;
+        assert!(
+            config.tun_config("127.0.0.1:7890".parse()?).is_err() || config.route_table().is_err(),
+            "bad fake-ip-range {bad} must fail"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn audit19_bool_null_placeholder_and_mieru_transport() -> Result<()> {
+    // L10: null bool placeholder reads as the field default.
+    let yaml = r#"
+proxies:
+  - name: mieru-raw
+    type: mieru
+    server: mieru.example.com
+    port: 2999
+    username: user
+    password: pass
+    transport: raw
+    udp: null
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    config.proxies[0].to_client_config("127.0.0.1:1080".parse()?)?;
+    // L09: transport object with unknown keys is Unsupported,
+    // not silently TCP.
+    let yaml = yaml.replace("transport: raw", "transport: {mode: udp}");
+    let config: MihomoConfig = serde_yaml::from_str(&yaml)?;
+    assert!(
+        config.proxies[0]
+            .to_client_config("127.0.0.1:1080".parse()?)
+            .is_err()
+    );
+    // L09: transport/network double-write conflict bails.
+    let yaml = r#"
+proxies:
+  - name: mieru-conflict
+    type: mieru
+    server: mieru.example.com
+    port: 2999
+    username: user
+    password: pass
+    transport: tcp
+    network: udp
+"#;
+    let config: MihomoConfig = serde_yaml::from_str(yaml)?;
+    assert!(
+        config.proxies[0]
+            .to_client_config("127.0.0.1:1080".parse()?)
+            .is_err()
+    );
     Ok(())
 }

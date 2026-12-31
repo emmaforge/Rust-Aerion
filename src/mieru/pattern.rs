@@ -45,13 +45,19 @@ pub struct MieruPaddingPattern {
     pub max_end_padding_len: Option<i32>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 struct RawTrafficPattern {
     seed: Option<i32>,
     unlock_all: Option<bool>,
     tcp_fragment: Option<RawTcpFragment>,
     nonce: Option<RawNoncePattern>,
     padding: Option<MieruPaddingPattern>,
+}
+impl std::fmt::Debug for RawTrafficPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("RawTrafficPattern").finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -176,6 +182,10 @@ impl RawNoncePattern {
         ensure!(
             min_len <= max_len,
             "Mieru nonce minLen is greater than maxLen"
+        );
+        ensure!(
+            self.custom_prefixes.len() <= 64,
+            "Mieru fixed nonce custom prefixes exceed 64 entries"
         );
         for prefix in &self.custom_prefixes {
             ensure!(
@@ -333,6 +343,10 @@ fn decode_nonce_pattern_bytes(mut input: &[u8]) -> Result<RawNoncePattern> {
                     prefix.len() <= 12,
                     "Mieru fixed nonce custom prefix exceeds 12 bytes"
                 );
+                ensure!(
+                    pattern.custom_prefixes.len() < 64,
+                    "Mieru fixed nonce custom prefixes exceed 64 entries"
+                );
                 pattern.custom_prefixes.push(prefix);
             }
             _ => skip_protobuf_field(wire, &mut input)?,
@@ -429,6 +443,10 @@ pub(super) async fn write_with_possible_fragment<W: AsyncWrite + Unpin>(
     }
     let min_len = (data.len() as f64).sqrt() as usize + 1;
     let max_len = min_len.max(data.len() / 2);
+    // This runs under the shared writer lock: cap cumulative
+    // fragment sleep per write so one pattern cannot stall
+    // every session on the underlay for seconds.
+    let mut sleep_budget_ms = 200u64;
     let mut remaining = data;
     while !remaining.is_empty() {
         let mut len = min_len + random_usize_below(max_len - min_len + 1)?;
@@ -437,8 +455,10 @@ pub(super) async fn write_with_possible_fragment<W: AsyncWrite + Unpin>(
         }
         writer.write_all(&remaining[..len]).await?;
         remaining = &remaining[len..];
-        if fragment.max_sleep_ms > 0 && !remaining.is_empty() {
-            let sleep_ms = random_usize_below(fragment.max_sleep_ms as usize + 1)? as u64;
+        if fragment.max_sleep_ms > 0 && !remaining.is_empty() && sleep_budget_ms > 0 {
+            let sleep_ms = (random_usize_below(fragment.max_sleep_ms as usize + 1)? as u64)
+                .min(sleep_budget_ms);
+            sleep_budget_ms -= sleep_ms;
             tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }
     }

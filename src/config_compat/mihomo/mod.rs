@@ -11,8 +11,8 @@ use crate::padding::PaddingScheme;
 use crate::reality::RealityClientConfig;
 use crate::router::RouteClientConfig;
 use crate::routing::{
-    DomainMatcher, IpCidr, PortRange, RouteDecision, RouteNetwork, RouteRule, RouteTable,
-    route_set_name,
+    DomainMatcher, IpCidr, PortRange, RegexJudgeBudget, RouteDecision, RouteNetwork, RouteRule,
+    RouteTable, route_set_name,
 };
 use crate::shadowsocks::ShadowsocksClientConfig;
 use crate::socks::SocksProxyClientConfig;
@@ -33,9 +33,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use crate::config_compat::common::alpn_values;
+use crate::config_compat::common::{alpn_explicit_empty, alpn_values};
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoConfig {
     #[serde(default, rename = "mixed-port", alias = "mixed_port")]
     pub mixed_port: Option<u16>,
@@ -47,7 +47,12 @@ pub struct MihomoConfig {
     pub redir_port: Option<Value>,
     #[serde(default, rename = "tproxy-port", alias = "tproxy_port")]
     pub tproxy_port: Option<Value>,
-    #[serde(default, rename = "allow-lan", alias = "allow_lan")]
+    #[serde(
+        default,
+        rename = "allow-lan",
+        alias = "allow_lan",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub allow_lan: bool,
     #[serde(default, rename = "bind-address", alias = "bind_address")]
     pub bind_address: Option<String>,
@@ -59,17 +64,39 @@ pub struct MihomoConfig {
     pub lan_allowed_ips: Option<Value>,
     #[serde(default, rename = "lan-disallowed-ips", alias = "lan_disallowed_ips")]
     pub lan_disallowed_ips: Option<Value>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_null_default_yaml"
+    )]
     pub proxies: Vec<MihomoProxy>,
-    #[serde(default, rename = "proxy-groups", alias = "proxy_groups")]
+    #[serde(
+        default,
+        rename = "proxy-groups",
+        alias = "proxy_groups",
+        deserialize_with = "crate::config_compat::common::deserialize_null_default_yaml"
+    )]
     pub proxy_groups: Vec<MihomoProxyGroup>,
-    #[serde(default, rename = "rule-providers", alias = "rule_providers")]
+    #[serde(
+        default,
+        rename = "rule-providers",
+        alias = "rule_providers",
+        deserialize_with = "crate::config_compat::common::deserialize_null_default_yaml"
+    )]
     pub rule_providers: BTreeMap<String, MihomoRuleProvider>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_null_default_yaml"
+    )]
     pub rules: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub ipv6: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_null_default_yaml"
+    )]
     pub dns: MihomoDnsConfig,
     #[serde(default)]
     pub tun: Option<MihomoTunConfig>,
@@ -78,8 +105,14 @@ pub struct MihomoConfig {
     #[serde(skip)]
     pub source_dir: Option<PathBuf>,
 }
+impl std::fmt::Debug for MihomoConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoConfig").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoDnsConfig {
     #[serde(default, rename = "enhanced-mode", alias = "enhanced_mode")]
     pub enhanced_mode: Option<String>,
@@ -88,10 +121,20 @@ pub struct MihomoDnsConfig {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoDnsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("MihomoDnsConfig").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoTunConfig {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub enable: bool,
     #[serde(
         default,
@@ -122,8 +165,15 @@ pub struct MihomoTunConfig {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoTunConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("MihomoTunConfig").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoRuleProvider {
     #[serde(rename = "type")]
     pub kind: String,
@@ -139,8 +189,15 @@ pub struct MihomoRuleProvider {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoRuleProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("MihomoRuleProvider").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MihomoProxy {
     Shadowsocks(MihomoShadowsocksProxy),
     Socks(MihomoSocksProxy),
@@ -157,20 +214,46 @@ pub enum MihomoProxy {
     Tuic(MihomoTuicProxy),
     Unsupported(MihomoUnsupportedProxy),
 }
+impl std::fmt::Debug for MihomoProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("MihomoProxy").finish_non_exhaustive()
+    }
+}
 
 impl<'de> Deserialize<'de> for MihomoProxy {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let value = Value::deserialize(deserializer)?;
+        let mut value = Value::deserialize(deserializer)?;
+        let kind = {
+            let Value::Mapping(mapping) = &value else {
+                return Err(de::Error::custom("mihomo proxy entry must be a mapping"));
+            };
+            mihomo_mapping_str(mapping, "type")
+                .ok_or_else(|| de::Error::custom("mihomo proxy entry is missing type"))?
+                .to_string()
+        };
+        let normalized = kind.trim().to_ascii_lowercase();
+        if normalized == "flux" {
+            // audit33 M6/L4: expand merge keys (unwrapping a
+            // tagged merge source) before the typed decode:
+            // MihomoFluxProxy's flatten fields make serde
+            // buffer the mapping as private Content, which
+            // rejects a tagged value ("invalid type: enum")
+            // before the wire channel deserializer -- the
+            // layer that owns merge expansion -- ever sees
+            // it. The budgeted entry already expanded, so
+            // this is a no-op there; the direct/wire entry
+            // now shares the same口径.
+            crate::flux::config::expand_yaml_merge_value(&mut value, false)
+                .map_err(de::Error::custom)?;
+        }
         let Value::Mapping(mapping) = &value else {
             return Err(de::Error::custom("mihomo proxy entry must be a mapping"));
         };
-        let kind = mihomo_mapping_str(mapping, "type")
-            .ok_or_else(|| de::Error::custom("mihomo proxy entry is missing type"))?
-            .to_string();
-        let normalized = kind.trim().to_ascii_lowercase();
         match normalized.as_str() {
             "ss" | "shadowsocks" => {
                 decode_known_mihomo_proxy(&value, mapping, &kind, MihomoProxy::Shadowsocks)
@@ -200,32 +283,63 @@ impl<'de> Deserialize<'de> for MihomoProxy {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MihomoUnsupportedProxy {
     pub name: String,
     pub kind: String,
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoUnsupportedProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("MihomoUnsupportedProxy")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoProxyGroup {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_null_default_yaml"
+    )]
     pub proxies: Vec<String>,
-    #[serde(default, rename = "use")]
+    #[serde(
+        default,
+        rename = "use",
+        deserialize_with = "crate::config_compat::common::deserialize_null_default_yaml"
+    )]
     pub use_providers: Vec<String>,
-    #[serde(default, rename = "disable-udp", alias = "disable_udp")]
+    #[serde(
+        default,
+        rename = "disable-udp",
+        alias = "disable_udp",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub disable_udp: bool,
-    #[serde(default, rename = "include-all", alias = "include_all")]
+    #[serde(
+        default,
+        rename = "include-all",
+        alias = "include_all",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub include_all: bool,
-    #[serde(default, rename = "include-all-proxies", alias = "include_all_proxies")]
+    #[serde(
+        default,
+        rename = "include-all-proxies",
+        alias = "include_all_proxies",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub include_all_proxies: bool,
     #[serde(
         default,
         rename = "include-all-providers",
-        alias = "include_all_providers"
+        alias = "include_all_providers",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
     )]
     pub include_all_providers: bool,
     #[serde(default)]
@@ -261,6 +375,13 @@ pub struct MihomoProxyGroup {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoProxyGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("MihomoProxyGroup").finish_non_exhaustive()
+    }
+}
 
 fn decode_known_mihomo_proxy<T, E, F>(
     value: &Value,
@@ -273,7 +394,11 @@ where
     E: de::Error,
     F: FnOnce(T) -> MihomoProxy,
 {
-    let normalized = normalize_mihomo_proxy_value(value);
+    let normalized = normalize_mihomo_proxy_value(value).map_err(de::Error::custom)?;
+    // Known-type decode errors are deferred until the proxy is
+    // selected (see MihomoUnsupportedProxy::to_client_config,
+    // which re-parses and surfaces the real error), so one
+    // broken entry does not block using the rest of the file.
     match serde_yaml::from_value(normalized) {
         Ok(proxy) => Ok(wrap(proxy)),
         Err(_) => mihomo_raw_proxy(mapping, kind),
@@ -294,14 +419,17 @@ where
     }))
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoShadowsocksProxy {
     pub name: String,
     pub server: String,
     pub port: u16,
     pub cipher: String,
     pub password: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub udp: bool,
     #[serde(default)]
     pub plugin: Option<String>,
@@ -314,8 +442,15 @@ pub struct MihomoShadowsocksProxy {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoShadowsocksProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoShadowsocksProxy")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoSocksProxy {
     pub name: String,
     pub server: String,
@@ -324,19 +459,36 @@ pub struct MihomoSocksProxy {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub udp: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub tls: bool,
-    #[serde(default, rename = "skip-cert-verify", alias = "skip_cert_verify")]
+    #[serde(
+        default,
+        rename = "skip-cert-verify",
+        alias = "skip_cert_verify",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub skip_cert_verify: bool,
     #[serde(default)]
     pub alpn: Option<OneOrManyStrings>,
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoSocksProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoSocksProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoHttpProxy {
     pub name: String,
     pub server: String,
@@ -345,11 +497,19 @@ pub struct MihomoHttpProxy {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub tls: bool,
     #[serde(default, alias = "server-name", alias = "server_name", alias = "sni")]
     pub servername: Option<String>,
-    #[serde(default, rename = "skip-cert-verify", alias = "skip_cert_verify")]
+    #[serde(
+        default,
+        rename = "skip-cert-verify",
+        alias = "skip_cert_verify",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub skip_cert_verify: bool,
     #[serde(
         default,
@@ -365,16 +525,32 @@ pub struct MihomoHttpProxy {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoHttpProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoHttpProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoVlessProxy {
     pub name: String,
     pub server: String,
     pub port: u16,
     pub uuid: String,
-    #[serde(default = "default_true")]
+    // Upstream mihomo defaults: VLESS is plaintext unless
+    // `tls: true` is written (WS+none is a common shape), and
+    // UDP is opt-in. Defaulting either to true silently
+    // reinterprets a working mihomo config.
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub udp: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub tls: bool,
     #[serde(default = "default_tcp")]
     pub network: String,
@@ -393,13 +569,21 @@ pub struct MihomoVlessProxy {
         deserialize_with = "deserialize_optional_fingerprint"
     )]
     pub client_fingerprint: Option<UtlsFingerprint>,
-    #[serde(default, rename = "skip-cert-verify", alias = "skip_cert_verify")]
+    #[serde(
+        default,
+        rename = "skip-cert-verify",
+        alias = "skip_cert_verify",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub skip_cert_verify: bool,
     #[serde(default, rename = "reality-opts", alias = "reality_opts")]
     pub reality_opts: Option<MihomoRealityOpts>,
     #[serde(default)]
     pub alpn: Option<OneOrManyStrings>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub mux: bool,
     #[serde(default)]
     pub smux: Option<MihomoSmuxOptions>,
@@ -420,20 +604,37 @@ pub struct MihomoVlessProxy {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoVlessProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoVlessProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoVmessProxy {
     pub name: String,
     pub server: String,
     pub port: u16,
     pub uuid: String,
-    #[serde(default, rename = "alterId", alias = "alter_id")]
+    #[serde(
+        default,
+        rename = "alterId",
+        alias = "alter_id",
+        deserialize_with = "crate::config_compat::common::deserialize_u16_default"
+    )]
     pub alter_id: u16,
     #[serde(default = "default_vmess_cipher")]
     pub cipher: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub udp: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub tls: bool,
     #[serde(default = "default_tcp")]
     pub network: String,
@@ -448,7 +649,12 @@ pub struct MihomoVmessProxy {
         deserialize_with = "deserialize_optional_fingerprint"
     )]
     pub client_fingerprint: Option<UtlsFingerprint>,
-    #[serde(default, rename = "skip-cert-verify", alias = "skip_cert_verify")]
+    #[serde(
+        default,
+        rename = "skip-cert-verify",
+        alias = "skip_cert_verify",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub skip_cert_verify: bool,
     #[serde(default)]
     pub alpn: Option<OneOrManyStrings>,
@@ -463,16 +669,28 @@ pub struct MihomoVmessProxy {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoVmessProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoVmessProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoTrojanProxy {
     pub name: String,
     pub server: String,
     pub port: u16,
     pub password: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub udp: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_true"
+    )]
     pub tls: bool,
     #[serde(default = "default_tcp")]
     pub network: String,
@@ -490,7 +708,12 @@ pub struct MihomoTrojanProxy {
         deserialize_with = "deserialize_optional_fingerprint"
     )]
     pub client_fingerprint: Option<UtlsFingerprint>,
-    #[serde(default, rename = "skip-cert-verify", alias = "skip_cert_verify")]
+    #[serde(
+        default,
+        rename = "skip-cert-verify",
+        alias = "skip_cert_verify",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub skip_cert_verify: bool,
     #[serde(default)]
     pub alpn: Option<OneOrManyStrings>,
@@ -507,8 +730,14 @@ pub struct MihomoTrojanProxy {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoTrojanProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoTrojanProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoHysteria2Proxy {
     pub name: String,
     pub server: String,
@@ -519,7 +748,10 @@ pub struct MihomoHysteria2Proxy {
     #[serde(default, rename = "hop-interval", alias = "hop_interval")]
     pub hop_interval: Option<Value>,
     pub password: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_true"
+    )]
     pub tls: bool,
     #[serde(
         default,
@@ -528,7 +760,12 @@ pub struct MihomoHysteria2Proxy {
         alias = "server_name"
     )]
     pub sni: Option<String>,
-    #[serde(default, rename = "skip-cert-verify", alias = "skip_cert_verify")]
+    #[serde(
+        default,
+        rename = "skip-cert-verify",
+        alias = "skip_cert_verify",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub skip_cert_verify: bool,
     #[serde(
         default,
@@ -582,15 +819,25 @@ pub struct MihomoHysteria2Proxy {
         alias = "congestion-controller"
     )]
     pub congestion_control: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_true"
+    )]
     pub udp: bool,
     #[serde(default)]
     pub alpn: Option<OneOrManyStrings>,
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoHysteria2Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoHysteria2Proxy")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoFluxProxy {
     pub name: String,
     pub server: String,
@@ -598,14 +845,24 @@ pub struct MihomoFluxProxy {
     pub port: u16,
     #[serde(default, alias = "password", alias = "uuid")]
     pub key: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_true"
+    )]
     pub udp: bool,
-    #[serde(default, alias = "sni", alias = "server_name", alias = "server-name")]
+    #[serde(
+        default,
+        alias = "sni",
+        alias = "server_name",
+        alias = "server-name",
+        alias = "serverName"
+    )]
     pub servername: Option<String>,
     #[serde(
         default,
         rename = "client-fingerprint",
         alias = "client_fingerprint",
+        alias = "clientFingerprint",
         alias = "fingerprint",
         deserialize_with = "deserialize_optional_fingerprint"
     )]
@@ -614,39 +871,75 @@ pub struct MihomoFluxProxy {
         default,
         rename = "skip-cert-verify",
         alias = "skip_cert_verify",
+        alias = "skipCertVerify",
         alias = "insecure",
-        alias = "allow_insecure"
+        alias = "allow_insecure",
+        alias = "allowInsecure",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
     )]
     pub skip_cert_verify: bool,
     #[serde(default)]
     pub alpn: Option<OneOrManyStrings>,
-    #[serde(default, rename = "resolved-v4", alias = "resolved_v4")]
+    #[serde(
+        default,
+        rename = "resolved-v4",
+        alias = "resolved_v4",
+        alias = "resolvedV4"
+    )]
     pub resolved_v4: Vec<Ipv4Addr>,
-    #[serde(default, rename = "resolved-v6", alias = "resolved_v6")]
+    #[serde(
+        default,
+        rename = "resolved-v6",
+        alias = "resolved_v6",
+        alias = "resolvedV6"
+    )]
     pub resolved_v6: Vec<Ipv6Addr>,
-    #[serde(default)]
-    pub channels: Vec<FluxChannelWireConfig>,
+    // audit23 M5: Option distinguishes absent channels
+    // (synthesize defaults) from explicit channels: [].
+    #[serde(
+        default,
+        deserialize_with = "crate::flux::config::deserialize_flux_wire_channels"
+    )]
+    pub channels: Option<Vec<FluxChannelWireConfig>>,
     #[serde(flatten)]
     pub options: FluxOptions,
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoFluxProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoFluxProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoSudokuProxy {
     pub name: String,
     pub server: String,
     pub port: u16,
     pub key: String,
-    #[serde(default)]
+    // UDP is always exposed by the client; defaulting to true
+    // keeps configs that omit `udp` working while an explicit
+    // `udp: false` is rejected at conversion.
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_true"
+    )]
     pub udp: bool,
     #[serde(flatten)]
     pub options: SudokuOptions,
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoSudokuProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoSudokuProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoMieruProxy {
     pub name: String,
     pub server: String,
@@ -654,7 +947,10 @@ pub struct MihomoMieruProxy {
     #[serde(default)]
     pub username: Option<String>,
     pub password: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub udp: bool,
     #[serde(default = "default_tcp")]
     pub transport: String,
@@ -669,20 +965,37 @@ pub struct MihomoMieruProxy {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoMieruProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoMieruProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoAnyTlsProxy {
     pub name: String,
     pub server: String,
     pub port: u16,
     pub password: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub udp: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_true"
+    )]
     pub tls: bool,
     #[serde(default, alias = "server-name", alias = "server_name", alias = "sni")]
     pub servername: Option<String>,
-    #[serde(default, rename = "skip-cert-verify", alias = "skip_cert_verify")]
+    #[serde(
+        default,
+        rename = "skip-cert-verify",
+        alias = "skip_cert_verify",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub skip_cert_verify: bool,
     #[serde(
         default,
@@ -695,11 +1008,21 @@ pub struct MihomoAnyTlsProxy {
     pub alpn: Option<OneOrManyStrings>,
     #[serde(default, rename = "padding-scheme", alias = "padding_scheme")]
     pub padding_scheme: Vec<String>,
+    /// Panel multiplex switch in mihomo shape: pack
+    /// concurrent sessions onto shared AnyTLS connections.
+    #[serde(default)]
+    pub smux: Option<MihomoSmuxOptions>,
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoAnyTlsProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoAnyTlsProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoNaiveProxy {
     pub name: String,
     pub server: String,
@@ -709,13 +1032,24 @@ pub struct MihomoNaiveProxy {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub udp: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_true"
+    )]
     pub tls: bool,
     #[serde(default, alias = "server-name", alias = "server_name", alias = "sni")]
     pub servername: Option<String>,
-    #[serde(default, rename = "skip-cert-verify", alias = "skip_cert_verify")]
+    #[serde(
+        default,
+        rename = "skip-cert-verify",
+        alias = "skip_cert_verify",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub skip_cert_verify: bool,
     #[serde(
         default,
@@ -726,7 +1060,10 @@ pub struct MihomoNaiveProxy {
     pub client_fingerprint: Option<UtlsFingerprint>,
     #[serde(default)]
     pub alpn: Option<OneOrManyStrings>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub quic: bool,
     #[serde(
         default,
@@ -741,8 +1078,14 @@ pub struct MihomoNaiveProxy {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoNaiveProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoNaiveProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoTuicProxy {
     pub name: String,
     pub server: String,
@@ -755,13 +1098,24 @@ pub struct MihomoTuicProxy {
     pub password: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_true"
+    )]
     pub udp: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_true"
+    )]
     pub tls: bool,
     #[serde(default, alias = "server-name", alias = "server_name", alias = "sni")]
     pub servername: Option<String>,
-    #[serde(default, rename = "skip-cert-verify", alias = "skip_cert_verify")]
+    #[serde(
+        default,
+        rename = "skip-cert-verify",
+        alias = "skip_cert_verify",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub skip_cert_verify: bool,
     #[serde(
         default,
@@ -770,11 +1124,26 @@ pub struct MihomoTuicProxy {
         deserialize_with = "deserialize_optional_fingerprint"
     )]
     pub client_fingerprint: Option<UtlsFingerprint>,
-    #[serde(default, rename = "disable-sni", alias = "disable_sni")]
+    #[serde(
+        default,
+        rename = "disable-sni",
+        alias = "disable_sni",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub disable_sni: bool,
-    #[serde(default, rename = "reduce-rtt", alias = "reduce_rtt")]
+    #[serde(
+        default,
+        rename = "reduce-rtt",
+        alias = "reduce_rtt",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub reduce_rtt: bool,
-    #[serde(default, rename = "fast-open", alias = "fast_open")]
+    #[serde(
+        default,
+        rename = "fast-open",
+        alias = "fast_open",
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub fast_open: bool,
     #[serde(default)]
     pub alpn: Option<OneOrManyStrings>,
@@ -808,8 +1177,14 @@ pub struct MihomoTuicProxy {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoTuicProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoTuicProxy").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MihomoRealityOpts {
     #[serde(rename = "public-key", alias = "public_key")]
     pub public_key: String,
@@ -818,10 +1193,19 @@ pub struct MihomoRealityOpts {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoRealityOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoRealityOpts").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoSmuxOptions {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+    )]
     pub enabled: bool,
     #[serde(default)]
     pub protocol: Option<String>,
@@ -834,8 +1218,15 @@ pub struct MihomoSmuxOptions {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoSmuxOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("MihomoSmuxOptions").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoWsOptions {
     #[serde(default)]
     pub path: Option<String>,
@@ -844,18 +1235,31 @@ pub struct MihomoWsOptions {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoWsOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoWsOptions").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoGrpcOptions {
     #[serde(default, rename = "grpc-service-name", alias = "grpc_service_name")]
     pub grpc_service_name: Option<String>,
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoGrpcOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("MihomoGrpcOptions").finish_non_exhaustive()
+    }
+}
 
 /// mihomo `http-opts`: TCP HTTP header camouflage options for
 /// `network: http` (method/path/headers of the fake request head).
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoHttpOptions {
     #[serde(default)]
     pub method: Option<String>,
@@ -866,8 +1270,14 @@ pub struct MihomoHttpOptions {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoHttpOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoHttpOptions").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MihomoXhttpOptions {
     #[serde(default)]
     pub path: Option<String>,
@@ -880,12 +1290,26 @@ pub struct MihomoXhttpOptions {
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
+impl std::fmt::Debug for MihomoXhttpOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MihomoXhttpOptions").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MihomoUdpOverTcpOptions {
     pub enabled: bool,
     pub version: Option<Value>,
     pub fields: BTreeMap<String, Value>,
+}
+impl std::fmt::Debug for MihomoUdpOverTcpOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: raw compat/config types may carry credentials in
+        // named or flattened fields; never print their values.
+        f.debug_struct("MihomoUdpOverTcpOptions")
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'de> Deserialize<'de> for MihomoUdpOverTcpOptions {
@@ -898,7 +1322,10 @@ impl<'de> Deserialize<'de> for MihomoUdpOverTcpOptions {
         enum Raw {
             Bool(bool),
             Object {
-                #[serde(default)]
+                #[serde(
+                    default,
+                    deserialize_with = "crate::config_compat::common::deserialize_bool_default"
+                )]
                 enabled: bool,
                 #[serde(default)]
                 version: Option<Value>,
@@ -957,14 +1384,20 @@ impl MihomoUdpOverTcpOptions {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum OneOrManyStrings {
     One(String),
     Many(Vec<String>),
 }
+impl std::fmt::Debug for OneOrManyStrings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: may carry credential-bearing strings in some fields.
+        f.debug_struct("OneOrManyStrings").finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum MihomoClientConfig {
     Route(RouteClientConfig),
     Shadowsocks(ShadowsocksClientConfig),
@@ -981,6 +1414,11 @@ pub enum MihomoClientConfig {
     Naive(NaiveClientConfig),
     Tuic(TuicClientConfig),
 }
+impl std::fmt::Debug for MihomoClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MihomoClientConfig").finish_non_exhaustive()
+    }
+}
 
 enum MihomoResolvedProxy<'a> {
     Proxy(&'a MihomoProxy),
@@ -989,8 +1427,85 @@ enum MihomoResolvedProxy<'a> {
 
 impl MihomoConfig {
     pub fn reject_unsupported_top_level_fields(&self) -> Result<()> {
-        ensure_no_extra_fields("mihomo config", &self.extra)?;
+        // Upstream-default spellings carry no behaviour to
+        // honour (`mode: rule`, `log-level: info`, empty
+        // placeholders); rejecting them only breaks configs
+        // that are already at the default.
+        let unsupported: BTreeMap<String, Value> = self
+            .extra
+            .iter()
+            .filter(|(key, value)| !mihomo_top_level_default(key, value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        ensure_no_extra_fields("mihomo config", &unsupported)?;
+        crate::config_compat::common::warn_all_duplicate_names(
+            "mihomo proxy/proxy-group",
+            self.proxies
+                .iter()
+                .map(|proxy| proxy.name())
+                .chain(self.proxy_groups.iter().map(|group| group.name.as_str())),
+        );
         self.dns.reject_unsupported_fields()?;
+        // audit16 L12: validate enhanced-mode even when TUN is
+        // absent/disabled (was only checked on the TUN path, so
+        // a garbage value silently meant no fake-ip).
+        match self
+            .dns
+            .enhanced_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+        {
+            None => {}
+            Some(mode)
+                if mode.eq_ignore_ascii_case("fake-ip")
+                    || mode.eq_ignore_ascii_case("redir-host")
+                    || mode.eq_ignore_ascii_case("normal") => {}
+            Some(mode) => {
+                anyhow::bail!("mihomo dns.enhanced-mode {mode:?} is not supported");
+            }
+        }
+        if let Some(range) = &self.dns.fake_ip_range
+            && !range.trim().is_empty()
+        {
+            // audit17 L05: real CIDR validation (was slash-only,
+            // so foo/bar and 999.0.0.0/99 passed until TUN start).
+            let range = range.trim();
+            // audit18 L08: bare IP (no /prefix), signed prefix
+            // (+24), IPv6 in the v4 field, and host-bits-set
+            // ranges are all rejected loudly instead of
+            // reaching the TUN pool in an unknown shape.
+            let valid = match range.split_once('/') {
+                Some((ip, prefix)) => {
+                    let prefix = prefix.trim();
+                    let prefix_ok = !prefix.is_empty()
+                        && prefix.bytes().all(|b| b.is_ascii_digit())
+                        && prefix.parse::<u32>().is_ok_and(|p| p <= 32);
+                    match (ip.trim().parse::<std::net::Ipv4Addr>(), prefix_ok) {
+                        (Ok(ip), true) => {
+                            let prefix = prefix.parse::<u32>().unwrap_or(33);
+                            let host_mask = if prefix == 32 { 0 } else { u32::MAX >> prefix };
+                            u32::from(ip) & host_mask == 0
+                        }
+                        _ => false,
+                    }
+                }
+                None => false,
+            };
+            if !valid {
+                anyhow::bail!("mihomo dns.fake-ip-range {range:?} is not a CIDR range");
+            }
+            let fake_ip_mode = self
+                .dns
+                .enhanced_mode
+                .as_deref()
+                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("fake-ip"));
+            if !fake_ip_mode {
+                tracing::warn!(
+                    "mihomo dns.fake-ip-range is set without enhanced-mode fake-ip; ignoring it"
+                );
+            }
+        }
         if let Some(tun) = &self.tun {
             tun.reject_unsupported_fields()?;
         }
@@ -998,10 +1513,26 @@ impl MihomoConfig {
     }
 
     pub fn proxy(&self, name: &str) -> Option<&MihomoProxy> {
+        crate::config_compat::common::warn_if_duplicate_name(
+            "mihomo proxy",
+            name,
+            self.proxies
+                .iter()
+                .filter(|proxy| proxy.name() == name)
+                .count(),
+        );
         self.proxies.iter().find(|proxy| proxy.name() == name)
     }
 
     pub fn proxy_group(&self, name: &str) -> Option<&MihomoProxyGroup> {
+        crate::config_compat::common::warn_if_duplicate_name(
+            "mihomo proxy-group",
+            name,
+            self.proxy_groups
+                .iter()
+                .filter(|group| group.name.as_str() == name)
+                .count(),
+        );
         self.proxy_groups
             .iter()
             .find(|group| group.name.as_str() == name)
@@ -1021,12 +1552,14 @@ impl MihomoConfig {
         listen: SocketAddr,
     ) -> Result<MihomoClientConfig> {
         self.reject_unsupported_top_level_fields()?;
+        self.reject_unsupported_local_listener_options()?;
         match self.resolve_proxy_target(name)? {
             MihomoResolvedProxy::Proxy(proxy) => proxy.to_client_config(listen),
             MihomoResolvedProxy::Route(default) => {
                 Ok(MihomoClientConfig::Route(RouteClientConfig {
                     listen,
                     default,
+                    private_block: false,
                 }))
             }
         }
@@ -1063,7 +1596,26 @@ impl MihomoConfig {
     pub fn local_socks_listen(&self) -> Result<Option<SocketAddr>> {
         self.reject_unsupported_top_level_fields()?;
         self.reject_unsupported_local_listener_options()?;
-        let Some(port) = self.mixed_port.or(self.socks_port) else {
+        // audit15 L-19: mixed+socks on different ports used to
+        // silently open only mixed. Aerion exposes one local
+        // listener; fail loudly (same port is fine: mixed
+        // already speaks SOCKS).
+        if let (Some(mixed), Some(socks)) = (self.mixed_port, self.socks_port)
+            && mixed != 0
+            && socks != 0
+            && mixed != socks
+        {
+            anyhow::bail!(
+                "mihomo mixed-port {mixed} and socks-port {socks} are two listeners; Aerion config runner exposes one local SOCKS listener"
+            );
+        }
+        // Port 0 disables the listener in mihomo semantics; it
+        // must not become a random ephemeral listen.
+        let Some(port) = self
+            .mixed_port
+            .filter(|port| *port != 0)
+            .or_else(|| self.socks_port.filter(|port| *port != 0))
+        else {
             return Ok(None);
         };
         let ip = match self.bind_address.as_deref().map(str::trim) {
@@ -1074,12 +1626,17 @@ impl MihomoConfig {
                 .parse()
                 .with_context(|| format!("parse mihomo bind-address {value}"))?,
         };
+        if !self.allow_lan && !ip.is_loopback() {
+            tracing::warn!(
+                "mihomo bind-address {ip} exposes the local listener beyond loopback despite allow-lan: false; bind-address wins"
+            );
+        }
         Ok(Some(SocketAddr::new(ip, port)))
     }
 
     fn reject_unsupported_local_listener_options(&self) -> Result<()> {
         ensure!(
-            self.port.is_none(),
+            self.port.is_none_or(|port| port == 0),
             "mihomo port is an HTTP proxy listener; Aerion config runner exposes a SOCKS listener only"
         );
         for (field, value, reason) in [
@@ -1115,7 +1672,10 @@ impl MihomoConfig {
             ),
         ] {
             ensure!(
-                !value.as_ref().map(value_has_data).unwrap_or(false),
+                !value
+                    .as_ref()
+                    .map(|value| !mihomo_value_is_placeholder(value))
+                    .unwrap_or(false),
                 "mihomo {field} requires {reason}"
             );
         }
@@ -1128,11 +1688,16 @@ impl MihomoConfig {
 
     pub fn route_table_with_assets(&self, assets_dir: Option<&Path>) -> Result<RouteTable> {
         self.reject_unsupported_top_level_fields()?;
+        self.reject_unsupported_local_listener_options()?;
         let mut table = RouteTable::default();
         for (index, rule) in self.rules.iter().enumerate() {
             table
                 .rules
                 .extend(self.parse_mihomo_route_rules(rule, index)?);
+            ensure!(
+                table.rules.len() <= 100_000,
+                "mihomo rules expand to more than 100000 route rules"
+            );
         }
         if let Some(dir) = assets_dir {
             load_mihomo_route_assets(&mut table, dir)?;
@@ -1159,6 +1724,9 @@ impl MihomoConfig {
             "{location} is empty"
         );
         let kind = parts[0].to_ascii_uppercase();
+        if kind == "DOMAIN-REGEX" {
+            return Ok(vec![parse_mihomo_domain_regex_rule(raw, location, action)?]);
+        }
         match kind.as_str() {
             "RULE-SET" => self.parse_mihomo_rule_set_expr(&parts, location, action),
             "OR" | "AND" | "NOT" => self.parse_mihomo_logical_expr(raw, location, action),
@@ -1220,6 +1788,7 @@ impl MihomoConfig {
 
     pub fn tun_config(&self, proxy_listen: SocketAddr) -> Result<Option<TunConfig>> {
         self.reject_unsupported_top_level_fields()?;
+        self.reject_unsupported_local_listener_options()?;
         let Some(tun) = &self.tun else {
             return Ok(None);
         };
@@ -1227,7 +1796,9 @@ impl MihomoConfig {
             return Ok(None);
         }
         ensure!(
-            tun.route_exclude_address_set.is_none(),
+            tun.route_exclude_address_set
+                .as_ref()
+                .is_none_or(|set| set.to_vec().iter().all(|v| v.trim().is_empty())),
             "mihomo tun route-exclude-address-set requires rule-set data"
         );
         let mut config = TunConfig::new(socks_proxy_url(proxy_listen));
@@ -1236,23 +1807,62 @@ impl MihomoConfig {
             config.setup = auto_route;
         }
         if let Some(mtu) = tun.mtu {
+            ensure!(
+                (576..=9000).contains(&mtu),
+                "mihomo tun mtu {mtu} is outside 576..=9000"
+            );
             config.mtu = mtu;
         }
         config.ipv6 = self.ipv6;
-        if self
+        match self
             .dns
             .enhanced_mode
             .as_deref()
-            .map(|mode| mode.eq_ignore_ascii_case("fake-ip"))
-            .unwrap_or(false)
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
         {
-            config.dns = TunDnsStrategy::Virtual;
+            None => {}
+            Some(mode) if mode.eq_ignore_ascii_case("fake-ip") => {
+                config.dns = TunDnsStrategy::Virtual;
+            }
+            Some(mode)
+                if mode.eq_ignore_ascii_case("redir-host")
+                    || mode.eq_ignore_ascii_case("normal") =>
+            {
+                tracing::warn!(
+                    "mihomo dns.enhanced-mode {mode} is not fake-ip; using direct DNS in TUN"
+                );
+            }
+            Some(mode) => {
+                anyhow::bail!("mihomo dns.enhanced-mode {mode:?} is not supported");
+            }
         }
         if let Some(fake_ip_range) = &self.dns.fake_ip_range {
-            config.virtual_dns_pool = fake_ip_range.trim().to_string();
+            if config.dns == TunDnsStrategy::Virtual {
+                config.virtual_dns_pool = fake_ip_range.trim().to_string();
+            } else if !fake_ip_range.trim().is_empty() {
+                tracing::warn!(
+                    "mihomo dns.fake-ip-range is set without enhanced-mode fake-ip; ignoring it"
+                );
+            }
         }
-        if tun.dns_hijack.is_some() && config.dns == TunDnsStrategy::Direct {
-            config.dns = TunDnsStrategy::OverTcp;
+        if let Some(dns_hijack) = &tun.dns_hijack {
+            let entries = dns_hijack.to_vec();
+            for entry in &entries {
+                let entry = entry.trim().to_ascii_lowercase();
+                ensure!(
+                    matches!(
+                        entry.as_str(),
+                        "any:53" | "tcp://any:53" | "udp://any:53" | "any" | "0.0.0.0:53"
+                    ),
+                    "mihomo tun dns-hijack entry {entry:?} is not supported; Aerion hijacks DNS on port 53 only"
+                );
+            }
+            // An empty dns-hijack list hijacks nothing; it must
+            // not switch the DNS strategy.
+            if !entries.is_empty() && config.dns == TunDnsStrategy::Direct {
+                config.dns = TunDnsStrategy::OverTcp;
+            }
         }
         if let Some(bypass) = &tun.route_exclude_address {
             config.bypass = bypass.to_vec();
@@ -1279,14 +1889,43 @@ mod route;
 pub use route::load_mihomo_route_assets;
 use route::*;
 
+/// Empty/default placeholder: null, false, 0, empty string,
+/// or containers of placeholders (`redir-port: 0` disables the
+/// listener upstream; `authentication: false` is no auth).
+fn mihomo_value_is_placeholder(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => true,
+        Value::Bool(true) => false,
+        Value::Number(number) => {
+            number.as_i64() == Some(0) || number.as_u64() == Some(0) || number.as_f64() == Some(0.0)
+        }
+        Value::String(value) => value.trim().is_empty(),
+        Value::Sequence(value) => value.iter().all(mihomo_value_is_placeholder),
+        Value::Mapping(value) => value.values().all(mihomo_value_is_placeholder),
+        Value::Tagged(value) => mihomo_value_is_placeholder(&value.value),
+    }
+}
+
+fn mihomo_top_level_default(key: &str, value: &Value) -> bool {
+    if mihomo_value_is_placeholder(value) {
+        return true;
+    }
+    let text = value.as_str().map(str::trim).unwrap_or_default();
+    match key {
+        "mode" => text.eq_ignore_ascii_case("rule"),
+        "log-level" | "log_level" => text.eq_ignore_ascii_case("info"),
+        _ => false,
+    }
+}
+
 fn value_has_data(value: &Value) -> bool {
     match value {
         Value::Null => false,
-        Value::Bool(value) => *value,
+        Value::Bool(_) => true,
         Value::Number(_) => true,
         Value::String(value) => !value.trim().is_empty(),
-        Value::Sequence(value) => !value.is_empty(),
-        Value::Mapping(value) => !value.is_empty(),
+        Value::Sequence(value) => value.iter().any(value_has_data),
+        Value::Mapping(value) => value.values().any(value_has_data),
         Value::Tagged(value) => value_has_data(&value.value),
     }
 }
@@ -1296,50 +1935,73 @@ fn option_text_has_data(value: Option<&String>) -> bool {
 }
 
 fn ensure_no_extra_fields(owner: &str, fields: &BTreeMap<String, Value>) -> Result<()> {
+    // Placeholder-aware like the other surfaces (audit13
+    // L-10): null/empty-string/empty-container unknown fields
+    // are absent; false/0 are data.
+    let unsupported: Vec<&String> = fields
+        .iter()
+        .filter(|(_, value)| value_has_data(value))
+        .map(|(key, _)| key)
+        .collect();
     ensure!(
-        fields.is_empty(),
-        "{owner} has unsupported fields {:?}",
-        fields.keys().collect::<Vec<_>>()
+        unsupported.is_empty(),
+        "{owner} has unsupported fields {}",
+        crate::config_compat::common::bounded_field_list(unsupported.iter().map(|s| s.as_str()))
     );
     Ok(())
 }
 
 fn ensure_no_proxy_extra_fields(owner: &str, fields: &BTreeMap<String, Value>) -> Result<()> {
     let unsupported = fields
-        .keys()
-        .filter(|key| !key.eq_ignore_ascii_case("type"))
+        .iter()
+        .filter(|(key, value)| !key.eq_ignore_ascii_case("type") && value_has_data(value))
+        .map(|(key, _)| key)
         .collect::<Vec<_>>();
     ensure!(
         unsupported.is_empty(),
-        "{owner} has unsupported fields {:?}",
-        unsupported
+        "{owner} has unsupported fields {}",
+        crate::config_compat::common::bounded_field_list(unsupported.iter().map(|s| s.as_str()))
     );
     Ok(())
 }
 
 fn mihomo_mapping_str<'a>(mapping: &'a Mapping, key: &str) -> Option<&'a str> {
     mapping
-        .get(&Value::String(key.to_string()))
+        .get(Value::String(key.to_string()))
         .and_then(Value::as_str)
 }
 
 fn mihomo_string_fields(mapping: &Mapping) -> BTreeMap<String, Value> {
     mapping
         .iter()
-        .filter_map(|(key, value)| {
-            let Value::String(key) = key else {
-                return None;
+        .map(|(key, value)| {
+            // Non-string keys must not vanish: they would bypass
+            // the unknown-field guard. Render them visibly so
+            // the guard rejects them by name.
+            let key = match key {
+                Value::String(key) => key.clone(),
+                other => format!("<non-string key {other:?}>"),
             };
-            Some((key.clone(), value.clone()))
+            (key, value.clone())
         })
         .collect()
 }
 
-pub(super) fn normalize_mihomo_proxy_value(value: &Value) -> Value {
+pub(super) fn normalize_mihomo_proxy_value(value: &Value) -> Result<Value> {
     let Value::Mapping(mapping) = value else {
-        return value.clone();
+        return Ok(value.clone());
     };
     let mut out = mapping.clone();
+    // audit20 L07: placeholder/scalar cleaning (nulls, alias
+    // placeholder twins, numeric password/name, yes/on bools)
+    // before coalesce/decode, same as the top-level loader.
+    {
+        let mut wrapped = Value::Mapping(std::mem::take(&mut out));
+        crate::config::clean_yaml_placeholders(&mut wrapped);
+        if let Value::Mapping(cleaned) = wrapped {
+            out = cleaned;
+        }
+    }
     let kind = mihomo_mapping_str(&out, "type")
         .unwrap_or_default()
         .trim()
@@ -1348,48 +2010,122 @@ pub(super) fn normalize_mihomo_proxy_value(value: &Value) -> Value {
     coalesce_sni_keys(
         &mut out,
         "servername",
-        &["servername", "sni", "server-name", "server_name"],
-    );
-    if out.contains_key(Value::String("server".into())) {
+        &[
+            "servername",
+            "sni",
+            "server-name",
+            "server_name",
+            "serverName",
+        ],
+    )?;
+    if let (Some(server), Some(host)) = (
+        out.get(Value::String("server".into())).cloned(),
+        out.get(Value::String("host".into())).cloned(),
+    ) {
+        // audit20 L07: placeholder server/host does not conflict;
+        // equivalent representations agree.
+        if !value_has_data(&server) && value_has_data(&host) {
+            out.remove(Value::String("server".into()));
+            out.insert(Value::String("server".into()), host);
+        } else {
+            ensure!(
+                !value_has_data(&host) || yaml_values_agree_mode(&server, &host, "server"),
+                "mihomo proxy sets conflicting server and host values; keep one"
+            );
+        }
         out.remove(Value::String("host".into()));
     }
     if kind == "flux" {
-        coalesce_alias_keys(&mut out, "key", &["key", "password", "uuid"]);
+        coalesce_alias_keys(&mut out, "key", &["key", "password", "uuid"])?;
+        // audit33 M6: camel spellings join the coalesce
+        // groups (struct aliases alone left double
+        // spellings / merge-base + explicit camel as
+        // duplicate-field at decode).
         coalesce_alias_keys(
             &mut out,
             "skip-cert-verify",
             &[
                 "skip-cert-verify",
                 "skip_cert_verify",
+                "skipCertVerify",
                 "insecure",
                 "allow_insecure",
+                "allowInsecure",
             ],
-        );
+        )?;
         coalesce_alias_keys(
             &mut out,
             "client-fingerprint",
-            &["client-fingerprint", "client_fingerprint", "fingerprint"],
-        );
+            &[
+                "client-fingerprint",
+                "client_fingerprint",
+                "clientFingerprint",
+                "fingerprint",
+            ],
+        )?;
+        // FluxOptions five fields: snake/kebab/camel
+        // double spellings coalesce like channel fields.
+        for (canonical, group) in [
+            (
+                "ip_strategy",
+                &["ip_strategy", "ip-strategy", "ipStrategy"][..],
+            ),
+            (
+                "standby_channels",
+                &["standby_channels", "standby-channels", "standbyChannels"][..],
+            ),
+            (
+                "channel_max_mbps",
+                &["channel_max_mbps", "channel-max-mbps", "channelMaxMbps"][..],
+            ),
+            (
+                "rotation_interval_sec",
+                &[
+                    "rotation_interval_sec",
+                    "rotation-interval-sec",
+                    "rotation-interval",
+                    "rotationIntervalSec",
+                ][..],
+            ),
+            (
+                "rotation_bytes_mb",
+                &[
+                    "rotation_bytes_mb",
+                    "rotation-bytes-mb",
+                    "rotation-bytes",
+                    "rotationBytesMb",
+                ][..],
+            ),
+        ] {
+            coalesce_alias_keys(&mut out, canonical, group)?;
+        }
     } else {
         coalesce_alias_keys(
             &mut out,
             "skip-cert-verify",
-            &["skip-cert-verify", "skip_cert_verify"],
-        );
-        if out.contains_key(Value::String("skip-cert-verify".into())) {
-            out.remove(Value::String("insecure".into()));
-            out.remove(Value::String("allow_insecure".into()));
-        }
+            &[
+                "skip-cert-verify",
+                "skip_cert_verify",
+                "skipCertVerify",
+                "insecure",
+                "allow_insecure",
+                "allowInsecure",
+            ],
+        )?;
         coalesce_alias_keys(
             &mut out,
             "client-fingerprint",
-            &["client-fingerprint", "client_fingerprint"],
-        );
+            &[
+                "client-fingerprint",
+                "client_fingerprint",
+                "clientFingerprint",
+            ],
+        )?;
         coalesce_alias_keys(
             &mut out,
             "obfs-password",
             &["obfs-password", "obfs_password"],
-        );
+        )?;
     }
     for (canonical, group) in [
         ("plugin-opts", &["plugin-opts", "plugin_opts"][..]),
@@ -1425,8 +2161,14 @@ pub(super) fn normalize_mihomo_proxy_value(value: &Value) -> Value {
         ),
         ("public-key", &["public-key", "public_key"][..]),
         ("short-id", &["short-id", "short_id"][..]),
-        ("resolved-v4", &["resolved-v4", "resolved_v4"][..]),
-        ("resolved-v6", &["resolved-v6", "resolved_v6"][..]),
+        (
+            "resolved-v4",
+            &["resolved-v4", "resolved_v4", "resolvedV4"][..],
+        ),
+        (
+            "resolved-v6",
+            &["resolved-v6", "resolved_v6", "resolvedV6"][..],
+        ),
         ("handshake-mode", &["handshake-mode", "handshake_mode"][..]),
         (
             "traffic-pattern",
@@ -1448,31 +2190,67 @@ pub(super) fn normalize_mihomo_proxy_value(value: &Value) -> Value {
         ),
         ("udp-relay-mode", &["udp-relay-mode", "udp_relay_mode"][..]),
     ] {
-        coalesce_alias_keys(&mut out, canonical, group);
+        coalesce_alias_keys(&mut out, canonical, group)?;
     }
     if let Some(Value::Sequence(channels)) = out.get_mut(Value::String("channels".into())) {
         for ch in channels.iter_mut() {
             if let Value::Mapping(ch_map) = ch {
+                // audit33 M6: a disabled channel (or one
+                // whose state arrives via a merge key the
+                // wire layer expands) must not reject the
+                // proxy here on alias garbage; the wire
+                // deserializer short-circuits disabled
+                // channels and coalesces the rest with
+                // explicit/merged order normalize cannot see.
+                let (state, conflict) = crate::flux::config::flux_explicit_state(ch_map);
+                if ch_map.contains_key(Value::String("<<".into()))
+                    || (state == Some(false) && !conflict)
+                {
+                    continue;
+                }
                 coalesce_sni_keys(
                     ch_map,
                     "sni",
-                    &["sni", "servername", "server_name", "server-name"],
-                );
+                    &[
+                        "sni",
+                        "servername",
+                        "server_name",
+                        "server-name",
+                        "serverName",
+                    ],
+                )?;
                 coalesce_alias_keys(
                     ch_map,
                     "server",
-                    &["server", "connect_host", "connect-host", "host"],
-                );
+                    &[
+                        "server",
+                        "connect_host",
+                        "connect-host",
+                        "connectHost",
+                        "host",
+                    ],
+                )?;
                 coalesce_alias_keys(
                     ch_map,
                     "ports",
-                    &["ports", "connect_ports", "connect-ports", "port"],
-                );
+                    &[
+                        "ports",
+                        "connect_ports",
+                        "connect-ports",
+                        "connectPorts",
+                        "port",
+                    ],
+                )?;
                 coalesce_alias_keys(
                     ch_map,
                     "fingerprint",
-                    &["fingerprint", "client-fingerprint", "client_fingerprint"],
-                );
+                    &[
+                        "fingerprint",
+                        "client-fingerprint",
+                        "client_fingerprint",
+                        "clientFingerprint",
+                    ],
+                )?;
                 coalesce_alias_keys(
                     ch_map,
                     "insecure",
@@ -1480,80 +2258,437 @@ pub(super) fn normalize_mihomo_proxy_value(value: &Value) -> Value {
                         "insecure",
                         "skip-cert-verify",
                         "skip_cert_verify",
+                        "skipCertVerify",
                         "allow_insecure",
+                        "allowInsecure",
                     ],
-                );
+                )?;
                 coalesce_alias_keys(
                     ch_map,
                     "public_key",
                     &["public_key", "public-key", "publicKey"],
-                );
+                )?;
                 coalesce_alias_keys(
                     ch_map,
                     "tls_binding",
                     &["tls_binding", "tls-binding", "tlsBinding"],
-                );
+                )?;
             }
         }
     }
-    Value::Mapping(out)
+    Ok(Value::Mapping(out))
 }
 
-fn is_yaml_ip_literal(raw: &str) -> bool {
-    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
-    trimmed.parse::<IpAddr>().is_ok()
-}
-
-fn coalesce_sni_keys(mapping: &mut Mapping, canonical: &str, keys: &[&str]) {
-    let mut values = Vec::new();
+fn coalesce_sni_keys(mapping: &mut Mapping, canonical: &str, keys: &[&str]) -> Result<()> {
+    let mut values: Vec<String> = Vec::new();
     for key in keys {
         if let Some(v) = mapping.remove(Value::String((*key).to_string())) {
-            values.push(v);
+            if v.is_null() {
+                continue;
+            }
+            // A non-string SNI (number/bool/mapping) was silently
+            // deleted, falling back to the server name for cert
+            // verification. Reject it instead.
+            let text = v
+                .as_str()
+                .map(str::trim)
+                .with_context(|| format!("mihomo proxy {key} must be a string SNI, got {v:?}"))?;
+            if !text.is_empty() && !values.iter().any(|existing| existing == text) {
+                values.push(text.to_string());
+            }
         }
     }
-    if values.is_empty() {
-        return;
+    // Distinct SNI aliases are a configuration conflict, not a
+    // preference order: silently picking one changes the
+    // certificate name being verified.
+    ensure!(
+        values.len() <= 1,
+        "mihomo proxy sets conflicting SNI aliases {values:?}; keep one of {keys:?}"
+    );
+    if let Some(chosen) = values.into_iter().next() {
+        mapping.insert(Value::String(canonical.to_string()), Value::String(chosen));
     }
-    let best = values
-        .iter()
-        .find(|v| {
-            v.as_str()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty() && !is_yaml_ip_literal(s))
-        })
-        .or_else(|| {
-            values
-                .iter()
-                .find(|v| v.as_str().map(str::trim).is_some_and(|s| !s.is_empty()))
-        })
-        .or_else(|| values.iter().find(|v| !v.is_null()))
-        .cloned();
-    if let Some(chosen) = best {
-        mapping.insert(Value::String(canonical.to_string()), chosen);
+    Ok(())
+}
+
+/// audit20 L07 + audit21 L06: representation-only differences
+/// agree only where the field type allows it. Strict
+/// (credential/string) fields compare exactly; numeric/bool
+/// fields accept canonical representations only ("51820" vs
+/// 51820, "true" vs true -- not "0123"/"yes"/trimmed secrets).
+fn yaml_values_agree_mode(a: &Value, b: &Value, canonical: &str) -> bool {
+    let strict = alias_field_is_strict(canonical);
+    if strict {
+        if a == b {
+            return true;
+        }
+        // audit24 L04: single-element array vs scalar agrees
+        // even strict (inner value exact), like the panel.
+        return match (a, b) {
+            (Value::Sequence(items), other) | (other, Value::Sequence(items)) => {
+                items.len() == 1 && &items[0] == other
+            }
+            _ => false,
+        };
+    }
+    // audit24 L04: yes/on/no/off only bool-agree against an
+    // actual bool counterpart; a string-semantics field
+    // (mode/type) written "yes" vs true must not merge.
+    match (a, b) {
+        (Value::String(t), Value::Bool(flag)) | (Value::Bool(flag), Value::String(t)) => {
+            // audit26 L02: string-semantics canonicals (enum
+            // fields) must not merge "true" with true.
+            const BOOL_ONLY: &[&str] = &[
+                "skip-cert-verify",
+                "insecure",
+                "udp-over-tcp",
+                "disable-sni",
+                "reduce-rtt",
+                "fast-open",
+                "tls_binding",
+                "resolved-v4",
+                "resolved-v6",
+                "udp",
+                "enabled",
+            ];
+            return BOOL_ONLY.contains(&canonical)
+                && matches!(
+                    (t.trim().to_ascii_lowercase().as_str(), flag),
+                    ("true" | "yes" | "on" | "1", true) | ("false" | "no" | "off" | "0", false)
+                );
+        }
+        _ => {}
+    }
+    // audit25 L02: bool spellings double-written agree on
+    // bool canonicals; enum canonicals agree case-insensitively.
+    const BOOL_CANONICALS: &[&str] = &[
+        "skip-cert-verify",
+        "insecure",
+        "udp-over-tcp",
+        "disable-sni",
+        "reduce-rtt",
+        "fast-open",
+        "tls_binding",
+        "resolved-v4",
+        "resolved-v6",
+        "udp",
+        "enabled",
+    ];
+    const ENUM_CANONICALS: &[&str] = &[
+        "packet-encoding",
+        "bbr-profile",
+        "congestion-control",
+        "handshake-mode",
+        "udp-relay-mode",
+        "quic-congestion-control",
+        "transport",
+        "network",
+        "ip-version",
+        "ip_version",
+        "mode",
+        "type",
+    ];
+    if let (Value::String(x), Value::String(y)) = (a, b) {
+        let (x, y) = (x.trim().to_ascii_lowercase(), y.trim().to_ascii_lowercase());
+        if BOOL_CANONICALS.contains(&canonical) {
+            let polarity = |s: &str| match s {
+                "true" | "yes" | "on" | "1" => Some(true),
+                "false" | "no" | "off" | "0" => Some(false),
+                _ => None,
+            };
+            if let (Some(px), Some(py)) = (polarity(&x), polarity(&y)) {
+                return px == py;
+            }
+        }
+        if ENUM_CANONICALS.contains(&canonical) && x == y {
+            return true;
+        }
+    }
+    fn norm(v: &Value, canonical: &str) -> Value {
+        match v {
+            Value::String(t) => {
+                let t = t.trim();
+                // audit22 L06: bool spellings single-write
+                // accepts must also agree when double-written.
+                // audit26 L02: only bool canonicals fold
+                // "true"->true; enum/string-semantics fields
+                // keep the literal string (and numeric string).
+                let bool_canonical = matches!(
+                    canonical,
+                    "skip-cert-verify"
+                        | "insecure"
+                        | "udp-over-tcp"
+                        | "disable-sni"
+                        | "reduce-rtt"
+                        | "fast-open"
+                        | "tls_binding"
+                        | "resolved-v4"
+                        | "resolved-v6"
+                        | "udp"
+                        | "enabled"
+                );
+                let string_semantics = matches!(
+                    canonical,
+                    "packet-encoding"
+                        | "bbr-profile"
+                        | "congestion-control"
+                        | "handshake-mode"
+                        | "udp-relay-mode"
+                        | "quic-congestion-control"
+                        | "transport"
+                        | "network"
+                        | "ip-version"
+                        | "ip_version"
+                        | "mode"
+                        | "type"
+                );
+                if bool_canonical {
+                    match t.to_ascii_lowercase().as_str() {
+                        "true" => return Value::Bool(true),
+                        "false" => return Value::Bool(false),
+                        _ => {}
+                    }
+                }
+                if !string_semantics
+                    && let Ok(n) = t.parse::<i64>()
+                    && n.to_string() == t
+                {
+                    return Value::Number(n.into());
+                }
+                // audit24 L04: float-string equivalence like
+                // the panel surface ("1.5" vs 1.5).
+                if !string_semantics
+                    && (t.contains('.') || t.contains(['e', 'E']))
+                    && let Ok(f) = t.parse::<f64>()
+                    && f.is_finite()
+                {
+                    return Value::Number(serde_yaml::Number::from(f));
+                }
+                Value::String(t.to_string())
+            }
+            Value::Sequence(items) => {
+                Value::Sequence(items.iter().map(|i| norm(i, canonical)).collect())
+            }
+            Value::Mapping(map) => Value::Mapping(
+                map.iter()
+                    .map(|(k, v)| {
+                        // audit24 L04: known opts subkeys agree
+                        // across hyphen/underscore spellings
+                        // (max-early-data vs max_early_data,
+                        // public-key vs public_key).
+                        let k = match k.as_str() {
+                            Some(key) => {
+                                let norm_key = key.replace(['-', '_'], "").to_ascii_lowercase();
+                                const KNOWN_SUBKEYS: &[&str] = &[
+                                    "maxearlydata",
+                                    "earlydataheadername",
+                                    "publickey",
+                                    "shortid",
+                                    "servername",
+                                    "skipcertverify",
+                                    "clientfingerprint",
+                                    "path",
+                                    "host",
+                                    "headers",
+                                    "password",
+                                    "privatekey",
+                                    "presharedkey",
+                                    "obfspassword",
+                                    "fingerprint",
+                                    "sni",
+                                    "key",
+                                    "uuid",
+                                    "token",
+                                    "secret",
+                                    "extraheaders",
+                                ];
+                                if KNOWN_SUBKEYS.contains(&norm_key.as_str()) {
+                                    Value::String(norm_key)
+                                } else {
+                                    k.clone()
+                                }
+                            }
+                            None => k.clone(),
+                        };
+                        let k = &k;
+                        // Credential/header values inside a
+                        // mapping stay exact (audit21 L06).
+                        let strict_child = k.as_str().is_some_and(|key| {
+                            matches!(
+                                key.replace(['-', '_'], "").to_ascii_lowercase().as_str(),
+                                "password"
+                                    | "key"
+                                    | "uuid"
+                                    | "token"
+                                    | "secret"
+                                    | "headers"
+                                    | "extraheaders"
+                                    | "publickey"
+                                    | "shortid"
+                                    | "path"
+                                    | "host"
+                                    | "sni"
+                                    | "servername"
+                                    | "fingerprint"
+                                    | "obfspassword"
+                                    | "privatekey"
+                                    | "presharedkey"
+                            )
+                        });
+                        let v = if strict_child {
+                            // audit23 L06: header maps: number/
+                            // bool values read as their string
+                            // form, string values stay exact.
+                            match v {
+                                Value::Mapping(headers)
+                                    if {
+                                        // audit26 L02: normalized
+                                        // header-name collision in
+                                        // one map must not drop a value.
+                                        let mut seen = std::collections::HashSet::new();
+                                        headers.keys().all(|hk| {
+                                            hk.as_str().is_none_or(|name| {
+                                                seen.insert(
+                                                    name.to_ascii_lowercase().replace('_', "-"),
+                                                )
+                                            })
+                                        })
+                                    } =>
+                                {
+                                    Value::Mapping(
+                                        headers
+                                            .iter()
+                                            .map(|(hk, hv)| {
+                                                let hv = match hv {
+                                                    Value::Number(n) => {
+                                                        Value::String(n.to_string())
+                                                    }
+                                                    Value::Bool(b) => Value::String(b.to_string()),
+                                                    Value::Sequence(items) => Value::Sequence(
+                                                        items
+                                                            .iter()
+                                                            .map(|item| match item {
+                                                                Value::Number(n) => {
+                                                                    Value::String(n.to_string())
+                                                                }
+                                                                Value::Bool(b) => {
+                                                                    Value::String(b.to_string())
+                                                                }
+                                                                other => other.clone(),
+                                                            })
+                                                            .collect(),
+                                                    ),
+                                                    other => other.clone(),
+                                                };
+                                                (
+                                                    // audit25 L02: header
+                                                    // names agree across
+                                                    // case/-/_ spellings.
+                                                    match hk.as_str() {
+                                                        Some(name) => Value::String(
+                                                            name.to_ascii_lowercase()
+                                                                .replace('_', "-"),
+                                                        ),
+                                                        None => hk.clone(),
+                                                    },
+                                                    hv,
+                                                )
+                                            })
+                                            .collect(),
+                                    )
+                                }
+                                other => other.clone(),
+                            }
+                        } else {
+                            norm(v, canonical)
+                        };
+                        (k.clone(), v)
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let (a, b) = (norm(a, canonical), norm(b, canonical));
+    if a == b {
+        return true;
+    }
+    match (&a, &b) {
+        (Value::Sequence(items), other) | (other, Value::Sequence(items)) => {
+            items.len() == 1 && &items[0] == other
+        }
+        (Value::Number(x), Value::Number(y)) => {
+            // audit26 L02: integers compare exactly, not via f64
+            // (2^53 neighbours must not agree).
+            if let (Some(a), Some(b)) = (x.as_i64(), y.as_i64()) {
+                a == b
+            } else if let (Some(a), Some(b)) = (x.as_u64(), y.as_u64()) {
+                a == b
+            } else {
+                x.as_f64().is_some_and(|v| y.as_f64() == Some(v))
+            }
+        }
+        // "1"/1 vs true only on bool canonicals (audit25 L02:
+        // string-semantics fields must not merge 1 with true).
+        (Value::Bool(flag), Value::Number(n)) | (Value::Number(n), Value::Bool(flag)) => {
+            BOOL_CANONICALS.contains(&canonical) && n.as_i64() == Some(i64::from(*flag))
+        }
+        _ => false,
     }
 }
 
-fn coalesce_alias_keys(mapping: &mut Mapping, canonical: &str, keys: &[&str]) {
-    let present = keys
-        .iter()
-        .filter(|k| mapping.contains_key(Value::String((**k).to_string())))
-        .count();
-    if present < 2 {
-        return;
-    }
-    let mut chosen = None;
+fn alias_field_is_strict(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "key"
+            | "password"
+            | "uuid"
+            | "obfs-password"
+            | "public-key"
+            | "short-id"
+            | "client-fingerprint"
+            | "fingerprint"
+            | "server"
+            | "sni"
+            // audit22 L06 + audit23 L06: string-semantics lists
+            // stay strict; mapping opts (ws-opts etc.) compare
+            // per child -- credential/path/host children exact,
+            // numeric/bool children representation-normalized.
+            | "public_key"
+            | "traffic-pattern"
+            | "nonce-pattern"
+            | "padding-scheme"
+    )
+}
+
+fn coalesce_alias_keys(mapping: &mut Mapping, canonical: &str, keys: &[&str]) -> Result<()> {
+    let mut chosen: Option<Value> = None;
     for key in keys {
         if let Some(v) = mapping.remove(Value::String((*key).to_string()))
-            && chosen.is_none()
-            && !v.is_null()
+            // false/0 are data, not placeholders (audit20 L07).
+            && value_has_data(&v)
         {
-            chosen = Some(v);
+            if let Some(existing) = &chosen {
+                ensure!(
+                    yaml_values_agree_mode(existing, &v, canonical),
+                    "mihomo proxy sets conflicting values for {canonical} aliases {keys:?}; keep one"
+                );
+                // audit25 L02: keep the scalar twin, not the
+                // single-element array, regardless of order.
+                if matches!(existing, Value::Sequence(items) if items.len() == 1)
+                    && !matches!(v, Value::Sequence(_))
+                {
+                    chosen = Some(v);
+                }
+            } else {
+                chosen = Some(v);
+            }
         }
     }
-    mapping.insert(
-        Value::String(canonical.to_string()),
-        chosen.unwrap_or(Value::Null),
-    );
+    if let Some(chosen) = chosen {
+        mapping.insert(Value::String(canonical.to_string()), chosen);
+    }
+    Ok(())
 }
 
 fn mihomo_transport_config(
@@ -1727,8 +2862,17 @@ fn smux_client_options(
     );
     let options = crate::sing_mux::MultiplexClientOptions {
         enabled: smux.enabled,
-        protocol: crate::sing_mux::MuxProtocol::parse(smux.protocol.as_deref().unwrap_or_default())
-            .with_context(|| format!("mihomo proxy {name} smux"))?,
+        // mihomo upstream smux protocol defaults to h2mux
+        // (sing-box multiplex defaults to smux; the two faces
+        // must not share the empty-string default).
+        protocol: crate::sing_mux::MuxProtocol::parse(
+            smux.protocol
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("h2mux"),
+        )
+        .with_context(|| format!("mihomo proxy {name} smux"))?,
         max_connections: smux.max_connections.unwrap_or(0),
         min_streams: smux.min_streams.unwrap_or(0),
         max_streams: smux.max_streams.unwrap_or(0),
@@ -1741,7 +2885,33 @@ fn smux_client_options(
     Ok(options)
 }
 
+/// Map mihomo smux options onto AnyTLS native multiplexing
+/// (protocol/min-streams are sing-mux tuning; validated, then
+/// named in a warning instead of silently dropped).
+fn smux_anytls_options(
+    name: &str,
+    smux: Option<&MihomoSmuxOptions>,
+) -> Result<crate::client::AnyTlsMultiplexOptions> {
+    let options = smux_client_options(name, smux)?;
+    if options.enabled && (smux.is_some_and(|s| s.protocol.is_some()) || options.min_streams > 0) {
+        tracing::warn!(
+            "mihomo AnyTLS proxy {name}: smux protocol/min-streams do not apply to AnyTLS native multiplexing; enabled/max-connections/max-streams honoured"
+        );
+    }
+    let anytls = crate::client::AnyTlsMultiplexOptions {
+        enabled: options.enabled,
+        max_connections: options.max_connections,
+        max_streams: options.max_streams,
+    };
+    anytls.validate()?;
+    Ok(anytls)
+}
+
 fn ensure_no_alpn(name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     ensure!(
         alpn_values(alpn).is_empty(),
         "mihomo proxy {name} sets ALPN, but this Aerion transport does not expose ALPN override"
@@ -1754,6 +2924,10 @@ fn ensure_vless_alpn(
     transport: &VlessTransportConfig,
     alpn: Option<&OneOrManyStrings>,
 ) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     if matches!(
         transport.kind,
         VlessTransportKind::Http2 | VlessTransportKind::Grpc
@@ -1780,6 +2954,10 @@ fn ensure_vless_alpn(
 }
 
 fn ensure_hy2_alpn(name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     let values = alpn_values(alpn);
     ensure!(
         values.is_empty() || (values.len() == 1 && values[0].eq_ignore_ascii_case("h3")),
@@ -1790,6 +2968,10 @@ fn ensure_hy2_alpn(name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
 }
 
 fn ensure_tuic_alpn(name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     let values = alpn_values(alpn);
     ensure!(
         values.is_empty() || values.iter().any(|value| value.eq_ignore_ascii_case("h3")),
@@ -1800,6 +2982,10 @@ fn ensure_tuic_alpn(name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
 }
 
 fn ensure_http_alpn(name: &str, alpn: Option<&OneOrManyStrings>) -> Result<()> {
+    ensure!(
+        !alpn_explicit_empty(alpn),
+        "explicit empty alpn placeholder container is not absent; remove alpn or list a protocol"
+    );
     let values = alpn_values(alpn);
     ensure!(
         values.is_empty() || (values.len() == 1 && values[0].eq_ignore_ascii_case("http/1.1")),
@@ -1862,16 +3048,58 @@ where
             if value.is_empty() {
                 return Ok(None);
             }
-            let digits = value
-                .chars()
-                .take_while(|ch| ch.is_ascii_digit())
-                .collect::<String>();
-            if digits.is_empty() {
+            // Parse the unit instead of ignoring it: "512 Kbps"
+            // used to become 512 Mbps (1000x the limit) and
+            // "1.5 Gbps" became 1. Stored value is whole Mbps;
+            // sub-Mbps/fractional limits are explicit errors
+            // rather than rounded up.
+            // Allow scientific notation ("1e3", "1.5e2 Mbps"):
+            // the exponent is part of the number, not the unit.
+            let bytes = value.as_bytes();
+            let mut split = value.len();
+            for (i, ch) in value.char_indices() {
+                if ch.is_ascii_digit() || ch == '.' {
+                    continue;
+                }
+                if (ch == 'e' || ch == 'E')
+                    && i > 0
+                    && bytes
+                        .get(i + 1)
+                        .is_some_and(|next| next.is_ascii_digit() || *next == b'+' || *next == b'-')
+                {
+                    continue;
+                }
+                if (ch == '+' || ch == '-') && i > 0 && matches!(bytes[i - 1], b'e' | b'E') {
+                    continue;
+                }
+                split = i;
+                break;
+            }
+            let (number, unit) = value.split_at(split);
+            let number: f64 = number.parse().map_err(|_| {
+                de::Error::custom(format!("invalid mihomo bandwidth value: {value}"))
+            })?;
+            let mbps = match unit.trim().to_ascii_lowercase().as_str() {
+                "" | "m" | "mb" | "mbps" => number,
+                "b" | "bps" => number / 1_000_000.0,
+                "k" | "kb" | "kbps" => number / 1_000.0,
+                "g" | "gb" | "gbps" => number * 1_000.0,
+                "t" | "tb" | "tbps" => number * 1_000_000.0,
+                other => {
+                    return Err(de::Error::custom(format!(
+                        "unsupported mihomo bandwidth unit: {other}"
+                    )));
+                }
+            };
+            if mbps <= 0.0 {
+                return Ok(None);
+            }
+            if !mbps.is_finite() || mbps.fract() != 0.0 || mbps > 1_000_000.0 {
                 return Err(de::Error::custom(format!(
-                    "invalid mihomo bandwidth value: {value}"
+                    "mihomo bandwidth {value:?} is not a whole number of Mbps; Aerion bandwidth limits are whole Mbps"
                 )));
             }
-            digits.parse::<u64>().map(Some).map_err(de::Error::custom)
+            Ok(Some(mbps as u64))
         }
         None => Ok(None),
     }

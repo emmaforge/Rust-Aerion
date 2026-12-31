@@ -42,3 +42,23 @@ async fn closed_subscriber_is_pruned() {
     assert!(!bridge.has_subscribers());
     assert_eq!(bridge.dropped(), 0);
 }
+
+#[tokio::test]
+async fn subscriber_count_and_entry_size_are_capped() {
+    let bridge = LogBridge::new();
+    let mut receivers = Vec::new();
+    for _ in 0..(MAX_LOG_SUBSCRIBERS + 4) {
+        receivers.push(bridge.subscribe());
+    }
+    // Over-cap subscribers get an already-closed receiver.
+    assert!(receivers[MAX_LOG_SUBSCRIBERS].recv().await.is_none());
+
+    let subscriber = tracing_subscriber::registry().with(bridge.layer());
+    let big = "x".repeat(MAX_LOG_MESSAGE_BYTES * 2);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(payload = %big, "big event");
+    });
+    let entry = receivers[0].recv().await.expect("log bridge event");
+    assert!(entry.fields["payload"].len() <= MAX_LOG_MESSAGE_BYTES + 16);
+    assert!(entry.fields["payload"].ends_with("<truncated>"));
+}

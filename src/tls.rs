@@ -26,7 +26,7 @@ pub(crate) const MAX_KEY_FILE_LEN: usize = 256 * 1024;
 pub use crate::tls_ech::TlsEchServerKeys;
 
 /// Material required to build a server-side TLS acceptor (rustls or BoringSSL+ECH).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerTlsMaterial {
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
@@ -36,6 +36,23 @@ pub struct ServerTlsMaterial {
     pub alpn_protocols: Vec<Vec<u8>>,
     pub early_data: bool,
     pub ech: Option<TlsEchServerKeys>,
+}
+
+// Manual Debug: `key` is a private key and `ech` carries ECH
+// private key material; neither may ever reach a log line.
+impl fmt::Debug for ServerTlsMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerTlsMaterial")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("certificates", &self.certificates.len())
+            .field("key", &self.key.as_ref().map(|_| "***"))
+            .field("label", &self.label)
+            .field("alpn_protocols", &self.alpn_protocols.len())
+            .field("early_data", &self.early_data)
+            .field("ech", &self.ech)
+            .finish()
+    }
 }
 
 impl ServerTlsMaterial {
@@ -90,6 +107,9 @@ impl ServerTlsAcceptor {
     }
 }
 
+// Boxing the rustls stream would allocate per accepted connection;
+// the enum itself lives on the connection task's heap future.
+#[allow(clippy::large_enum_variant)]
 pub enum ServerTlsStream {
     Rustls(tokio_rustls::server::TlsStream<tokio::net::TcpStream>),
     #[cfg(feature = "server-ech")]
@@ -251,6 +271,11 @@ pub fn build_server_tls_acceptor(material: &ServerTlsMaterial) -> Result<ServerT
 }
 
 #[derive(Debug)]
+/// `insecure: true` only: accepts any certificate AND any
+/// handshake signature (rustls requires the verifier to assert
+/// both). This is the documented meaning of insecure mode —
+/// it must never be reachable without the explicit opt-in,
+/// which the config layer enforces against pins/CA combos.
 pub(crate) struct InsecureVerifier;
 
 impl ServerCertVerifier for InsecureVerifier {
@@ -449,6 +474,58 @@ impl ServerCertVerifier for CertificatePinsVerifier {
     }
 }
 
+/// CA chain verification AND certificate pins: configuring both
+/// a custom CA and pins must apply both checks (the pin is a
+/// safety net under the CA), never silently drop one of them.
+#[derive(Debug)]
+struct PinnedCaVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    pins: CertificatePinsVerifier,
+}
+
+impl ServerCertVerifier for PinnedCaVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, RustlsError> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        self.pins
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 pub(crate) fn parse_certificate_sha256_pins(values: &[String]) -> Result<Vec<[u8; 32]>> {
     let mut fingerprints = Vec::new();
     for value in values {
@@ -474,14 +551,19 @@ pub(crate) fn parse_certificate_sha256_pins(values: &[String]) -> Result<Vec<[u8
                 "certificate SHA-256 pin must be a hex digest"
             );
             let bytes = hex::decode(&value).context("decode certificate SHA-256 pin")?;
-            fingerprints.push(
-                bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("certificate SHA-256 pin length is invalid"))?,
-            );
+            let pin: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("certificate SHA-256 pin length is invalid"))?;
+            if !fingerprints.contains(&pin) {
+                fingerprints.push(pin);
+            }
         }
     }
+    ensure!(
+        values.is_empty() || !fingerprints.is_empty(),
+        "certificate SHA-256 pin list contains no pin"
+    );
     Ok(fingerprints)
 }
 
@@ -500,7 +582,17 @@ fn supported_signature_schemes() -> Vec<SignatureScheme> {
 }
 
 pub fn init_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    if rustls::crypto::ring::default_provider()
+        .install_default()
+        .is_err()
+    {
+        // Another provider was installed first (embedding host);
+        // surface it instead of silently running on unknown
+        // crypto defaults.
+        tracing::warn!(
+            "rustls default crypto provider was already installed; keeping the existing provider"
+        );
+    }
 }
 
 pub fn client_config(insecure: bool) -> Arc<ClientConfig> {
@@ -722,10 +814,27 @@ fn build_client_config_with_custom_roots(
     disable_system_roots: bool,
     pinned_cert_sha256: &[String],
 ) -> Result<Arc<ClientConfig>> {
+    // `insecure` must not silently override pins/CA: an operator
+    // who configured a pin as a safety net under `insecure`
+    // would otherwise get no verification at all. Refuse that
+    // combination. Pins plus a custom CA is unambiguous and
+    // strictly stronger than either alone, so both checks apply
+    // (PinnedCaVerifier); rejecting it broke configurations
+    // that set both.
+    ensure!(
+        !insecure
+            || (pinned_cert_sha256.is_empty()
+                && ca_cert_paths.is_empty()
+                && ca_certificates.is_empty()
+                && !disable_system_roots),
+        "insecure TLS cannot be combined with certificate pins or custom CA settings; remove one of them"
+    );
     if insecure {
         return Ok(build_client_config(insecure, fingerprint, early_data));
     }
-    if !pinned_cert_sha256.is_empty() {
+    let has_custom_ca = !ca_cert_paths.is_empty() || !ca_certificates.is_empty();
+    if !pinned_cert_sha256.is_empty() && !has_custom_ca {
+        // Pin-only: no CA chain check (self-signed servers).
         let mut config = ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(
@@ -738,7 +847,7 @@ fn build_client_config_with_custom_roots(
         config.enable_early_data = early_data;
         return Ok(Arc::new(config));
     }
-    if ca_cert_paths.is_empty() && ca_certificates.is_empty() && !disable_system_roots {
+    if !has_custom_ca && !disable_system_roots {
         return Ok(build_client_config(insecure, fingerprint, early_data));
     }
     let mut roots = RootCertStore::empty();
@@ -758,9 +867,24 @@ fn build_client_config_with_custom_roots(
             roots.add(cert).with_context(|| format!("add {label}"))?;
         }
     }
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config = if pinned_cert_sha256.is_empty() {
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    } else {
+        // Custom CA + pins: chain/name/expiry verification
+        // against the roots AND the pin must both pass.
+        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .context("build CA certificate verifier")?;
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedCaVerifier {
+                inner,
+                pins: CertificatePinsVerifier::from_sha256_values(pinned_cert_sha256)?,
+            }))
+            .with_no_client_auth()
+    };
     config.alpn_protocols = fingerprint
         .map(UtlsFingerprint::rustls_alpn_protocols)
         .unwrap_or_default();
@@ -865,10 +989,31 @@ pub fn server_identity(
     key: Option<&str>,
     label: &str,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    // An empty path means "unset" on every backend (the
+    // BoringSSL/ECH path already treated it that way); a path
+    // *and* inline material is ambiguous and previously the
+    // path silently won, so refuse it explicitly.
+    let cert_path = cert_path.filter(|path| !path.as_os_str().is_empty());
+    let key_path = key_path.filter(|path| !path.as_os_str().is_empty());
+    ensure!(
+        cert_path.is_none() || certificates.is_empty(),
+        "{label} sets both a certificate path and inline certificates; remove one of them"
+    );
+    ensure!(
+        key_path.is_none() || key.is_none_or(|key| key.trim().is_empty()),
+        "{label} sets both a private key path and an inline private key; remove one of them"
+    );
     let certs = if let Some(path) = cert_path {
         load_certs(path)?
     } else {
         ensure!(!certificates.is_empty(), "{label} is missing certificate");
+        // Cap before joining so the join allocation itself is
+        // bounded by the same limit the parser enforces.
+        let total: usize = certificates.iter().map(|cert| cert.len() + 1).sum();
+        ensure!(
+            total <= MAX_CERT_FILE_LEN,
+            "{label} certificate exceeds the {MAX_CERT_FILE_LEN}-byte limit"
+        );
         load_certs_from_pem(&format!("{label} certificate"), &certificates.join("\n"))?
     };
     let key = if let Some(path) = key_path {

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, ready};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, mpsc};
 use tokio_rustls::TlsConnector;
@@ -23,7 +23,7 @@ const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
 const TROJAN_AUTH_LEN: usize = 56;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TrojanClientConfig {
     pub listen: SocketAddr,
     pub server_host: String,
@@ -45,9 +45,13 @@ pub struct TrojanClientConfig {
     pub mux_pool: Option<Arc<crate::sing_mux::MuxClientPool>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TrojanServerConfig {
     pub listen: SocketAddr,
+    /// Standalone servers block private/reserved destinations
+    /// (SSRF guard) unless this is set. Ignored when an embedder
+    /// installs its own router on the core (NodeRS path).
+    pub allow_private_destinations: bool,
     pub password: String,
     pub users: Vec<String>,
     pub cert_path: PathBuf,
@@ -64,6 +68,29 @@ pub struct TrojanServerConfig {
     /// transport handshake): captured bytes are relayed here.
     pub fallback: SocketAddr,
     pub multiplex: crate::sing_mux::MultiplexServerOptions,
+}
+
+impl std::fmt::Debug for TrojanClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrojanClientConfig")
+            .field("listen", &self.listen)
+            .field("server_host", &self.server_host)
+            .field("server_port", &self.server_port)
+            .field("password", &"<redacted>")
+            .field("sni", &self.sni)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for TrojanServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrojanServerConfig")
+            .field("listen", &self.listen)
+            .field("password", &"<redacted>")
+            .field("users", &self.users.len())
+            .field("fallback", &self.fallback)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TrojanServerConfig {
@@ -126,15 +153,23 @@ pub async fn run_trojan_client_listener(
         "Trojan client listening on socks5://{}",
         listener.local_addr()?
     );
+    if let Ok(addr) = listener.local_addr() {
+        crate::listener::warn_if_non_loopback_client_listener("Trojan", addr);
+    }
+    let admission = crate::listener::LocalClientAdmission::new();
     loop {
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept SOCKS client")?;
+        let Some(permit) = admission.try_admit() else {
+            continue;
+        };
         let config = config.clone();
         let core = core.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
+            let _permit = permit;
             if let Err(error) = handle_trojan_socks_with_core(stream, config, core, peer).await {
-                tracing::warn!("Trojan SOCKS client {peer} failed: {error:?}");
+                crate::gated_warn!("Trojan SOCKS client {peer} failed: {error:?}");
             }
         });
     }
@@ -142,6 +177,10 @@ pub async fn run_trojan_client_listener(
 
 pub async fn run_trojan_server(config: TrojanServerConfig) -> Result<()> {
     let core = ProxyCore::from_credentials(&config.password, &config.users);
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     run_trojan_server_with_core(config, core).await
 }
 
@@ -149,6 +188,10 @@ pub async fn run_trojan_server_with_core(
     config: TrojanServerConfig,
     core: ProxyCore,
 ) -> Result<()> {
+    crate::server_routing::attach_standalone_private_block(
+        &core,
+        config.allow_private_destinations,
+    );
     ensure!(
         !(config.reality.is_some()
             && config
@@ -197,13 +240,13 @@ pub async fn run_trojan_server_with_core(
         let acceptor = acceptor.clone();
         let core = core.clone();
         let transport = transport.clone();
-        tokio::spawn(async move {
+        crate::client_tasks::spawn_client_task(async move {
             let _admission = admission;
             if let Err(error) =
                 handle_trojan_client(stream, acceptor, core, peer, transport, fallback, multiplex)
                     .await
             {
-                tracing::warn!("Trojan client {peer} failed: {error:?}");
+                crate::gated_warn!("Trojan client {peer} failed: {error:?}");
             }
         });
     }
@@ -291,13 +334,11 @@ async fn handle_trojan_udp_associate_counted(
     config: TrojanClientConfig,
     session: CoreSession,
 ) -> Result<()> {
-    let bind_ip = match control.local_addr()?.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        ip => ip,
-    };
+    let bind_ip = crate::protocol::associate_bind_ip(control.local_addr()?.ip());
     let udp = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
         .await
         .with_context(|| format!("bind Trojan SOCKS UDP associate socket on {bind_ip}:0"))?;
+    let control_ip = control.peer_addr().map(|addr| addr.ip()).ok();
     socks::write_reply_with_bind(&mut control, 0x00, udp.local_addr()?).await?;
 
     let mut server = connect_trojan_server(&config).await?;
@@ -319,21 +360,52 @@ async fn handle_trojan_udp_associate_counted(
         let session = session.clone();
         async move {
             let mut buffer = crate::relay::UdpBuffer::acquire(u16::MAX as usize + 32);
+            let mut locked_peer: Option<SocketAddr> = None;
             loop {
                 let (read, peer) = udp
                     .recv_from(&mut buffer)
                     .await
                     .context("receive SOCKS UDP packet")?;
-                let _ = client_tx.try_send(peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                if !crate::protocol::udp_peer_allowed(control_ip, peer.ip()) {
+                    continue;
+                }
+                // Parse before locking: a malformed datagram
+                // from another port on the same IP must not
+                // claim the association (F3).
+                let Ok((target, payload)) = uot::parse_socks_udp_packet(&buffer[..read]) else {
+                    continue;
+                };
+                // First valid datagram locks the reply peer; a
+                // later packet from another port on the same IP
+                // must not hijack replies.
+                match locked_peer {
+                    None => {
+                        locked_peer = Some(peer);
+                        let _ = client_tx.try_send(peer);
+                    }
+                    Some(locked) if locked != peer => continue,
+                    _ => {}
+                }
                 session.record_upload(payload.len()).await?;
-                let packet = encode_trojan_udp_packet(&target, payload)?;
-                writer
-                    .lock()
-                    .await
-                    .write_all(&packet)
-                    .await
-                    .context("write Trojan UDP packet")?;
+                let packet = match encode_trojan_udp_packet(&target, payload) {
+                    Ok(packet) => packet,
+                    Err(error) => {
+                        // One unencodable packet drops, it does
+                        // not kill the association.
+                        session.unrecord_upload(payload.len());
+                        tracing::debug!(?error, "encode Trojan UDP packet failed; dropping");
+                        continue;
+                    }
+                };
+                crate::relay::write_frame_counted(
+                    &mut *writer.lock().await,
+                    &packet,
+                    payload.len(),
+                    &session,
+                    true,
+                )
+                .await
+                .context("write Trojan UDP packet")?;
             }
         }
     };
@@ -348,12 +420,18 @@ async fn handle_trojan_udp_associate_counted(
                     next_peer = client_rx.recv() => if let Some(next_peer) = next_peer { peer = Some(next_peer); },
                     packet = read_trojan_udp_packet(&mut reader) => {
                         let Some(packet) = packet? else { return Ok::<(), anyhow::Error>(()); };
+                        let Some(peer) = peer else { continue };
                         session.record_download(packet.payload.len()).await?;
-                        let response = uot::encode_socks_udp_packet(&packet.target, &packet.payload)?;
-                        let peer = peer.context("SOCKS UDP peer is not known yet")?;
-                        udp.send_to(&response, peer)
-                            .await
-                            .with_context(|| format!("send SOCKS UDP response to {peer}"))?;
+                        let response = match uot::encode_socks_udp_packet(&packet.target, &packet.payload) {
+                            Ok(response) => response,
+                            Err(_) => {
+                                session.unrecord_download(packet.payload.len());
+                                continue;
+                            }
+                        };
+                        if udp.send_to(&response, peer).await.is_err() {
+                            session.unrecord_download(packet.payload.len());
+                        }
                     }
                 }
             }
@@ -382,6 +460,17 @@ async fn handle_trojan_udp_associate_counted(
 }
 
 async fn connect_trojan_server(config: &TrojanClientConfig) -> Result<TrojanTransport> {
+    // Handshake bound: a peer that accepts then never speaks
+    // must not pin the task/admission permit forever.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connect_trojan_server_inner(config),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect_trojan_server timed out"))?
+}
+
+async fn connect_trojan_server_inner(config: &TrojanClientConfig) -> Result<TrojanTransport> {
     let stream = dial_trojan_raw(config).await?;
     let dialer_config = config.clone();
     let dialer: vless_transport::XhttpDialer = Arc::new(move || {
@@ -583,15 +672,25 @@ async fn relay_trojan_fallback<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut remote = TcpStream::connect(fallback)
-        .await
-        .with_context(|| format!("connect Trojan fallback {fallback}"))?;
-    remote
-        .write_all(&stream.take_captured())
-        .await
-        .context("write Trojan fallback prefix")?;
+    let mut remote = tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        TcpStream::connect(fallback),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect Trojan fallback timed out"))?
+    .with_context(|| format!("connect Trojan fallback {fallback}"))?;
+    tokio::time::timeout(
+        crate::io_util::HANDSHAKE_TIMEOUT,
+        remote.write_all(&stream.take_captured()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("write Trojan fallback prefix timed out"))?
+    .context("write Trojan fallback prefix")?;
     stream.stop_capture();
-    copy_bidirectional(&mut stream, &mut remote)
+    // Same bounds as the REALITY fallback: rate-limited, idle and
+    // total timeouts, independent directions (no half-close
+    // truncation). Unauthenticated traffic is never billed.
+    reality::relay_fallback(stream, remote, &reality::RealityFallbackLimit::default())
         .await
         .context("relay Trojan fallback")?;
     Ok(())
@@ -665,7 +764,26 @@ where
     }
 }
 
+/// Idle cap for a Trojan UDP association, aligned with the
+/// VLESS UDP association (60s): Trojan UDP is a stream-carried
+/// association like VLESS's, so the same reaping bound applies
+/// (the 300s figure elsewhere is for SOCKS-style associations
+/// whose control connection is separate). Without it an idle
+/// association pinned its admission/session indefinitely.
+const TROJAN_UDP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn relay_trojan_udp<S>(stream: S, session: CoreSession) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    relay_trojan_udp_with_idle_timeout(stream, session, TROJAN_UDP_IDLE_TIMEOUT).await
+}
+
+async fn relay_trojan_udp_with_idle_timeout<S>(
+    stream: S,
+    session: CoreSession,
+    idle_timeout: std::time::Duration,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -676,13 +794,41 @@ where
     );
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
+    // Idle reaping keys off the last packet in either direction.
+    let last_activity = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+    let touch = {
+        let last_activity = last_activity.clone();
+        move || {
+            *last_activity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = tokio::time::Instant::now();
+        }
+    };
     let udp_to_remote = {
         let udp = udp.clone();
         let session = session.clone();
+        let touch = touch.clone();
         async move {
             while let Some(packet) = read_trojan_udp_packet(&mut reader).await? {
-                udp.send_routed_counted(&session, &packet.target, &packet.payload)
-                    .await?;
+                touch();
+                // One packet's DNS/send failure must not kill
+                // the whole association (a routing Block is
+                // already Ok(false) and likewise just drops the
+                // packet). Session cancellation still ends it.
+                if let Err(error) = udp
+                    .send_routed_counted(&session, &packet.target, &packet.payload)
+                    .await
+                {
+                    if session.is_cancelled() {
+                        return Err(error);
+                    }
+                    tracing::debug!(
+                        ?error,
+                        target = %target_name(&packet.target),
+                        "send Trojan UDP payload failed; dropping packet"
+                    );
+                }
+                touch();
             }
             Ok::<(), anyhow::Error>(())
         }
@@ -693,15 +839,35 @@ where
         async move {
             loop {
                 let (source, payload) = udp.recv().await.context("receive Trojan UDP response")?;
+                touch();
                 // Encode before charging so an encode failure
                 // does not bill an undelivered packet.
                 let packet = encode_trojan_udp_packet(&source, &payload)?;
                 session.record_download(payload.len()).await?;
-                let written = writer.lock().await.write_all(&packet).await;
-                if written.is_err() {
-                    session.unrecord_download(payload.len());
-                }
-                written.context("write Trojan UDP response")?;
+                crate::relay::write_frame_counted(
+                    &mut *writer.lock().await,
+                    &packet,
+                    payload.len(),
+                    &session,
+                    false,
+                )
+                .await
+                .context("write Trojan UDP response")?;
+                touch();
+            }
+        }
+    };
+    let idle_reaper = async {
+        let tick = (idle_timeout / 4).max(std::time::Duration::from_millis(1));
+        loop {
+            tokio::time::sleep(tick).await;
+            let idle_for = last_activity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .elapsed();
+            if idle_for >= idle_timeout {
+                tracing::debug!("Trojan UDP association idle; closing");
+                return;
             }
         }
     };
@@ -709,6 +875,7 @@ where
         _ = session.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
         result = udp_to_remote => result,
         result = remote_to_udp => result,
+        _ = idle_reaper => Ok(()),
     }
 }
 
@@ -740,8 +907,16 @@ where
     let target = read_trojan_address(reader).await?;
     read_crlf(reader).await?;
     match command {
-        CMD_CONNECT => Ok(TrojanRequest::Connect(target)),
-        CMD_UDP_ASSOCIATE => Ok(TrojanRequest::UdpAssociate),
+        CMD_CONNECT => {
+            target.validate()?;
+            Ok(TrojanRequest::Connect(target))
+        }
+        CMD_UDP_ASSOCIATE => {
+            // Associate carries a placeholder (standard clients
+            // send 0.0.0.0:0); only the host shape is checked.
+            target.validate_host()?;
+            Ok(TrojanRequest::UdpAssociate)
+        }
         other => bail!("unsupported Trojan command {other:#x}"),
     }
 }
@@ -750,22 +925,31 @@ async fn read_trojan_udp_packet<R>(reader: &mut R) -> Result<Option<TrojanUdpPac
 where
     R: AsyncRead + Unpin,
 {
-    let target = match read_trojan_address_or_eof(reader).await? {
-        Some(target) => target,
-        None => return Ok(None),
-    };
-    let mut length = [0u8; 2];
-    reader
-        .read_exact(&mut length)
-        .await
-        .context("read Trojan UDP packet length")?;
-    read_crlf(reader).await?;
-    let mut payload = vec![0u8; u16::from_be_bytes(length) as usize];
-    reader
-        .read_exact(&mut payload)
-        .await
-        .context("read Trojan UDP payload")?;
-    Ok(Some(TrojanUdpPacket { target, payload }))
+    loop {
+        let target = match read_trojan_address_or_eof(reader).await? {
+            Some(target) => target,
+            None => return Ok(None),
+        };
+        let mut length = [0u8; 2];
+        reader
+            .read_exact(&mut length)
+            .await
+            .context("read Trojan UDP packet length")?;
+        read_crlf(reader).await?;
+        let mut payload = vec![0u8; u16::from_be_bytes(length) as usize];
+        reader
+            .read_exact(&mut payload)
+            .await
+            .context("read Trojan UDP payload")?;
+        // A single packet with an invalid target (bad domain,
+        // port 0) is dropped after consuming its framing; it
+        // must not kill the whole association (M-07).
+        if let Err(error) = target.validate() {
+            tracing::debug!(?error, "dropping Trojan UDP packet with invalid target");
+            continue;
+        }
+        return Ok(Some(TrojanUdpPacket { target, payload }));
+    }
 }
 
 fn encode_trojan_udp_packet(target: &ProxyTarget, payload: &[u8]) -> Result<Vec<u8>> {
@@ -794,6 +978,9 @@ where
 }
 
 fn write_trojan_address_sync(out: &mut Vec<u8>, target: &ProxyTarget) -> Result<()> {
+    // Host shape always; port 0 stays legal for the associate
+    // placeholder, real targets are validate()d by callers.
+    target.validate_host()?;
     match target {
         ProxyTarget::Ip(addr) => match addr.ip() {
             IpAddr::V4(ip) => {
@@ -837,7 +1024,7 @@ where
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error).context("read Trojan address type"),
     }
-    Ok(Some(match atyp[0] {
+    let target = match atyp[0] {
         ATYP_IPV4 => {
             let mut octets = [0u8; 4];
             reader
@@ -874,7 +1061,8 @@ where
             )
         }
         other => bail!("unsupported Trojan address type {other:#x}"),
-    }))
+    };
+    Ok(Some(target.canonicalized()))
 }
 
 async fn read_crlf<R>(reader: &mut R) -> Result<()>

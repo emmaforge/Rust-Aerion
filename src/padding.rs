@@ -3,6 +3,28 @@ use md5::{Digest as Md5Digest, Md5};
 
 pub const PADDING_CHECKPOINT: isize = -1;
 
+/// Bounds for a padding scheme, whoever supplied it. The scheme
+/// can be pushed by the server to the client
+/// (CMD_UPDATE_PADDING_SCHEME), and each range becomes a real
+/// allocation + wire bytes, so an unbounded range is a remote
+/// memory/bandwidth amplifier. AnyTLS record lengths are u16,
+/// hence the 65535 range cap; the rest are generous multiples of
+/// any scheme in the wild (the default is 9 lines / stop=8).
+const MAX_PADDING_SCHEME_BYTES: usize = 64 * 1024;
+const MAX_PADDING_LINES: usize = 1024;
+const MAX_PADDING_RULES_PER_PACKET: usize = 64;
+const MAX_PADDING_TOTAL_RULES: usize = 4096;
+// audit17 L30: stop/per-packet totals near real schemes
+// (default stop=8, ~1KiB/packet); the old 1e6 stop and
+// 64x65535B per packet allowed ~4MiB WASTE per small frame.
+const MAX_PADDING_STOP: u32 = 1024;
+const MAX_PADDING_PACKET_BYTES: usize = 64 * 1024;
+// audit18 L05: cumulative cap across all packet indexes --
+// 1024 packets x 64KiB was ~64MiB WASTE per session from a
+// server-pushed scheme. Real schemes total a few KiB.
+const MAX_PADDING_TOTAL_BYTES: usize = 256 * 1024;
+const MAX_PADDING_RANGE: usize = u16::MAX as usize;
+
 const DEFAULT_SCHEME: &[&str] = &[
     "stop=8",
     "0=30-30",
@@ -50,27 +72,49 @@ impl PaddingScheme {
     }
 
     pub fn from_text(raw: &str) -> Result<Self> {
+        ensure!(
+            raw.len() <= MAX_PADDING_SCHEME_BYTES,
+            "padding scheme exceeds {MAX_PADDING_SCHEME_BYTES} bytes"
+        );
         let raw_lines = raw
             .lines()
             .map(|line| line.trim().to_string())
             .filter(|line| !line.is_empty())
             .collect::<Vec<_>>();
+        ensure!(
+            raw_lines.len() <= MAX_PADDING_LINES,
+            "padding scheme exceeds {MAX_PADDING_LINES} lines"
+        );
         let raw_text = raw_lines.join("\n");
         let mut stop = None;
-        let mut rules = Vec::new();
+        let mut rules: Vec<(u32, Vec<PaddingRule>)> = Vec::new();
+        let mut total_rules = 0usize;
+        let mut total_bytes = 0usize;
         for line in &raw_lines {
             let (key, value) = line
                 .split_once('=')
                 .with_context(|| format!("invalid padding line: {line}"))?;
             if key == "stop" {
+                ensure!(stop.is_none(), "padding scheme has duplicate stop lines");
                 let parsed = value.parse::<u32>().context("parse padding stop")?;
-                ensure!(parsed > 0, "padding stop must be positive");
+                ensure!(
+                    (1..=MAX_PADDING_STOP).contains(&parsed),
+                    "padding stop must be between 1 and {MAX_PADDING_STOP}"
+                );
                 stop = Some(parsed);
                 continue;
             }
             let packet = key
                 .parse::<u32>()
                 .with_context(|| format!("parse padding packet index: {key}"))?;
+            ensure!(
+                packet <= MAX_PADDING_STOP,
+                "padding packet index exceeds {MAX_PADDING_STOP}"
+            );
+            ensure!(
+                !rules.iter().any(|(index, _)| *index == packet),
+                "padding scheme has duplicate packet index {packet}"
+            );
             let mut packet_rules = Vec::new();
             for rule in value.split(',') {
                 if rule == "c" {
@@ -80,18 +124,43 @@ impl PaddingScheme {
                 let (min, max) = rule
                     .split_once('-')
                     .with_context(|| format!("invalid padding range: {rule}"))?;
-                let mut min = min
+                let min = min
                     .parse::<usize>()
                     .with_context(|| format!("parse padding range minimum: {rule}"))?;
-                let mut max = max
+                let max = max
                     .parse::<usize>()
                     .with_context(|| format!("parse padding range maximum: {rule}"))?;
-                if min > max {
-                    std::mem::swap(&mut min, &mut max);
-                }
-                ensure!(min > 0 && max > 0, "padding range must be positive");
+                ensure!(
+                    min > 0 && min <= max && max <= MAX_PADDING_RANGE,
+                    "padding range must satisfy 1 <= min <= max <= {MAX_PADDING_RANGE}: {rule}"
+                );
                 packet_rules.push(PaddingRule::Range(min, max));
             }
+            ensure!(
+                packet_rules.len() <= MAX_PADDING_RULES_PER_PACKET,
+                "padding packet {packet} exceeds {MAX_PADDING_RULES_PER_PACKET} rules"
+            );
+            let packet_bytes: usize = packet_rules
+                .iter()
+                .map(|rule| match rule {
+                    PaddingRule::Range(_, max) => *max,
+                    PaddingRule::Checkpoint => 0,
+                })
+                .sum();
+            ensure!(
+                packet_bytes <= MAX_PADDING_PACKET_BYTES,
+                "padding packet {packet} exceeds {MAX_PADDING_PACKET_BYTES} total padding bytes"
+            );
+            total_bytes += packet_bytes;
+            ensure!(
+                total_bytes <= MAX_PADDING_TOTAL_BYTES,
+                "padding scheme exceeds {MAX_PADDING_TOTAL_BYTES} cumulative padding bytes"
+            );
+            total_rules += packet_rules.len();
+            ensure!(
+                total_rules <= MAX_PADDING_TOTAL_RULES,
+                "padding scheme exceeds {MAX_PADDING_TOTAL_RULES} total rules"
+            );
             rules.push((packet, packet_rules));
         }
         let stop = stop.context("padding scheme missing stop")?;
@@ -138,11 +207,12 @@ impl PaddingScheme {
                 PaddingRule::Checkpoint => sizes.push(PADDING_CHECKPOINT),
                 PaddingRule::Range(min, max) if min == max => sizes.push(*min as isize),
                 PaddingRule::Range(min, max) => {
-                    let mut bytes = [0u8; 8];
-                    getrandom::fill(&mut bytes)
-                        .map_err(|error| anyhow::anyhow!("generate padding randomness: {error}"))?;
-                    let span = (*max - *min) as u64;
-                    sizes.push((*min + (u64::from_ne_bytes(bytes) % span) as usize) as isize);
+                    // Inclusive range, unbiased: the old
+                    // half-open modulo made a 10-11 rule always
+                    // produce 10 and skewed every other range.
+                    let span = (*max - *min) as u64 + 1;
+                    let offset = crate::io_util::random_below(span)?;
+                    sizes.push((*min + offset as usize) as isize);
                 }
             }
         }

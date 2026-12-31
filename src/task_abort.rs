@@ -25,7 +25,19 @@ impl TaskAbort {
     }
 
     pub async fn cancelled(&self) {
+        // Register the waiter *before* checking `done`: a bare
+        // `notified()` future does not register until first poll,
+        // so a trigger landing between the check and the await
+        // would call `notify_waiters()` with nobody registered
+        // and this future would then wait forever despite
+        // `done == true`. `enable()` registers synchronously;
+        // after it, either the check observes the trigger or
+        // `notify_waiters()` is guaranteed to wake us.
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        if notified.as_mut().enable() {
+            return;
+        }
         if self.done.load(Ordering::Acquire) {
             return;
         }

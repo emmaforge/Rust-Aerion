@@ -16,7 +16,8 @@ fn packet_fragments_roundtrip() -> Result<()> {
 
     let mut fragments = HashMap::new();
     let mut complete = None;
-    for frame in frames {
+    for (frame, fragment_payload) in frames {
+        assert!(fragment_payload <= payload.len());
         let packet = parse_packet_command(&Bytes::from(frame))?;
         if packet.frag_id > 0 {
             assert!(packet.target.is_none());
@@ -117,6 +118,7 @@ async fn idle_udp_sessions_are_reaped_and_fresh_ones_kept() {
     fn session(last_seen: Instant) -> Arc<ServerUdpSession> {
         let (outbound, _rx) = mpsc::channel(1);
         Arc::new(ServerUdpSession {
+            mode: Arc::new(StdMutex::new(TuicUdpRelayMode::Native)),
             last_seen: Arc::new(StdMutex::new(last_seen)),
             drops: crate::io_util::DropCounter::new(),
             outbound,
@@ -145,6 +147,7 @@ async fn udp_session_with_finished_task_is_dead() {
     fn session(response: JoinHandle<()>) -> Arc<ServerUdpSession> {
         let (outbound, _rx) = mpsc::channel(1);
         Arc::new(ServerUdpSession {
+            mode: Arc::new(StdMutex::new(TuicUdpRelayMode::Native)),
             last_seen: Arc::new(StdMutex::new(Instant::now())),
             drops: crate::io_util::DropCounter::new(),
             outbound,
@@ -258,4 +261,66 @@ async fn concurrent_creators_cannot_overshoot_cap() {
     .await
     .unwrap();
     assert!(refused.is_none());
+}
+
+#[tokio::test]
+async fn second_authentication_does_not_switch_session() {
+    let auth = TuicAuthState::new();
+    assert!(auth.set_session(CoreSession::disabled()).await);
+    // First authentication wins; the second is dropped.
+    assert!(!auth.set_session(CoreSession::disabled()).await);
+    assert!(auth.wait_session().await.is_ok());
+    auth.clear().await;
+    auth.set_error("closed".to_string()).await;
+    assert!(auth.wait_session().await.is_err());
+}
+
+#[tokio::test]
+async fn wait_session_wakes_on_set() {
+    // Regression: the waiter must be registered before the state
+    // check, or a set between check and await is lost.
+    let auth = Arc::new(TuicAuthState::new());
+    let waiter = {
+        let auth = auth.clone();
+        tokio::spawn(async move { auth.wait_session().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(auth.set_session(CoreSession::disabled()).await);
+    let joined = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter must wake")
+        .expect("waiter task");
+    assert!(joined.is_ok());
+}
+
+#[test]
+fn duplicate_first_fragment_cannot_rewrite_target() -> Result<()> {
+    let mut fragments = HashMap::new();
+    let first = TuicPacketCommand {
+        assoc_id: 1,
+        packet_id: 2,
+        frag_total: 2,
+        frag_id: 0,
+        target: Some(ProxyTarget::Domain("example.com".into(), 53)),
+        payload: Bytes::from_static(b"aa"),
+    };
+    assert!(push_fragment(&mut fragments, first)?.is_none());
+    let rewrite = TuicPacketCommand {
+        assoc_id: 1,
+        packet_id: 2,
+        frag_total: 2,
+        frag_id: 0,
+        target: Some(ProxyTarget::Domain("other.example".into(), 53)),
+        payload: Bytes::from_static(b"aa"),
+    };
+    assert!(push_fragment(&mut fragments, rewrite).is_err());
+    Ok(())
+}
+
+#[test]
+fn parse_tuic_user_keeps_password_verbatim() {
+    let user = parse_tuic_user(" 550e8400-e29b-41d4-a716-446655440000 : pass word ")
+        .expect("parse tuic user");
+    assert_eq!(user.uuid, "550e8400-e29b-41d4-a716-446655440000");
+    assert_eq!(user.password, " pass word ");
 }

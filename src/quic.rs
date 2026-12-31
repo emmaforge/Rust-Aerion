@@ -48,11 +48,8 @@ pub(crate) fn transport_config_with_idle_timeout(
     // Kill switch for paths where probing misbehaves in the
     // field: AERION_QUIC_MTU_DISCOVERY=0 pins datagrams at 1200.
     static MTU_DISCOVERY_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *MTU_DISCOVERY_ENABLED.get_or_init(|| {
-        std::env::var("AERION_QUIC_MTU_DISCOVERY")
-            .map(|value| value != "0")
-            .unwrap_or(true)
-    });
+    let enabled = *MTU_DISCOVERY_ENABLED
+        .get_or_init(|| crate::io_util::env_bool("AERION_QUIC_MTU_DISCOVERY", true));
     if enabled {
         let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
         // 1400 leaves room for salamander's 8-byte salt and

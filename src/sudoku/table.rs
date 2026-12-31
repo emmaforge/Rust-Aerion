@@ -194,6 +194,10 @@ impl Layout {
             }
             out.padding.sort_unstable();
             out.padding.dedup();
+            ensure!(
+                !out.padding.is_empty(),
+                "Sudoku table has no padding symbols"
+            );
             out.marker = out.padding[0];
         }
         out.packed_padding = out
@@ -231,7 +235,17 @@ impl Table {
         for (byte, &grid) in order.iter().take(256).enumerate() {
             inverse[grid] = byte as u16;
         }
-        let pattern = pattern.trim().to_ascii_lowercase();
+        // Normalize exactly like Layout (spaces removed) so the
+        // hint fingerprint matches the layout actually used.
+        let pattern = pattern.trim().to_ascii_lowercase().replace(' ', "");
+        if up && down && !pattern.is_empty() {
+            // Upstream ignores the pattern for ascii tables
+            // (existing configs rely on it), so this stays a
+            // warning — but a loud one naming the consequence.
+            tracing::warn!(
+                "Sudoku custom table pattern is IGNORED with ascii table type {canonical}; remove the pattern or switch table type if the peer honours it"
+            );
+        }
         let up_pattern = if up { "" } else { &pattern };
         let down_pattern = if down { "" } else { &pattern };
         let fingerprint = [
@@ -391,9 +405,12 @@ impl Encoder {
         self.rng.fill_bytes(&mut self.random);
         let (padding_random, puzzle_random) = self.random.split_at(draw_len);
         let mut draw = padding_random.iter().copied();
-        let pool = if packed {
+        let pool = if packed && !layout.packed_padding.is_empty() {
             &layout.packed_padding
         } else {
+            // packed_padding excludes the marker; a custom table
+            // whose only padding symbol is the marker would
+            // otherwise modulo an empty pool and panic.
             &layout.padding
         };
         self.output.clear();

@@ -46,3 +46,37 @@ fn keep_frame_includes_address_without_global_id() -> Result<()> {
     assert_eq!(payload, b"abc");
     Ok(())
 }
+
+#[tokio::test]
+async fn half_written_length_is_truncation_not_clean_eof() {
+    let mut current = None;
+    assert!(
+        read_packet(&mut [0x00u8].as_slice(), &mut current)
+            .await
+            .is_err()
+    );
+    assert!(
+        read_packet(&mut [].as_slice(), &mut current)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn new_without_destination_does_not_reuse_old_target() {
+    // metadata: [0, 0, NEW, 1] with no destination/GlobalID.
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&4u16.to_be_bytes());
+    chunk.extend_from_slice(&[0, 0, STATUS_NEW, 0x01]);
+    chunk.extend_from_slice(&1u16.to_be_bytes());
+    chunk.push(b'x');
+    let mut current = Some(ProxyTarget::Domain("example.com".to_string(), 53));
+    assert!(decode_packet_chunk(&chunk, &mut current).is_err());
+}
+
+#[test]
+fn zero_port_and_empty_domain_rejected() {
+    assert!(parse_destination_xudp(&[0, 0, ATYP_IPV4, 127, 0, 0, 1]).is_err());
+    assert!(parse_destination_xudp(&[0, 53, ATYP_DOMAIN, 0]).is_err());
+}

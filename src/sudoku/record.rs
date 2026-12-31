@@ -33,6 +33,9 @@ pub(super) fn bases(
     Ok((up, down))
 }
 
+// Cipher state is created once per epoch and boxed by the caller
+// (RecordCrypto::cipher); variant size is not on a hot path.
+#[allow(clippy::large_enum_variant)]
 enum Cipher {
     Aes(Aes128Gcm),
     ChaCha(ChaCha20Poly1305),
@@ -134,18 +137,22 @@ impl Receiver {
         let epoch = u32::from_be_bytes(header[..4].try_into()?);
         let seq = u64::from_be_bytes(header[4..].try_into()?);
         if let Some((old, next)) = self.counter {
+            // Epoch rollover restarts seq at 1 (sender side);
+            // an epoch jump carrying an arbitrary seq would let
+            // a replayed future record skip the sequence check
+            // (audit9 L-18).
             ensure!(
-                (epoch == old && seq == next) || (epoch > old && epoch - old <= 8),
+                (epoch == old && seq == next && next != u64::MAX)
+                    || (epoch > old && epoch - old <= 8 && seq <= 1),
                 "replayed or out-of-order Sudoku record"
             );
         }
         let plain = self
             .crypto
             .crypt(header, &self.decoded[14..length + 2], false)?;
-        self.counter = Some((
-            epoch,
-            seq.checked_add(1).context("Sudoku sequence exhausted")?,
-        ));
+        // seq == u64::MAX is the last record of an epoch; the
+        // next record must arrive under a higher epoch.
+        self.counter = Some((epoch, seq.saturating_add(1)));
         self.decoded.drain(..length + 2);
         Ok(Some(plain))
     }
@@ -153,11 +160,17 @@ impl Receiver {
         if !self.plain.is_empty() {
             return Ok(std::mem::take(&mut self.plain));
         }
+        let mut empty_records = 0usize;
         loop {
             if let Some(plain) = self.take_record()? {
                 if !plain.is_empty() {
                     return Ok(plain);
                 }
+                // Empty records are keepalive-shaped; an endless
+                // stream of them must not spin this task.
+                empty_records += 1;
+                ensure!(empty_records <= 1024, "too many empty Sudoku records");
+                continue;
             }
             let mut wire = [0; 16384];
             let n = reader.read(&mut wire).await?;
@@ -244,6 +257,16 @@ impl Sender {
         input: &[u8],
     ) -> Result<()> {
         for chunk in input.chunks(65507) {
+            if self.seq >= u64::MAX - 1 {
+                // Roll epoch before sequence exhaustion instead
+                // of failing mid-stream.
+                self.epoch = self
+                    .epoch
+                    .checked_add(1)
+                    .context("Sudoku epoch exhausted")?;
+                self.seq = 1;
+                self.bytes = 0;
+            }
             let mut header = [0u8; 12];
             header[..4].copy_from_slice(&self.epoch.to_be_bytes());
             header[4..].copy_from_slice(&self.seq.to_be_bytes());

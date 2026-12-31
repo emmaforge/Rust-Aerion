@@ -1,17 +1,15 @@
 # Aerion
 
-纯 Rust 代理协议核心，[RsNode](https://github.com/emmaforge/Rust-RsNode) 的服务端引擎，由 emmaforge 独立维护。
+纯 Rust 代理内核，同时提供客户端和服务器。
 
-在上游基础上经过多轮协议审计与性能优化：空闲内存与建连延迟明显领先，UDP 吞吐与重排控制实测优于主流实现，TCP 吞吐第一梯队；无界缓冲、重放、跨用户注入等问题已系统封堵。同时提供客户端和服务器，也可以单独当命令行工具，直接跑原生 TOML，或 mihomo / Xray / sing-box 配置。
+[RsNode](https://github.com/emmaforge/Rust-RsNode) 用它跑 Xboard 机器节点，[XBClient](https://github.com/MoeclubM/XBClient) 用它做连接、分流和 TUN。也可以单独当命令行工具，直接跑原生 TOML，或 mihomo / Xray / sing-box 配置。
 
-[![Tag](https://img.shields.io/github/v/tag/emmaforge/Rust-Aerion?style=flat-square&label=version)](https://github.com/emmaforge/Rust-Aerion/tags)
-[![CI](https://img.shields.io/github/actions/workflow/status/emmaforge/Rust-Aerion/aerion-ci.yml?style=flat-square&label=CI)](https://github.com/emmaforge/Rust-Aerion/actions/workflows/aerion-ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 ## 特性
 
 - **一端内核，两端复用**：同一套协议栈同时覆盖入站和出站，面板和客户端不容易各写各的。
-- **协议覆盖面大**：AnyTLS、Hysteria2、Mieru、[Sudoku](docs/sudoku.md)、Naive、Shadowsocks、Trojan、TUIC、VLESS（含 REALITY / Vision）、VMess，以及 HTTP / SOCKS、直连 / 阻断。
+- **协议覆盖面大**：AnyTLS、Hysteria2、Hysteria v1（服务端）、Mieru、[Sudoku](docs/sudoku.md)、[Flux](docs/flux.md)、Naive、Shadowsocks、Trojan、TUIC、VLESS（含 REALITY / Vision）、VMess，以及 HTTP / SOCKS、直连 / 阻断。
 - **配置兼容**：能读取 Clash Meta / mihomo YAML、Xray JSON/JSONC、sing-box JSON/JSONC，以及 Aerion 自己的 TOML。
 - **给面板用的记账**：多用户凭证、在线会话、设备数、速率和流量配额，热更新用户时保留已有计数。
 - **本地入口简单**：客户端暴露 SOCKS5（含 UDP ASSOCIATE），并可挂 TUN，方便桌面和 Android VPN 接入。
@@ -20,7 +18,7 @@
 ```text
 Xboard
   ├─ RsNode ── Aerion 服务端（用户、限速、证书）
-  └─ 上游客户端 ── Aerion 客户端 + 路由 + TUN
+  └─ XBClient ── Aerion 客户端 + 路由 + TUN
 ```
 
 ## 协议
@@ -29,8 +27,10 @@ Xboard
 | --- | :---: | :---: | :---: | :---: |
 | AnyTLS | ✓ | ✓ | TLS 多路复用 | UDP over TCP |
 | Hysteria2 | ✓ | ✓ | QUIC | 原生数据报 |
+| Hysteria v1 | — | ✓ | QUIC | 数据报会话 |
 | Mieru | ✓ | ✓ | 流 underlay | 原生包 underlay |
 | Sudoku | ✓ | ✓ | KIP、经典/packed 编码、HTTPMask legacy / WS | UDP over TCP |
+| Flux | ✓ | ✓ | 多路复用流通道 | 数据报通道 |
 | Naive | ✓ | ✓ | HTTP/1.1 · H2 · H3 | UDP over TCP |
 | Shadowsocks | ✓ | ✓ | AEAD / 2022 | SS UDP / UoT |
 | Trojan | ✓ | ✓ | TLS / WS / H2 / gRPC / XHTTP | 流内 UDP |
@@ -40,7 +40,7 @@ Xboard
 | HTTP / SOCKS | ✓ | 入站 | CONNECT | SOCKS UDP |
 | 直连 / 阻断 | ✓ | — | ✓ | ✓ |
 
-VLESS / Trojan / VMess 支持 raw TCP、WebSocket、HTTPUpgrade、HTTP/2、gRPC 和 XHTTP `stream-one`。VLESS 另支持 REALITY 与 XTLS Vision。Hysteria2 可开 Salamander 与 BBR。更细的字段与已知限制见 [docs](docs/README.md)。
+VLESS / Trojan / VMess 支持 raw TCP、WebSocket、HTTPUpgrade、HTTP/2、gRPC 和 XHTTP（`stream-one` / `stream-up` / `packet-up` / `auto`）。VLESS 另支持 REALITY 与 XTLS Vision。Hysteria2 可开 Salamander 与 BBR。更细的字段与已知限制见 [docs](docs/README.md)。已知边界：Hysteria v1 只有服务端；Sudoku HTTPMask 只支持 legacy/WS；保护 DNS 在 iOS/Android 上需要宿主注入系统解析器，默认不回退公共 DNS（可显式开启）；QUIC 只实现 v1。
 
 ## 快速开始
 
@@ -71,7 +71,7 @@ cargo build --release
 
 ### 命令行起 AnyTLS
 
-服务端需要先准备证书和私钥：
+服务端需要先准备证书和私钥。示例里的 `change-me` 只是占位符，正式使用必须换成强随机密码，不要直接照抄上线：
 
 ```bash
 ./target/release/aerion server \
@@ -155,16 +155,16 @@ key = "server.key"
 Aerion 负责把连接跑起来；选节点、解析订阅、展示套餐这些仍由接入方完成：
 
 - **RsNode** 从面板拉取节点和用户，交给 Aerion 监听并统计流量。
-- **上游客户端**把订阅编成客户端配置，先起本地 SOCKS，再挂 TUN 或系统代理。
+- **XBClient** 把订阅编成客户端配置，先起本地 SOCKS，再挂 TUN 或系统代理。
 
 模块划分见 [架构](docs/architecture.md)，用户与限速见 [用户与流量](docs/core.md)。
 
 ## 相关项目
 
-- [RsNode](https://github.com/emmaforge/Rust-RsNode) — Xboard / PxBoard 机器节点
-- [上游客户端 XBClient](https://github.com/MoeclubM/XBClient) — Xboard 用户端（上游项目）
+- [RsNode](https://github.com/emmaforge/Rust-RsNode) — Xboard 机器节点
+- [XBClient](https://github.com/MoeclubM/XBClient) — Xboard 用户端
 - [Xboard](https://github.com/cedar2025/Xboard) — 面板
 
 ## 许可
 
-Aerion 是 [MoeclubM/Aerion](https://github.com/MoeclubM/Aerion) 的 fork，现由 emmaforge 独立维护；上游项目与本仓库均以 MIT 许可发布。详见 [LICENSE](LICENSE)。
+MIT。详见 [LICENSE](LICENSE)。

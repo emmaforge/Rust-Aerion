@@ -25,7 +25,8 @@ fn randomized_no_alpn_omits_alpn_extension() -> Result<()> {
             .split(',')
             .nth(2)
             .unwrap_or_default()
-            .contains("16")
+            .split('-')
+            .any(|ext| ext == "16")
     );
     Ok(())
 }

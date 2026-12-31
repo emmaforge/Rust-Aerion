@@ -30,6 +30,11 @@ use tokio_rustls::TlsConnector;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_UPSTREAM_HEAD_LEN: usize = 64 * 1024;
 const MAX_REQUEST_BODY_LEN: usize = 16 * 1024 * 1024;
+/// String-mode content cap and proxy response total cap: the
+/// task cap alone would let 32 tasks each clone/stream an
+/// unbounded configured/upstream body.
+const MAX_STRING_CONTENT_LEN: usize = 1024 * 1024;
+const MAX_PROXY_RESPONSE_LEN: u64 = 64 * 1024 * 1024;
 /// Aggregate bounds for unauthenticated masquerade work.
 ///
 /// Per-request caps alone do not bound memory: a prober needs
@@ -166,7 +171,7 @@ impl MasqueradeLimiter {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MasqueradeConfig {
     File {
         directory: PathBuf,
@@ -180,6 +185,12 @@ pub enum MasqueradeConfig {
         headers: Vec<(String, String)>,
         content: String,
     },
+}
+impl std::fmt::Debug for MasqueradeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("MasqueradeConfig").finish_non_exhaustive()
+    }
 }
 
 /// Parse the sing-box/panel masquerade value. `null` and `{}` mean
@@ -292,8 +303,12 @@ pub fn parse_masquerade_value(value: &Value) -> Result<Option<MasqueradeConfig>>
                     let content = object
                         .get("content")
                         .and_then(Value::as_str)
-                        .context("masquerade string mode requires \"content\"")?
-                        .to_string();
+                        .context("masquerade string mode requires \"content\"")?;
+                    ensure!(
+                        content.len() <= MAX_STRING_CONTENT_LEN,
+                        "masquerade string content exceeds {MAX_STRING_CONTENT_LEN} bytes"
+                    );
+                    let content = content.to_string();
                     Ok(Some(MasqueradeConfig::String {
                         status_code,
                         headers,
@@ -322,8 +337,30 @@ fn ensure_only_keys(
 }
 
 fn validate_header(name: &str, value: &str) -> Result<()> {
+    // RFC 9110 token characters only; pseudo-headers and
+    // separators are rejected at parse time, not per request.
     ensure!(
-        !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && b != b':'),
+        !name.is_empty()
+            && name.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            }),
         "invalid masquerade header name {name:?}"
     );
     ensure!(
@@ -360,6 +397,12 @@ struct ProxyUrl {
 }
 
 fn parse_proxy_url(url: &str) -> Result<ProxyUrl> {
+    ensure!(
+        !url.bytes().any(|b| b <= b' ' || b == 0x7f),
+        "masquerade proxy url contains control characters or spaces"
+    );
+    // Fragments are never sent upstream.
+    let url = url.split('#').next().unwrap_or(url);
     let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (true, rest)
     } else if let Some(rest) = url.strip_prefix("http://") {
@@ -507,10 +550,12 @@ where
                 .await
                 .context("send masquerade response")?;
             if request.method() != http::Method::HEAD && !content.is_empty() {
-                stream
-                    .send_data(Bytes::from(content.clone()))
-                    .await
-                    .context("send masquerade body")?;
+                for chunk in content.as_bytes().chunks(32 * 1024) {
+                    stream
+                        .send_data(Bytes::copy_from_slice(chunk))
+                        .await
+                        .context("send masquerade body")?;
+                }
             }
             stream.finish().await.context("finish masquerade stream")
         }
@@ -569,12 +614,31 @@ where
     let Some(path) = resolved else {
         return send_fixed(stream, 404, "text/plain; charset=utf-8", b"404 Not Found").await;
     };
-    let mut file = match tokio::fs::File::open(&path).await {
+    // O_NONBLOCK + post-open metadata check closes the
+    // canonicalize/open race where the path is swapped for a
+    // FIFO (open would block) or a non-regular file.
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        options.custom_flags(nonblock);
+    }
+    let mut file = match options.open(&path).await {
         Ok(file) => file,
         Err(_) => {
             return send_fixed(stream, 404, "text/plain; charset=utf-8", b"404 Not Found").await;
         }
     };
+    match file.metadata().await {
+        Ok(metadata) if metadata.is_file() => {}
+        _ => {
+            return send_fixed(stream, 404, "text/plain; charset=utf-8", b"404 Not Found").await;
+        }
+    }
     let response = http::Response::builder()
         .status(200)
         .header("content-type", content_type_for(&path))
@@ -685,6 +749,20 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
     "proxy-authenticate",
 ];
 
+/// Headers that must never be forwarded to the masquerade
+/// upstream. `hysteria-*` carries the node credential
+/// (Hysteria-Auth is the bare password): a client that sent a
+/// wrong/old password, or a correct one in a non-auth shape,
+/// must not leak it into a third-party site's logs.
+fn should_forward_request_header(name: &str) -> bool {
+    !is_hop_by_hop(name)
+        && !name.eq_ignore_ascii_case("host")
+        && !name.eq_ignore_ascii_case("content-length")
+        && !name
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hysteria-"))
+}
+
 fn is_hop_by_hop(name: &str) -> bool {
     HOP_BY_HOP_HEADERS
         .iter()
@@ -751,10 +829,7 @@ where
     };
     head.push_str(&format!("Host: {host}\r\n"));
     for (name, value) in request.headers() {
-        if is_hop_by_hop(name.as_str())
-            || name == http::header::HOST
-            || name == http::header::CONTENT_LENGTH
-        {
+        if !should_forward_request_header(name.as_str()) {
             continue;
         }
         if let Ok(value) = value.to_str() {
@@ -829,23 +904,56 @@ trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 async fn connect_upstream(target: &ProxyUrl) -> Result<UpstreamStream> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((target.host.as_str(), target.port))
-        .await
-        .with_context(|| {
-            format!(
-                "resolve masquerade upstream {}:{}",
-                target.host, target.port
-            )
-        })?
-        .collect();
+    // audit16 L14: UPSTREAM_TIMEOUT covers DNS + dial + TLS.
+    let deadline = tokio::time::Instant::now() + UPSTREAM_TIMEOUT;
+    let addrs: Vec<SocketAddr> = tokio::time::timeout_at(
+        deadline,
+        crate::io_util::lookup_host_timeout(target.host.as_str(), target.port),
+    )
+    .await
+    .context("resolve masquerade upstream timed out")?
+    .with_context(|| {
+        format!(
+            "resolve masquerade upstream {}:{}",
+            target.host, target.port
+        )
+    })?;
     ensure!(
         !addrs.is_empty(),
         "masquerade upstream resolved to no addresses"
     );
+    // DNS-rebinding guard (audit14 L-05): the URL is operator
+    // configured, so an IP-literal private upstream is an
+    // explicit choice and stays allowed; a *domain* resolving
+    // into private/reserved space is not — unauthenticated
+    // masquerade requests must not reach local HTTP services
+    // because the upstream name was rebound.
+    let addrs: Vec<SocketAddr> = if target.host.parse::<std::net::IpAddr>().is_ok() {
+        addrs
+    } else {
+        addrs
+            .into_iter()
+            .filter(|addr| {
+                !crate::routing::is_private_blocked_ip(crate::srs::canonical_ip(addr.ip()))
+            })
+            .collect()
+    };
+    ensure!(
+        !addrs.is_empty(),
+        "masquerade upstream resolves to a private address"
+    );
+    // audit15 L-11: cap candidates and bound the whole dial
+    // by UPSTREAM_TIMEOUT total (was unbounded count x 15s
+    // serial, pinning one of 32 masquerade slots).
+    let addrs: Vec<SocketAddr> = addrs.into_iter().take(8).collect();
     let mut last_error = None;
     let mut tcp = None;
     for addr in addrs {
-        match tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect(addr)).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 tcp = Some(stream);
                 break;
@@ -879,7 +987,7 @@ async fn connect_upstream(target: &ProxyUrl) -> Result<UpstreamStream> {
     let connector = TlsConnector::from(Arc::new(tls_config));
     let server_name = ServerName::try_from(target.host.clone())
         .with_context(|| format!("invalid masquerade upstream host {}", target.host))?;
-    let stream = tokio::time::timeout(UPSTREAM_TIMEOUT, connector.connect(server_name, tcp))
+    let stream = tokio::time::timeout_at(deadline, connector.connect(server_name, tcp))
         .await
         .context("masquerade upstream TLS handshake timed out")?
         .context("masquerade upstream TLS handshake")?;
@@ -951,8 +1059,9 @@ where
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, value)| value.parse::<usize>().ok());
+    let mut total_sent: u64 = 0;
     if chunked {
-        return stream_chunked_body(upstream, reader, stream).await;
+        return stream_chunked_body(upstream, reader, stream, &mut total_sent).await;
     }
     let mut remaining = content_length;
     if !reader.pending.is_empty() {
@@ -960,6 +1069,11 @@ where
             Some(limit) => limit.min(reader.pending.len()),
             None => reader.pending.len(),
         };
+        total_sent += take as u64;
+        ensure!(
+            total_sent <= MAX_PROXY_RESPONSE_LEN,
+            "masquerade proxy response exceeds {MAX_PROXY_RESPONSE_LEN} bytes"
+        );
         stream
             .send_data(Bytes::copy_from_slice(&reader.pending[..take]))
             .await
@@ -985,6 +1099,11 @@ where
             Some(limit) => limit.min(read),
             None => read,
         };
+        total_sent += take as u64;
+        ensure!(
+            total_sent <= MAX_PROXY_RESPONSE_LEN,
+            "masquerade proxy response exceeds {MAX_PROXY_RESPONSE_LEN} bytes"
+        );
         stream
             .send_data(Bytes::copy_from_slice(&buffer[..take]))
             .await
@@ -999,6 +1118,7 @@ async fn stream_chunked_body<S>(
     upstream: &mut UpstreamStream,
     reader: &mut UpstreamReader,
     stream: &mut h3::server::RequestStream<S, Bytes>,
+    total_sent: &mut u64,
 ) -> Result<()>
 where
     S: h3::quic::BidiStream<Bytes>,
@@ -1041,6 +1161,11 @@ where
                 buffer.extend_from_slice(&chunk[..read]);
             }
             let take = remaining.min(buffer.len());
+            *total_sent += take as u64;
+            ensure!(
+                *total_sent <= MAX_PROXY_RESPONSE_LEN,
+                "masquerade proxy response exceeds {MAX_PROXY_RESPONSE_LEN} bytes"
+            );
             stream
                 .send_data(Bytes::copy_from_slice(&buffer[..take]))
                 .await
@@ -1216,15 +1341,51 @@ mod tests {
         // bytes of accounting, nothing per chunk.
         let limiter = MasqueradeLimiter::with_limits(32, MAX_AGGREGATE_MASQUERADE_BODY_LEN);
         let mut reservation = limiter.body_reservation();
-        let mut body = Vec::new();
+        let mut body_len = 0usize;
         for _ in 0..1_000_000 {
             reservation.reserve(1).expect("within aggregate budget");
-            body.push(0u8);
+            body_len += 1;
         }
         assert_eq!(reservation.reserved_bytes(), 1_000_000);
         assert_eq!(limiter.body_budget_used(), 1_000_000);
-        assert_eq!(body.len(), 1_000_000);
+        assert_eq!(body_len, 1_000_000);
         drop(reservation);
         assert_eq!(limiter.body_budget_used(), 0, "all bytes freed on drop");
+    }
+
+    #[test]
+    fn hysteria_headers_are_never_forwarded() {
+        // Hysteria-Auth carries the bare node password; it must
+        // not reach the masquerade upstream's logs.
+        assert!(!should_forward_request_header("Hysteria-Auth"));
+        assert!(!should_forward_request_header("hysteria-padding"));
+        assert!(!should_forward_request_header("HYSTERIA-CC-RX"));
+        assert!(!should_forward_request_header("host"));
+        assert!(!should_forward_request_header("connection"));
+        assert!(should_forward_request_header("user-agent"));
+        assert!(should_forward_request_header("accept"));
+    }
+
+    #[test]
+    fn proxy_url_fragment_stripped_and_controls_rejected() -> Result<()> {
+        let parsed = parse_proxy_url("https://example.com/site#frag")?;
+        assert_eq!(parsed.path_prefix, "/site");
+        assert!(parse_proxy_url("https://example.com/a b").is_err());
+        assert!(parse_proxy_url("https://example.com/\r\nx").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn header_names_must_be_tokens() {
+        assert!(validate_header("x-custom", "1").is_ok());
+        assert!(validate_header(":status", "200").is_err());
+        assert!(validate_header("bad name", "1").is_err());
+        assert!(validate_header("x-a", "a\r\nb").is_err());
+    }
+
+    #[test]
+    fn string_content_is_capped() {
+        let content = "x".repeat(MAX_STRING_CONTENT_LEN + 1);
+        assert!(parse_masquerade_value(&json!({"type": "string", "content": content})).is_err());
     }
 }

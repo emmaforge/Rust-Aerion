@@ -1,0 +1,15 @@
+# Self-maintained Rust toolchain pin (KK decision 2026-12-28): CI and
+# local builds use exactly this version; it does not float with the
+# upstream stable channel or the runner image.
+#
+# To upgrade: edit the version here AND every `toolchain:` input in
+# .github/workflows/ci.yml in the same commit, keep NodeRS on the same
+# version (its ci.yml / protocol-test.yml / release.yml and its own
+# rust-toolchain.toml), then let CI prove the new version before
+# relying on it. Note NodeRS protocol-test checks Aerion out under the
+# NodeRS tree, where rustup resolves the toolchain file from the
+# working directory upward -- the NodeRS pin governs that build, which
+# is why the two repos must stay in sync.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
