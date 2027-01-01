@@ -1,9 +1,409 @@
 name: CI
-on: [push, pull_request]
+
+# Rust toolchain is pinned to 1.100.1 (self-maintained, KK decision
+# 2026-12-28): it must not float with the upstream stable channel or
+# the runner image. To upgrade, change rust-toolchain.toml and every
+# `toolchain:` input in this repo's workflows in the same commit
+# (Aerion: ci.yml; NodeRS: ci.yml, protocol-test.yml, release.yml),
+# keeping Aerion and NodeRS on the same version, then let CI prove it.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      performance_base:
+        description: Base revision for benchmark-only run (empty runs full CI)
+        required: false
+        default: ''
+      performance_suite:
+        description: Benchmark suite to compare
+        type: choice
+        options: [codecs, transport, anytls, sudoku, authentication]
+        default: codecs
+
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  msrv:
+    if: github.event_name != 'workflow_dispatch' || inputs.performance_base == ''
+    name: MSRV 1.95 check
+    # audit19 L15: hosted-runner/apt float is a deliberate
+    # tradeoff here (toolchain itself is pinned; system libs
+    # are cmake/perl/pkg-config only). NodeRS pins a container
+    # because its scripts depend on coreutils behaviour.
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake perl pkg-config
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.95'
+      # rust-toolchain.toml pins 1.100.1 for every other job;
+      # RUSTUP_TOOLCHAIN overrides the file so this job actually
+      # proves the declared rust-version = "1.95" (code + locked
+      # dependencies) instead of silently building on the pin.
+      - name: Check on MSRV (default features)
+        env:
+          RUSTUP_TOOLCHAIN: '1.95'
+        run: cargo check --locked --all-targets
+      - name: Check on MSRV (no default features)
+        env:
+          RUSTUP_TOOLCHAIN: '1.95'
+        run: cargo check --locked --no-default-features --all-targets
+  library-tests:
+    if: github.event_name != 'workflow_dispatch' || inputs.performance_base == ''
+    name: Library protocol tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+      - name: Toolchain pins agree (audit20 L11)
+        run: python3 .github/scripts/toolchain_pins.py
+      - name: Reject replacement-character mojibake in sources/docs
+        shell: bash
+        run: |
+          # audit15 L-26: grep rc=2 (unreadable file etc.)
+          # must fail closed, not read as "no mojibake".
+          set +e
+          grep -RIn --exclude-dir=.git --exclude-dir=target \
+              --include='*.md' --include='*.rs' --include='*.toml' \
+              --include='*.yml' --include='*.yaml' --include='*.sh' \
+              --include='*.py' --include='*.json' --include='*.go' \
+              --include='*.service' --include='*.lock' \
+              --include='LICENSE' --include='.gitignore' \
+              $'\xef\xbf\xbd' .
+          grep_rc=$?
+          set -e
+          if [ "$grep_rc" -eq 0 ]; then
+            echo 'U+FFFD found above; fix the encoding instead of shipping mojibake.' >&2
+            exit 1
+          elif [ "$grep_rc" -ne 1 ]; then
+            echo "mojibake grep failed with rc=$grep_rc; failing closed" >&2
+            exit 1
+          fi
+      # audit19 L15: Aerion-side pure-Rust guard (NodeRS
+      # verify-pure-rust only scans the NodeRS tree).
+      - name: Enforce pure Rust protocol implementation
+        run: python3 .github/scripts/verify_pure_rust.py
+      - name: Python syntax check
+        run: |
+          python3 - <<'PYEOF'
+          import ast, glob, sys
+          github_files = glob.glob('.github/**/*.py', recursive=True)
+          # audit18 L14: .github/scripts/*.py is a real class;
+          # it must not silently vanish from the check.
+          if not github_files:
+              sys.exit('python syntax check matched no .github/**/*.py files')
+          files = github_files + glob.glob('tests/**/*.py', recursive=True)
+          if not files:
+              sys.exit('python syntax check matched no files')
+          for f in files:
+              ast.parse(open(f).read(), f)
+          print(f'python syntax OK: {len(files)} files')
+          PYEOF
+      - name: Clippy without optional server ECH
+        run: cargo clippy --locked --no-default-features --lib --tests -- -D warnings
+      - name: Test without optional server ECH
+        run: cargo test --locked --no-default-features
+  sudoku-interop:
+    if: github.event_name != 'workflow_dispatch' || inputs.performance_base == ''
+    name: Official Sudoku interoperability
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.4'
+      - run: |
+          git clone https://github.com/SUDOKU-ASCII/sudoku.git /tmp/sudoku-upstream
+          git -C /tmp/sudoku-upstream checkout 4889b53cb35355123bebd40e6c76a9582de7c23d
+          mkdir -p /tmp/sudoku-upstream/cmd/aerion-interop
+          cp tests/sudoku_interop/main.go /tmp/sudoku-upstream/cmd/aerion-interop/main.go
+          cd /tmp/sudoku-upstream
+          go mod verify
+          go build -mod=readonly -o /tmp/sudoku-interop ./cmd/aerion-interop
+      - run: |
+          # audit20 L11: named existence asserts before running.
+          cargo test --locked --no-default-features --lib -- --list > /tmp/sudoku-tests.txt
+          for name in official_go_half_close_receives_delayed_response official_go_peer_interoperates_in_both_directions; do
+            grep -Eq "(^|::)${name}: test$" /tmp/sudoku-tests.txt || { echo "sudoku interop test missing: $name" >&2; exit 1; }
+          done
+          # audit21 L09: env-gated sudoku tests skip silently
+          # when the variable is mistyped; assert it is live.
+          test -x "$SUDOKU_INTEROP_BIN" || { echo "SUDOKU_INTEROP_BIN missing/not executable" >&2; exit 1; }
+          cargo test --locked --no-default-features sudoku::tests -- --nocapture
+        env:
+          SUDOKU_INTEROP_BIN: /tmp/sudoku-interop
+  rust:
+    if: github.event_name != 'workflow_dispatch' || inputs.performance_base == ''
+    name: Rust ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        # Hosted-runner apt: distro is GitHub-managed and floats with the
+        # runner image, so per-package pins would break on image bumps;
+        # keep the install minimal instead.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake perl pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+      - name: Clippy
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Prepare Windows target examples directory
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path target/debug/examples | Out-Null
+
+      - name: Check
+        run: cargo check --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: VMess cipher cache benchmark
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --no-default-features cipher_cache_microbenchmark -- --ignored --nocapture
+
+  ios-check:
+    if: github.event_name != 'workflow_dispatch' || inputs.performance_base == ''
+    name: iOS target check
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Check iOS device target
+        run: cargo check --locked --no-default-features --target aarch64-apple-ios
+
+      - name: Check iOS simulator target
+        run: cargo check --locked --no-default-features --target aarch64-apple-ios-sim
+
+  android-check:
+    if: github.event_name != 'workflow_dispatch' || inputs.performance_base == ''
+    name: Android target check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-linux-android
+
+      - name: Configure Android NDK clang
+        shell: bash
+        run: |
+          ndk="${ANDROID_NDK_ROOT:-$ANDROID_NDK_LATEST_HOME}"
+          clang="$(find "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" -name 'aarch64-linux-android*-clang' | sort -V | tail -n 1)"
+          echo "CC_aarch64_linux_android=$clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Check Android arm64 target
+        run: cargo check --locked --no-default-features --target aarch64-linux-android
+
+  interop-ignored:
+    if: github.event_name != 'workflow_dispatch' || inputs.performance_base == ''
+    name: Interoperability tests (xray/sing-box/mihomo, UDP loopback)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+      # The #[ignore]d interop tests need real peer binaries. Versions
+      # and sha256 are pinned here (self-maintained, upgrade by editing
+      # this step deliberately); a checksum mismatch fails the job.
+      # No continue-on-error anywhere in this job: an interop failure
+      # must turn CI red (KK decision 2026-12-28).
+      - name: Install pinned interop peer binaries
+        shell: bash
+        env:
+          XRAY_RELEASE: v26.12.22
+          XRAY_SHA256: 70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
+          SING_BOX_RELEASE: v1.14.11
+          SING_BOX_SHA256: 4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec
+          # Deliberately newer than NodeRS protocol-test's
+          # v1.19.34 pin (that one matches the deployed client
+          # core; this one tracks upstream interop). Bump both
+          # consciously, not by copy-paste.
+          MIHOMO_RELEASE: v1.19.36
+          MIHOMO_SHA256: fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69
+        run: |
+          set -euo pipefail
+          fetch() {
+            curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
+              "$1" --output "$2"
+            echo "$3  $2" | sha256sum -c -
+          }
+          fetch "https://github.com/XTLS/Xray-core/releases/download/${XRAY_RELEASE}/Xray-linux-64.zip" \
+            /tmp/xray.zip "$XRAY_SHA256"
+          mkdir -p /tmp/xray-peer
+          python3 -m zipfile -e /tmp/xray.zip /tmp/xray-peer
+          chmod +x /tmp/xray-peer/xray
+          /tmp/xray-peer/xray version
+          fetch "https://github.com/SagerNet/sing-box/releases/download/${SING_BOX_RELEASE}/sing-box-${SING_BOX_RELEASE#v}-linux-amd64.tar.gz" \
+            /tmp/sing-box.tar.gz "$SING_BOX_SHA256"
+          mkdir -p /tmp/sing-box-peer
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp/sing-box-peer --strip-components=1
+          /tmp/sing-box-peer/sing-box version
+          fetch "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_RELEASE}/mihomo-linux-amd64-compatible-${MIHOMO_RELEASE}.gz" \
+            /tmp/mihomo.gz "$MIHOMO_SHA256"
+          gzip -dc /tmp/mihomo.gz > /tmp/mihomo-peer
+          chmod +x /tmp/mihomo-peer
+          /tmp/mihomo-peer -v
+      # Filter `interop` selects exactly the seven peer tests:
+      # vless_xhttp xray client/server, vless_encryption xray
+      # client/server/vision, sing_mux sing-box and mihomo clients.
+      - name: Run ignored interop tests against real peers
+        env:
+          XRAY_BIN: /tmp/xray-peer/xray
+          SING_BOX_BIN: /tmp/sing-box-peer/sing-box
+          MIHOMO_BIN: /tmp/mihomo-peer
+        run: |
+          # audit16 L09: a renamed test must not silently
+          # drop out of the filter; assert the names exist.
+          cargo test --locked --no-default-features --lib -- --ignored --list > /tmp/ignored-tests.txt
+          count="$(grep -c 'interop' /tmp/ignored-tests.txt || true)"
+          if [ "$count" -lt 7 ]; then
+            echo "expected >=7 ignored interop tests, found $count" >&2
+            cat /tmp/ignored-tests.txt >&2
+            exit 1
+          fi
+          # audit17 L08: assert the interop tests by name, not
+          # just a count a rename+add could satisfy.
+          for name in xray_client_xhttp_interop xray_server_xhttp_stream_one_interop xray_client_interop xray_server_interop xray_client_interop_vision_direct_inner_tls sing_mux_interop_sing_box_client sing_mux_interop_mihomo_client empty_first_family_does_not_mask_slow_other_family udp_server_forwards_domain_target_reply udp_association_pipelines_frames routed_udp_relays_proxy_and_bills_once udp_streams_packet_and_addr_modes mux_client_udp_echo cipher_cache_microbenchmark; do
+            # audit18 L14: exact test-name match, not substring.
+            grep -Eq "(^|::)${name}: test$" /tmp/ignored-tests.txt || { echo "ignored test missing: $name" >&2; exit 1; }
+          done
+          # audit21 L09: env-gated tests must not silently skip;
+          # peer binaries must exist and be executable.
+          for var in XRAY_BIN SING_BOX_BIN MIHOMO_BIN; do
+            eval "peer_path=\${$var:-}"
+            if [ -z "$peer_path" ] || [ ! -x "$peer_path" ]; then
+              echo "interop peer $var missing/not executable: $peer_path" >&2
+              exit 1
+            fi
+          done
+          cargo test --locked --no-default-features --lib interop -- --ignored --nocapture
+      # UDP loopback tests are #[ignore]d only because the local
+      # sandbox blocks UDP send (EPERM); the CI runner is a real host,
+      # so run them explicitly by name instead of skipping them.
+      - name: Run ignored UDP loopback tests (lib)
+        run: >-
+          cargo test --locked --no-default-features --lib --
+          --ignored --nocapture
+          empty_first_family_does_not_mask_slow_other_family
+          udp_server_forwards_domain_target_reply
+          udp_association_pipelines_frames
+          routed_udp_relays_proxy_and_bills_once
+          udp_streams_packet_and_addr_modes
+          mux_client_udp_echo
+      - name: Run ignored UDP loopback test (end_to_end)
+        run: |
+          cargo test --locked --no-default-features --test end_to_end -- --ignored --list | grep -Eq '(^|::)removed_user_idle_udp_association_cut: test$'
+          cargo test --locked --no-default-features --test end_to_end removed_user_idle_udp_association_cut -- --ignored --nocapture
+
+  protocol-performance:
+    name: Protocol performance comparison
+    if: github.event_name == 'workflow_dispatch' && inputs.performance_base != ''
+    runs-on: ubuntu-latest
+    # audit20 L11: 12 runs x 120s + two builds x 1200s = 64min
+    # of script budget alone; job cap must exceed it.
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.performance_base }}
+          path: .performance-baseline
+      # Pinned toolchain governs both checkouts (rustup resolves
+      # rust-toolchain.toml from the working directory upward), so
+      # baseline and candidate build with the same compiler.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+      # audit23 L11: dispatch performance path skips
+      # library-tests; the pure-Rust guard still runs here.
+      - name: Enforce pure Rust protocol implementation
+        run: python3 .github/scripts/verify_pure_rust.py
+      # audit25 M10: toolchain pin guard on the performance
+      # dispatch path (was duplicated inside library-tests).
+      - name: Toolchain pins agree (audit20 L11)
+        run: python3 .github/scripts/toolchain_pins.py
+      - name: Compare release codecs
+        run: python3 .github/scripts/protocol_performance.py --suite "${{ inputs.performance_suite }}"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: protocol-performance
+          path: performance-results/
+          # audit24 L16: no results is a failure, not a
+          # silently empty artifact.
+          if-no-files-found: error
