@@ -1006,17 +1006,20 @@ async fn udp_send_error_refunds_charged_packet() {
         crate::core::ProxyCore::new(vec![crate::core::CoreUser::password("u", "p")]).unwrap();
     let session = core.open_session("u").await.unwrap();
     let socket = RoutedUdpSocket::bind_dual_stack().await.unwrap();
-    // Port 0 is not a sendable destination: the send fails
-    // after charging, and the guard must refund it.
-    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    // An oversized datagram fails the send after charging
+    // on every platform (EMSGSIZE / WSAEMSGSIZE), and the
+    // guard must refund it. (Port 0 does not fail on
+    // Windows: the send is accepted, CI audit34.)
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let prepared = Prepared::Direct {
         addr,
         allowed: Arc::from([addr]),
     };
+    let payload = vec![0u8; 70_000];
     let result = socket
-        .send_prepared(&session, &ProxyTarget::Ip(addr), b"boom", prepared, || {})
+        .send_prepared(&session, &ProxyTarget::Ip(addr), &payload, prepared, || {})
         .await;
-    assert!(result.is_err(), "send to port 0 must fail: {result:?}");
+    assert!(result.is_err(), "oversized send must fail: {result:?}");
     assert_eq!(
         core.snapshot().await[0].upload_bytes,
         0,

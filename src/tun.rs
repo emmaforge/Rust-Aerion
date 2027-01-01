@@ -10,7 +10,16 @@ pub use tun2proxy::{
     CancellationToken as TunCancellationToken,
 };
 
-pub const DEFAULT_TUN_MTU: u16 = tun2proxy::DEFAULT_MTU;
+// tun2proxy's DEFAULT_MTU is 65535 on Windows (Wintun
+// MAX_IP_PACKET_SIZE) and 1500 elsewhere; the runtime
+// range validated below is 576..=9000, so the default
+// must clamp into it or TunConfig::new is unusable on
+// Windows (CI windows Test failure, audit34).
+pub const DEFAULT_TUN_MTU: u16 = if tun2proxy::DEFAULT_MTU > 9000 {
+    9000
+} else {
+    tun2proxy::DEFAULT_MTU
+};
 
 #[derive(Clone)]
 pub struct TunConfig {
@@ -303,6 +312,15 @@ mod validation_tests {
         let debug = format!("{config:?}");
         assert!(!debug.contains("secret"));
         assert!(debug.contains("127.0.0.1:1080"));
+    }
+
+    #[test]
+    fn default_mtu_is_inside_runtime_range() {
+        // Windows tun2proxy DEFAULT_MTU is 65535; the
+        // clamped default must pass our own validation.
+        assert!((576..=9000).contains(&DEFAULT_TUN_MTU));
+        let config = TunConfig::new("socks5://127.0.0.1:1080");
+        assert_eq!(config.mtu, DEFAULT_TUN_MTU);
     }
 
     #[test]
